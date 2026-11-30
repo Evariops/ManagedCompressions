@@ -16,12 +16,12 @@
     <NeutralLanguage>en</NeutralLanguage>
   </PropertyGroup>
 
-  <!-- Package metadata, shared by the three libraries. Nothing here sets a version: the number belongs
+  <!-- Package metadata, shared by the four libraries. Nothing here sets a version: the number belongs
        to a release, and CI passes the one a release names. A local `dotnet pack` therefore produces
        the SDK's default 1.0.0, which is a file name and not a claim. Not packable by default either,
-       so a project has to ask: the three libraries do, and the benchmarks and the tests never will.
+       so a project has to ask: the four libraries do, and the benchmarks and the tests never will.
        Each library states its license expression itself: Zstd and Lz4 each carry a different BSD part,
-       Brotli none. -->
+       Brotli and Xz none. -->
   <PropertyGroup>
     <IsPackable>false</IsPackable>
     <Authors>Evariops</Authors>

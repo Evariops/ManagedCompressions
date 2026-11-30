@@ -127,3 +127,17 @@ LICENSE file, follows:
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
     THE SOFTWARE.
+
+XZ Utils
+--------
+
+src/ManagedCompressions.Xz is an independent implementation of the .xz format
+(xz-file-format.txt 1.2.1). Its decoder accepts and refuses the files liblzma
+5.8.4 does (https://github.com/tukaani-project/xz), and its LZMA and LZMA2
+decoding, its branch filters and its index verification follow liblzma's
+sources. liblzma is under the BSD Zero Clause License (0BSD), which asks for no
+notice; this one is given for courtesy and traceability.
+
+ManagedCompressions.Xz's tests read xz-utils' test files (tests/files at tag
+v5.8.4), which tools/native-ref/xz-testdata.sh writes. The repository does not
+distribute them; they remain under the 0BSD license.

@@ -3,12 +3,19 @@
   <PropertyGroup>
     <RootNamespace>ManagedCompressions.Xz</RootNamespace>
     <AssemblyName>ManagedCompressions.Xz</AssemblyName>
+    <IsPackable>true</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <Description>The XZ format (.xz, LZMA2) in fully managed C#: no native code, no P/Invoke.</Description>
+    <Description>XZ decompression (.xz, LZMA2) in fully managed C#, with liblzma 5.8.4's verdicts: no native code, no P/Invoke.</Description>
     <PackageTags>xz;lzma;lzma2;compression;aot</PackageTags>
     <!-- The decoder follows liblzma 5.8.4, whose code is under 0BSD, which asks for nothing: see NOTICE. -->
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
+
+  <!-- Its own readme on the package page, which covers XZ alone. -->
+  <ItemGroup>
+    <None Remove="$(MSBuildThisFileDirectory)../../README.md" />
+    <None Include="README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
 
   <ItemGroup>
     <!-- CRC32, the format's checks and headers'. -->

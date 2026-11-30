@@ -17,6 +17,10 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
 - `Lz4FrameDecoder.Decompress` returns `OperationStatus.InvalidData` for a frame lz4's `LZ4F_decompress`
   refuses, with the same error (`LastError`), and for a block `Lz4Block` refuses: a match reaching before
   the content and the dictionary it may use, or a block decoding to more than the frame's block size.
+- `XzDecompressor.Decompress` returns `OperationStatus.InvalidData` for a file liblzma 5.8.4's
+  `lzma_stream_decoder` refuses, with the check that failed (`LastError`), and
+  `OperationStatus.DestinationTooSmall` for one whose content does not fit, without decoding past the
+  destination's end.
 
 None reads nor writes outside the spans it is given, and none allocates what the input asks for:
 a decompressor's memory is bounded by the format's block size and by the dictionary the caller passes,
@@ -25,17 +29,21 @@ it decodes, which `ZstdDecompressionOptions.MaxWindowLog` bounds: 128 MiB and a 
 `BrotliDecompressor` holds its prefix codes, at most 256 of each kind and a few megabytes, whatever the
 stream's size: the destination is its window. An `Lz4FrameDecoder` holds a block, gathered, and a window
 of a block and 128 KiB: 8.2 MiB at most, for frames of 4 MiB blocks, and 16.2 MiB for legacy frames,
-read only on request, whatever the frame declares. The tests fuzz the decoders with each buffer
+read only on request, whatever the frame declares. An `XzDecompressor` holds LZMA's probabilities, 28 KiB,
+whatever the file declares: the destination is its dictionary, and it verifies each index against its
+stream's blocks in constant memory. The tests fuzz the decoders with each buffer
 placed against an inaccessible memory page, so that a single byte read or written out of bounds faults.
 
 ## What is not
 
 - **A frame's declared content size is a claim.** `ZstdDecompressor.TryGetFrameContentSize` and
-  `Lz4Frame.TryGetFrameInfo` read it from the header, unchecked: allocate from it only up to a limit you
-  choose.
+  `Lz4Frame.TryGetFrameInfo` read it from the header, unchecked, and so does
+  `XzDecompressor.TryGetUncompressedLength` from the indexes, checking their CRC32 alone: allocate from
+  it only up to a limit you choose.
 - **Integrity without a checksum.** A Zstandard frame's checksum is verified when the frame has one,
   and so are an LZ4 frame's checksums, of its blocks and of its content, when it has them, but a
-  corruption that leaves a frame without one valid decodes to wrong content, and neither the LZ4
+  corruption that leaves a frame without one valid decodes to wrong content, as it does in an `.xz` block
+  whose stream has no check (the format allows it), and neither the LZ4
   block format nor Brotli has a checksum at all: a Brotli stream's corruption that stays valid decodes
   to wrong content too. No format authenticates anything: protection against tampering
   needs a MAC or a signature around the compressed data.

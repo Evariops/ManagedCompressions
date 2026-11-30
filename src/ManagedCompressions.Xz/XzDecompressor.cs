@@ -59,6 +59,13 @@ public sealed class XzDecompressor
     /// </summary>
     public XzError LastError { get; private set; }
 
+    /// <summary>
+    /// Whether the last block the last call read the header of has a branch filter: out of room in
+    /// such a block, liblzma decodes on, up to 32 bytes, into the filter's buffer, where it may find the
+    /// data invalid before it finds no room. For the tests.
+    /// </summary>
+    internal bool LastBlockHasBranchFilter { get; private set; }
+
     /// <summary>Decompresses the <c>.xz</c> file <paramref name="source"/> into the start of <paramref name="destination"/>.</summary>
     /// <param name="source">The file: one or more streams, and the padding after each.</param>
     /// <param name="destination">Where the content is written, the streams' one after the other.</param>
@@ -427,8 +434,10 @@ public sealed class XzDecompressor
         }
 
         // The chain: LZMA2 last, and only there (lzma_validate_chain); then the filters' own checks.
+        LastBlockHasBranchFilter = false;
         for (int i = 0; i < filterCount - 1; i++)
         {
+            LastBlockHasBranchFilter |= FilterId.IsBranch(ids[i]);
             if (ids[i] == FilterId.Lzma2)
             {
                 return XzError.InvalidFilterChain;

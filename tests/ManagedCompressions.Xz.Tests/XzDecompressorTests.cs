@@ -178,13 +178,7 @@ public sealed class XzDecompressorTests
                 byte[] output = new byte[random.Next(length + 2)];
                 Ret oracle = StreamBufferDecode(input, output, Concatenated, out _, out _);
                 OperationStatus status = decompressor.Decompress(input, output, out _, out _);
-                bool same = oracle switch
-                {
-                    Ret.Ok => status == OperationStatus.Done,
-                    Ret.BufError => status == OperationStatus.DestinationTooSmall,
-                    Ret.DataError => status == OperationStatus.NeedMoreData || (status == OperationStatus.InvalidData && Kind(decompressor.LastError) == Ret.DataError),
-                    _ => status == OperationStatus.InvalidData && Kind(decompressor.LastError) == oracle,
-                };
+                bool same = XzVerdict.SameAsBuffer(oracle, decompressor.LastError);
                 Assert.True(same, $"trial {trial}, case {m}, {output.Length} bytes of room for {length}: liblzma says {oracle}, the decompressor {status} ({decompressor.LastError})");
             }
         }
@@ -266,18 +260,6 @@ public sealed class XzDecompressorTests
         Assert.True(TestBuild.Debug || allocated == 0, $"{allocated} bytes allocated");
     }
 
-    /// <summary>The kind of <c>lzma_ret</c> liblzma gives where the decompressor gives <paramref name="error"/>, the source given whole with <c>LZMA_FINISH</c>.</summary>
-    internal static Ret Kind(XzError error) => error switch
-    {
-        XzError.None => Ret.StreamEnd,
-        XzError.Truncated => Ret.BufError,
-        XzError.DestinationTooSmall => Ret.BufError,
-        XzError.NotXz => Ret.FormatError,
-        XzError.UnsupportedStreamFlags or XzError.UnsupportedBlockHeader or XzError.UnsupportedFilter
-            or XzError.InvalidFilterProperties or XzError.InvalidFilterChain => Ret.OptionsError,
-        _ => Ret.DataError,
-    };
-
     /// <summary>
     /// The decompressor's verdict on <paramref name="file"/> is <c>lzma_stream_decoder</c>'s with
     /// <c>LZMA_CONCATENATED</c>, given all of it with <c>LZMA_FINISH</c>; when it decodes, the content
@@ -289,7 +271,7 @@ public sealed class XzDecompressorTests
         byte[] output = new byte[content.Length + 64];
         var decompressor = new XzDecompressor();
         OperationStatus status = decompressor.Decompress(file, output, out int consumed, out int written);
-        Ret ours = Kind(decompressor.LastError);
+        Ret ours = XzVerdict.Kind(decompressor.LastError);
         Assert.True(oracle == ours, $"{because}: liblzma says {oracle}, the decompressor {status} ({decompressor.LastError})");
         if (status == OperationStatus.Done)
         {
