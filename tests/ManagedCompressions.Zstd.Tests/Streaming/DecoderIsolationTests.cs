@@ -102,6 +102,101 @@ public sealed class DecoderIsolationTests
     }
 
     /// <summary>
+    /// What the decoders that write into the caller's destination leave past the content depends on the
+    /// frame alone: frames, valid or broken, decoded into destinations filled alike, by
+    /// <see cref="ZstdDecompressor"/> (whole and with <see cref="ZstdDecompressor.DecompressPrefix"/>) and
+    /// by <see cref="ZstdDecoder"/>, whose frame decodes in place when it holds it whole with room for it.
+    /// Each by a new instance made on pinned memory dirtied with one byte, then another, and by an
+    /// instance that decoded other frames before: the same whole destinations.
+    /// </summary>
+    [Fact]
+    public void The_destination_past_the_content_depends_on_the_frame_alone()
+    {
+        var random = new Random(20261130);
+        List<byte[]> frames = Frames(random);
+        var mutator = new FrameMutator(random, frames);
+        byte[] earlier = NativeZstd.Compress(DataKinds.Generate("mixed", 200_000, 78), new NativeZstdOptions { Quality = 19 });
+        var reusedDecompressor = new ZstdDecompressor();
+        var reusedDecoder = new ZstdDecoder();
+        int differ = 0;
+        string? first = null;
+        for (int i = 0; i < Trials; i++)
+        {
+            byte[] frame = random.Next(3) == 0 ? frames[random.Next(frames.Count)] : mutator.Mutate(frames[random.Next(frames.Count)]);
+            int capacity = random.Next(4) == 0 ? random.Next(1 << 16) : 400_000;
+            int prefix = random.Next(capacity + 1);
+
+            // A new instance for each, on memory dirtied with one byte, then another; then the instances kept.
+            byte[][] whole = new byte[3][];
+            byte[][] prefixes = new byte[3][];
+            byte[][] inPlace = new byte[3][];
+            for (int run = 0; run < 3; run++)
+            {
+                ZstdDecompressor decompressor;
+                ZstdDecoder decoder;
+                if (run < 2)
+                {
+                    DirtyPinnedHeap(run == 0 ? (byte)0x11 : (byte)0xEE);
+                    decompressor = new ZstdDecompressor();
+                    decoder = new ZstdDecoder();
+                }
+                else
+                {
+                    decompressor = reusedDecompressor;
+                    decoder = reusedDecoder;
+                    Assert.Equal(OperationStatus.Done, decompressor.Decompress(earlier, new byte[300_000], out _, out _));
+                    decoder.Reset();
+                    Assert.Equal(OperationStatus.Done, decoder.Decompress(earlier, new byte[300_000], out _, out _));
+                    decoder.Reset();
+                }
+
+                whole[run] = Filled(capacity);
+                decompressor.Decompress(frame, whole[run], out _, out _);
+                prefixes[run] = Filled(prefix);
+                decompressor.DecompressPrefix(frame, prefixes[run], default, out _);
+                inPlace[run] = Filled(capacity);
+                decoder.Decompress(frame, inPlace[run], out _, out _);
+            }
+
+            for (int run = 1; run < 3; run++)
+            {
+                foreach ((string what, byte[][] outputs) in new (string, byte[][])[] { ("Decompress", whole), ("DecompressPrefix", prefixes), ("ZstdDecoder", inPlace) })
+                {
+                    if (!outputs[0].AsSpan().SequenceEqual(outputs[run]))
+                    {
+                        differ++;
+                        first ??= $"frame {i}, {what} into {outputs[0].Length} bytes: {(run == 1 ? "another dirtied memory" : "a reused instance")} writes another destination";
+                    }
+                }
+            }
+        }
+
+        Assert.True(differ == 0, $"of {Trials} frames, {differ} destinations differ; first: {first}");
+    }
+
+    /// <summary>
+    /// Pinned arrays filled with <paramref name="fill"/>, then let go and collected: the pinned heap's next
+    /// allocations that skip clearing may land on that memory.
+    /// </summary>
+    private static void DirtyPinnedHeap(byte fill)
+    {
+        var arrays = new List<byte[]>();
+        for (int size = 4096; size <= 1 << 20; size <<= 1)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                byte[] array = GC.AllocateUninitializedArray<byte>(size, pinned: true);
+                array.AsSpan().Fill(fill);
+                arrays.Add(array);
+            }
+        }
+
+        arrays.Clear();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+    }
+
+    /// <summary>
     /// The room past the content, which the fast loop's copies write into: a match of the last 3 bytes
     /// of a small dictionary given with the call, which the fast loop copies 32 bytes at a time from the
     /// buffer the decompressor copies such dictionaries into, then a short last sequence. What the copy
