@@ -371,10 +371,20 @@ internal static unsafe class ZstdTargets
     {
         ZSTD_DDict_s* native = dictionary ? NativeDictionary : null;
         return IsLegacy(frame)
-            || error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge or ZstdError.OffsetTooLarge
+            || error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge
+            || (error == ZstdError.OffsetTooLarge && RefusedByLibzstd160(frame, dictionary, windowLogMax))
             || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, native, windowLogMax))
             || (error is ZstdError.LiteralsHeader or ZstdError.ContentSizeMismatch && Native.ZstdDecompress(frame, OneShot, native, out _) < 0);
     }
+
+    /// <summary>
+    /// Whether libzstd 1.6.0's streaming decoder refuses the frame too, where tools/native-ref built it
+    /// (CI's fuzzing does): it refuses the offsets past the window 1.5.7 lets through. Without it, the
+    /// refusal is taken on trust.
+    /// </summary>
+    private static bool RefusedByLibzstd160(ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
+        LibzstdDecoder.Instance is not { } decoder
+        || !decoder.DecompressStream(frame, MaxContent, dictionary ? Dictionary : default, windowLogMax, out _);
 
     /// <summary>
     /// A piece's size, or a destination's: <paramref name="mode"/> 0, all there is; 1, a byte; 2, up to

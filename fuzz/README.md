@@ -67,7 +67,8 @@ a content overflow its declared size (`regressions/zstd-stream-decompress/conten
 Last, libzstd 1.5.7's streaming decoder lets an offset reach past the window: back into what its buffer
 held before it restarted (`regressions/zstd-stream-decompress/offset-past-the-window`), or into the
 dictionary once a window is decoded. libzstd 1.6.0 refuses such an offset (zstd's commit 0c9d2975), and
-so does `ZstdDecoder`.
+so does `ZstdDecoder`: the target excuses it only where libzstd 1.6.0's decoder, which
+`tools/native-ref/build.sh dec` builds, refuses the frame too.
 
 ## In CI
 

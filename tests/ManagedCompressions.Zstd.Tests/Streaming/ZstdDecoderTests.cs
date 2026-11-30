@@ -224,6 +224,7 @@ public sealed class ZstdDecoderTests
 
         var mutator = new FrameMutator(random, frames.Select(f => f.Frame).ToList());
         var divergences = new Dictionary<ZstdError, int>();
+        var fixedDivergences = new Dictionary<ZstdError, int>();
         for (int i = 0; i < 1500; i++)
         {
             (byte[] original, int size) = frames[random.Next(frames.Count)];
@@ -245,9 +246,28 @@ public sealed class ZstdDecoderTests
                     $"seed {seed}, mutation {i}: {status} ({error}) for a stream libzstd decodes to {native.Length} bytes");
                 divergences[error] = divergences.GetValueOrDefault(error) + 1;
             }
+
+            // Against libzstd 1.6.0's decoder, where tools/native-ref built it: no offset past the window.
+            if (LibzstdDecoder.Instance is { } fixedDecoder)
+            {
+                bool fixedTheirs = fixedDecoder.DecompressStream(stream, capacity, default, 27, out byte[] fixedNative);
+                if (ours)
+                {
+                    Assert.True(fixedTheirs, $"seed {seed}, mutation {i}: decoded {decoded.Length} bytes of a stream libzstd 1.6.0 refuses");
+                    Corpus.AssertSameBytes(fixedNative, decoded, $"seed {seed}, mutation {i}, libzstd 1.6.0");
+                }
+                else if (fixedTheirs)
+                {
+                    Assert.True(
+                        status == OperationStatus.InvalidData && error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge,
+                        $"seed {seed}, mutation {i}: {status} ({error}) for a stream libzstd 1.6.0 decodes to {fixedNative.Length} bytes");
+                    fixedDivergences[error] = fixedDivergences.GetValueOrDefault(error) + 1;
+                }
+            }
         }
 
-        Console.WriteLine($"seed {seed}: refused where libzstd decodes: " + string.Join(", ", divergences.Select(d => $"{d.Key} x{d.Value}")));
+        Console.WriteLine($"seed {seed}: refused where libzstd decodes: " + string.Join(", ", divergences.Select(d => $"{d.Key} x{d.Value}"))
+            + "; where libzstd 1.6.0 decodes: " + string.Join(", ", fixedDivergences.Select(d => $"{d.Key} x{d.Value}")));
     }
 
     /// <summary>
@@ -310,6 +330,11 @@ public sealed class ZstdDecoderTests
             "08650000000340001304004C0000020D39");
         Assert.False(NativeZstd.DecompressStream(stream, 1 << 16, null, 27, out byte[] expected), "libzstd finds it cut short");
         Assert.Equal(8224, expected.Length);
+        if (LibzstdDecoder.Instance is { } fixedDecoder)
+        {
+            // Within the one call it fails in, libzstd reports no content: only the verdict compares.
+            Assert.False(fixedDecoder.DecompressStream(stream, 1 << 16, default, 27, out _), "libzstd 1.6.0 refuses it");
+        }
         foreach ((string name, Func<int> source) in new (string, Func<int>)[] { ("whole", Pieces.Whole), ("a byte at a time", Pieces.One) })
         {
             var decoder = new ZstdDecoder();
@@ -339,6 +364,11 @@ public sealed class ZstdDecoderTests
             string name = $"{sequences} sequences at {offset}";
             Assert.True(NativeZstd.DecompressStream(frame, content.Length, null, 27, out byte[] native), $"{name}: libzstd 1.5.7 decodes it");
             Corpus.AssertSameBytes(content, native, name + ", libzstd");
+            if (LibzstdDecoder.Instance is { } fixedDecoder)
+            {
+                Assert.True(valid == fixedDecoder.DecompressStream(frame, content.Length, default, 27, out byte[] fixedNative), $"{name}: libzstd 1.6.0 decides alike");
+                Assert.Equal(content.AsSpan(0, fixedNative.Length).ToArray(), fixedNative);
+            }
 
             foreach ((string how, Func<int> source) in new (string, Func<int>)[] { ("whole", Pieces.Whole), ("a byte at a time", Pieces.One) })
             {
@@ -394,6 +424,11 @@ public sealed class ZstdDecoderTests
         byte[] lateContent = [.. window, .. literals, .. reached];
         Assert.True(NativeZstd.DecompressStream(late, lateContent.Length, native, 27, out byte[] lateNative), "libzstd 1.5.7 decodes it");
         Corpus.AssertSameBytes(lateContent, lateNative, "late, libzstd");
+        if (LibzstdDecoder.Instance is { } fixedDecoder)
+        {
+            Assert.True(fixedDecoder.DecompressStream(early, earlyContent.Length, dictionary, 27, out _), "early: libzstd 1.6.0 decodes it");
+            Assert.False(fixedDecoder.DecompressStream(late, lateContent.Length, dictionary, 27, out _), "late: libzstd 1.6.0 refuses it");
+        }
         var decoder = new ZstdDecoder(dictionary);
         (OperationStatus status, byte[] decoded, _) = Pieces.Decode(decoder, late, Pieces.Whole, Pieces.Whole);
         Assert.True(status == OperationStatus.InvalidData, $"late: {status}");

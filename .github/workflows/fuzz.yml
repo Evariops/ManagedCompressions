@@ -65,6 +65,7 @@ jobs:
             tools/native-ref/out/libbrotli_ref.so
             tools/native-ref/out/liblz4_ref.so
             tools/native-ref/out/liblzma_ref.so
+            tools/native-ref/out/libzstd_dec.so
           key: fuzz-tools-${{ steps.image.outputs.name }}-${{ env.LIBFUZZER_DOTNET_COMMIT }}-${{ hashFiles('tools/native-ref/*.sh') }}
 
       # libFuzzer comes with clang's compiler-rt, which the runner may lack.
@@ -98,6 +99,12 @@ jobs:
         if: steps.tools.outputs.cache-hit != 'true'
         run: bash tools/native-ref/build-xz.sh
 
+      # libzstd 1.6.0's decoder: the stream target excuses an offset past the window only where it
+      # refuses the frame too.
+      - name: Build libzstd 1.6.0's decoder
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: bash tools/native-ref/build.sh dec
+
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.tools.outputs.cache-hit != 'true'
         with:
@@ -106,6 +113,7 @@ jobs:
             tools/native-ref/out/libbrotli_ref.so
             tools/native-ref/out/liblz4_ref.so
             tools/native-ref/out/liblzma_ref.so
+            tools/native-ref/out/libzstd_dec.so
           key: fuzz-tools-${{ steps.image.outputs.name }}-${{ env.LIBFUZZER_DOTNET_COMMIT }}-${{ hashFiles('tools/native-ref/*.sh') }}
 
       # Pull requests fuzz the Release build, the one that ships. The nightly runs fuzz the Debug build,
