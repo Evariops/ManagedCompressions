@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Zstd.Tests.Support;
 using Xunit;
@@ -211,6 +212,54 @@ public sealed class EncoderIsolationTests
         }
     }
 
+    /// <summary>
+    /// The compressors allocate some of their buffers uninitialized (the block buffer, the streaming
+    /// encoder's input and output, the sequence store, the Huffman streams): a new compressor made on
+    /// pinned memory dirtied with one byte, then with another, writes the frame one made on clean memory
+    /// writes, one-shot and streamed.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Levels))]
+    public void A_frame_is_the_same_whatever_the_memory_its_compressor_got(int level)
+    {
+        int seed = 1;
+        foreach (string kind in Kinds)
+        {
+            byte[] source = DataKinds.Generate(kind, level >= 16 ? 70_000 : 300_000, seed++);
+            byte[] clean = Compress(new ZstdCompressor(level), source);
+            byte[] cleanStream = Stream(new ZstdEncoder(level), source, seed, known: false);
+            foreach (byte fill in (byte[])[0x11, 0xEE])
+            {
+                DirtyPinnedHeap(fill);
+                AssertSame(clean, Compress(new ZstdCompressor(level), source), $"level {level}, {kind}, memory dirtied with {fill:X2}");
+                DirtyPinnedHeap(fill);
+                AssertSame(cleanStream, Stream(new ZstdEncoder(level), source, seed, known: false), $"level {level}, {kind}, streamed, memory dirtied with {fill:X2}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Pinned arrays filled with <paramref name="fill"/>, then let go and collected: the pinned heap's next
+    /// allocations that skip clearing may land on that memory.
+    /// </summary>
+    private static void DirtyPinnedHeap(byte fill)
+    {
+        var arrays = new List<byte[]>();
+        for (int size = 4096; size <= 8 << 20; size <<= 1)
+        {
+            for (int i = 0; i < 2; i++)
+            {
+                byte[] array = GC.AllocateUninitializedArray<byte>(size, pinned: true);
+                array.AsSpan().Fill(fill);
+                arrays.Add(array);
+            }
+        }
+
+        arrays.Clear();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+    }
+
     /// <summary>A destination of <paramref name="length"/> bytes holding <paramref name="fill"/>, or random bytes for -1.</summary>
     private static byte[] Dirty(int length, int fill, int seed)
     {
@@ -253,6 +302,62 @@ public sealed class EncoderIsolationTests
             {
                 return [.. output];
             }
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ZstdCompressor.CompressAsync"/> after calls that failed: a destination too small, which
+    /// stops the jobs and throws once those running have ended, and a cancellation mid-way. The next call
+    /// writes a new compressor's frames, and so does <see cref="ZstdDecompressor.DecompressAsync"/>, kept,
+    /// after frames it refused.
+    /// </summary>
+    [Theory]
+    [InlineData(ZstdJobFrames.Single)]
+    [InlineData(ZstdJobFrames.Independent)]
+    public async Task The_parallel_codecs_are_clean_after_a_failed_call(ZstdJobFrames frames)
+    {
+        Func<ZstdCompressor> create = () => new ZstdCompressor(3) { JobFrames = frames, JobSizeOverride = 256 << 10 };
+        ZstdCompressor reused = create();
+        var decompressor = new ZstdDecompressor();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        int seed = 1;
+        foreach (string kind in (string[])["text", "mixed"])
+        {
+            byte[] probe = DataKinds.Generate(kind, 1_300_000, seed++);
+            byte[] expected = await CompressAsync(create(), probe);
+
+            byte[] other = DataKinds.Generate("incompressible", 1_300_000, seed++);
+            await Assert.ThrowsAsync<ArgumentException>(async () => await reused.CompressAsync(other, new byte[100_000], 4, token));
+            AssertSame(expected, await CompressAsync(reused, probe), $"{frames}, {kind}, after a destination too small");
+
+            using (var cancel = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                cancel.CancelAfter(1);
+                try
+                {
+                    await reused.CompressAsync(other, new byte[ZstdCompressor.GetMaxCompressedLength(other.Length) + (64 << 10)], 4, cancel.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+            }
+
+            AssertSame(expected, await CompressAsync(reused, probe), $"{frames}, {kind}, after a cancelled call");
+
+            byte[] content = new byte[probe.Length + 100];
+            byte[] broken = (byte[])expected.Clone();
+            broken[broken.Length / 2] ^= 0x5A;
+            try
+            {
+                await decompressor.DecompressAsync(broken, content, 4, token);
+            }
+            catch (InvalidDataException)
+            {
+            }
+
+            byte[] decoded = new byte[probe.Length + 100];
+            Assert.Equal(probe.Length, await decompressor.DecompressAsync(expected, decoded, 4, token));
+            Assert.True(decoded.AsSpan(0, probe.Length).SequenceEqual(probe), $"{frames}, {kind}: decoded otherwise after a refused frame");
         }
     }
 
