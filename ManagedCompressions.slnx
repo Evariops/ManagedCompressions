@@ -8,6 +8,7 @@
     <Project Path="tests/ManagedCompressions.Zstd.Tests/ManagedCompressions.Zstd.Tests.csproj" />
     <Project Path="tests/ManagedCompressions.Lz4.Tests/ManagedCompressions.Lz4.Tests.csproj" />
     <Project Path="tests/ManagedCompressions.Brotli.Tests/ManagedCompressions.Brotli.Tests.csproj" />
+    <Project Path="tests/ManagedCompressions.Xz.Tests/ManagedCompressions.Xz.Tests.csproj" />
   </Folder>
   <Folder Name="/fuzz/">
     <Project Path="fuzz/ManagedCompressions.Fuzz/ManagedCompressions.Fuzz.csproj" />

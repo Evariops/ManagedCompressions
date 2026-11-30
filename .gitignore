@@ -64,6 +64,8 @@ tools/native-ref/out/
 tests/ManagedCompressions.Zstd.Tests/testdata/
 # brotli's test data at v1.1.1 (tools/native-ref/brotli-testdata.sh).
 tests/ManagedCompressions.Brotli.Tests/testdata/
+# xz-utils' test files at v5.8.4 (tools/native-ref/xz-testdata.sh).
+tests/ManagedCompressions.Xz.Tests/testdata/
 
 # ---- Benchmark logs (the rendered .md results are kept) ----
 bench/results/**/*.log
