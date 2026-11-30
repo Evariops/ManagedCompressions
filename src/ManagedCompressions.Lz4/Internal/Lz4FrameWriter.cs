@@ -1,0 +1,521 @@
+using System;
+using System.Buffers.Binary;
+using System.IO.Hashing;
+using static ManagedCompressions.Lz4.Internal.Lz4Common;
+using static ManagedCompressions.Lz4.Internal.Lz4FrameFormat;
+
+namespace ManagedCompressions.Lz4.Internal;
+
+/// <summary>
+/// lz4frame's compression context with one thread, <c>LZ4F_cctx</c>: <c>LZ4F_compressBegin</c>,
+/// <c>LZ4F_compressUpdate</c>, <c>LZ4F_flush</c> and <c>LZ4F_compressEnd</c>, which decide where each
+/// block's history lies (a prefix in its input buffer, the history saved there, or the caller's
+/// source) and so the bytes. Each operation writes into an output the caller sized from the bounds
+/// (<see cref="UpdateBound"/>): lz4 writes the same bytes into any room they fit in.
+/// </summary>
+/// <remarks>
+/// Like a context lz4frame reuses, it keeps from frame to frame its compressor's state, which the
+/// bytes of independent blocks at the fast levels depend on (a table kept for blocks under 1 KiB), and
+/// the capacity of its input buffer, which the place of the history depends on.
+/// </remarks>
+internal sealed unsafe class Lz4FrameWriter
+{
+    private const int Kb64 = 64 * 1024;
+    private const int Kb128 = 128 * 1024;
+    private const int AccelerationMax = 65537;
+
+    // The frame's preferences.
+    private int _level;
+    private bool _linked;
+    private bool _blockChecksum;
+    private bool _contentChecksum;
+    private bool _autoFlush;
+    private int _maxBlockSize;
+
+    private Lz4FastStream? _fast;
+    private Lz4HighEncoder? _high;
+    private int _highLevel = -1;
+    private bool _highFavor;
+
+    /// <summary>Which compressor the context holds, initialized: <c>lz4CtxType</c>.</summary>
+    private bool _holdsFast;
+    private bool _holdsHigh;
+
+    /// <summary>The input buffer, pinned: the history the streams point into lives there between calls.</summary>
+    private byte[] _tmpBuff = [];
+    private byte* _tmp;
+
+    /// <summary>lz4's <c>tmpBuffCapacity</c>, which grows as lz4's does, whatever the array's length.</summary>
+    private int _tmpBuffCapacity;
+    private int _tmpIn;
+    private int _tmpInSize;
+
+    /// <summary>The dictionary of independent blocks, digested: <c>LZ4F_CDict</c>.</summary>
+    private bool _hasCdict;
+    private byte[] _cdictBuffer = [];
+    private Lz4FastStream? _cdictFast;
+    private Lz4HighEncoder? _cdictHigh;
+    private int _cdictHighLevel = -1;
+
+    private readonly XxHash32 _hash = new();
+    private ulong _contentSize;
+    private ulong _totalIn;
+
+    /// <summary>The largest header: magic number, FLG, BD, content size, dictionary identifier, HC.</summary>
+    public const int MaxHeader = MaxHeaderSize;
+
+    public int MaxBlockSize => _maxBlockSize;
+
+    public ulong TotalIn => _totalIn;
+
+    /// <summary>
+    /// <c>LZ4F_compressBegin_internal</c> with a raw dictionary or none: the context set for the frame,
+    /// its header written to <paramref name="dst"/>. The header's length.
+    /// </summary>
+    public int Begin(byte* dst, int level, Lz4BlockSize blockSize, bool independent, bool blockChecksum, bool contentChecksum, bool autoFlush, bool favorDecSpeed, ulong contentSize, uint dictionaryId, ReadOnlySpan<byte> dictionary)
+    {
+        _level = level;
+        _linked = !independent;
+        _blockChecksum = blockChecksum;
+        _contentChecksum = contentChecksum;
+        _autoFlush = autoFlush;
+        _contentSize = contentSize;
+        _totalIn = 0;
+        _maxBlockSize = BlockSize((int)blockSize);
+
+        // The compressor's state, initialized when its kind changes (LZ4F_initLZ4State).
+        if (level < 2)
+        {
+            if (!_holdsFast)
+            {
+                _fast ??= new Lz4FastStream();
+                _fast.Init();
+                _holdsFast = true;
+                _holdsHigh = false;
+            }
+        }
+        else
+        {
+            // A level or a parse of its own: a compressor of its own. lz4 keeps its state, whose
+            // positions the next frame leaves out of reach: the bytes are the same.
+            if (!_holdsHigh || _highLevel != level || _highFavor != favorDecSpeed)
+            {
+                _high = new Lz4HighEncoder(level, favorDecSpeed);
+                _highLevel = level;
+                _highFavor = favorDecSpeed;
+                _holdsHigh = true;
+                _holdsFast = false;
+            }
+        }
+
+        // The input buffer: history, then inputs under a block (LZ4F_st_update).
+        int required = autoFlush
+            ? (_linked ? Kb128 : 0)
+            : _maxBlockSize + (_linked ? Kb128 : 0);
+        if (_tmpBuffCapacity < required)
+        {
+            _tmpBuffCapacity = required;
+            if (_tmpBuff.Length < required)
+            {
+                _tmpBuff = GC.AllocateUninitializedArray<byte>(required, pinned: true);
+                _tmp = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(_tmpBuff));
+            }
+        }
+
+        _tmpIn = 0;
+        _tmpInSize = 0;
+        int dictSize = 0;
+        _hasCdict = false;
+        if (!dictionary.IsEmpty && independent)
+        {
+            // Independent blocks: the dictionary digested once for the frame, at its level, and attached
+            // to each block (LZ4F_digestRawDict).
+            ReadOnlySpan<byte> tail = dictionary[Math.Max(0, dictionary.Length - Kb64)..];
+            if (_cdictBuffer.Length < tail.Length)
+            {
+                _cdictBuffer = GC.AllocateUninitializedArray<byte>(Kb64, pinned: true);
+            }
+
+            tail.CopyTo(_cdictBuffer);
+            byte* cdict = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(_cdictBuffer));
+            if (level < 2)
+            {
+                _cdictFast ??= new Lz4FastStream();
+                _cdictFast.Init();
+                _cdictFast.LoadDict(cdict, tail.Length);
+            }
+            else
+            {
+                if (_cdictHigh is null || _cdictHighLevel != level)
+                {
+                    _cdictHigh = new Lz4HighEncoder(level);
+                    _cdictHighLevel = level;
+                }
+
+                _cdictHigh.LoadDict(cdict, tail.Length);
+            }
+
+            _hasCdict = true;
+        }
+        else if (!dictionary.IsEmpty)
+        {
+            // Linked blocks: the dictionary copied into the buffer, as saved history.
+            ReadOnlySpan<byte> tail = dictionary[Math.Max(0, dictionary.Length - Kb64)..];
+            tail.CopyTo(_tmpBuff);
+            dictSize = tail.Length;
+            _tmpIn = dictSize;
+        }
+
+        _hash.Reset();
+
+        // LZ4F_startStream.
+        if (_linked)
+        {
+            if (level < 2)
+            {
+                _fast!.Init();
+            }
+            else
+            {
+                _high!.ResetFast();
+            }
+        }
+
+        if (dictSize > 0)
+        {
+            if (level < 2)
+            {
+                _fast!.LoadDict(_tmp, dictSize);
+            }
+            else
+            {
+                _high!.LoadDict(_tmp, dictSize);
+            }
+        }
+
+        // The header.
+        byte* p = dst;
+        BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(p, 4), Magic);
+        p += 4;
+        byte* headerStart = p;
+        *p++ = (byte)((1 << 6)
+            | (independent ? FlagIndependent : 0)
+            | (blockChecksum ? FlagBlockChecksum : 0)
+            | (contentSize > 0 ? FlagContentSize : 0)
+            | (contentChecksum ? FlagContentChecksum : 0)
+            | (dictionaryId > 0 ? FlagDictionaryId : 0));
+        *p++ = (byte)(((int)blockSize & 7) << 4);
+        if (contentSize > 0)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(new Span<byte>(p, 8), contentSize);
+            p += 8;
+        }
+
+        if (dictionaryId > 0)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(p, 4), dictionaryId);
+            p += 4;
+        }
+
+        *p = HeaderChecksum(new ReadOnlySpan<byte>(headerStart, (int)(p - headerStart)));
+        p++;
+        return (int)(p - dst);
+    }
+
+    /// <summary>The most <see cref="Update"/> writes for <paramref name="srcSize"/> bytes, the frame's end included: <c>LZ4F_compressBound</c>.</summary>
+    public long UpdateBound(long srcSize)
+    {
+        long blockSize = _maxBlockSize;
+        long blockCrc = _blockChecksum ? ChecksumSize : 0;
+        long frameEnd = BlockHeaderSize + (_contentChecksum ? ChecksumSize : 0);
+        if (_autoFlush)
+        {
+            long nbFullBlocks = srcSize / blockSize;
+            long lastBlockSize = srcSize & (blockSize - 1);
+            long nbBlocks = nbFullBlocks + (lastBlockSize > 0 ? 1 : 0);
+            return ((BlockHeaderSize + blockCrc) * nbBlocks) + (blockSize * nbFullBlocks) + lastBlockSize + frameEnd + (srcSize == 0 ? 1 : 0);
+        }
+
+        long blocks = (srcSize / blockSize) + 1;
+        return (blocks * (blockSize + BlockHeaderSize + blockCrc)) + BlockHeaderSize + ChecksumSize;
+    }
+
+    /// <summary>
+    /// <c>LZ4F_st_update</c>: <paramref name="srcSize"/> bytes gathered or compressed into
+    /// <paramref name="dst"/>; <paramref name="stableSrc"/> when the source stays until the frame ends,
+    /// as for <c>LZ4F_compressFrame</c>. The bytes written.
+    /// </summary>
+    public int Update(byte* dst, byte* src, int srcSize, bool stableSrc)
+    {
+        int blockSize = _maxBlockSize;
+        byte* srcPtr = src;
+        byte* srcEnd = src + srcSize;
+        byte* dstPtr = dst;
+        Last last = Last.NotDone;
+
+        // Complete the buffered block.
+        if (_tmpInSize > 0)
+        {
+            int sizeToCopy = blockSize - _tmpInSize;
+            if (sizeToCopy > srcSize)
+            {
+                Buffer.MemoryCopy(src, _tmp + _tmpIn + _tmpInSize, srcSize, srcSize);
+                srcPtr = srcEnd;
+                _tmpInSize += srcSize;
+            }
+            else
+            {
+                last = Last.FromTmp;
+                Buffer.MemoryCopy(src, _tmp + _tmpIn + _tmpInSize, sizeToCopy, sizeToCopy);
+                srcPtr += sizeToCopy;
+                dstPtr += MakeBlock(dstPtr, _tmp + _tmpIn, blockSize);
+                if (_linked)
+                {
+                    _tmpIn += blockSize;
+                }
+
+                _tmpInSize = 0;
+            }
+        }
+
+        // Whole blocks; with autoFlush, the rest too.
+        {
+            int remaining = (int)(srcEnd - srcPtr);
+            int toCompress = _autoFlush ? remaining : remaining - (remaining % blockSize);
+
+            // autoFlush, linked blocks, an unstable input under 64 KiB: compressed from the buffer, right
+            // after the history, which stays whole, rather than from the source, where it would become
+            // the next blocks' only history.
+            bool viaTmp = _autoFlush && _linked && !stableSrc && toCompress > 0 && toCompress < Kb64;
+            if (viaTmp)
+            {
+                if (_tmpIn + toCompress > _tmpBuffCapacity)
+                {
+                    LocalSaveDict();
+                }
+
+                Buffer.MemoryCopy(srcPtr, _tmp + _tmpIn, toCompress, toCompress);
+                last = Last.FromTmp;
+                dstPtr += MakeBlock(dstPtr, _tmp + _tmpIn, toCompress);
+                srcPtr += toCompress;
+                _tmpIn += toCompress;
+            }
+            else if (toCompress > 0)
+            {
+                last = Last.FromSrc;
+                byte* end = srcPtr + toCompress;
+                while (srcPtr < end)
+                {
+                    int bSize = (int)Math.Min(blockSize, end - srcPtr);
+                    dstPtr += MakeBlock(dstPtr, srcPtr, bSize);
+                    srcPtr += bSize;
+                }
+            }
+        }
+
+        // The history kept in the buffer when it lies in the source.
+        if (_linked && last == Last.FromSrc)
+        {
+            if (stableSrc)
+            {
+                _tmpIn = 0;
+            }
+            else
+            {
+                LocalSaveDict();
+            }
+        }
+
+        // Room for the next block.
+        if (!_autoFlush && _tmpIn + blockSize > _tmpBuffCapacity)
+        {
+            LocalSaveDict();
+        }
+
+        // The rest, under a block, buffered.
+        if (srcPtr < srcEnd)
+        {
+            int sizeToCopy = (int)(srcEnd - srcPtr);
+            Buffer.MemoryCopy(srcPtr, _tmp + _tmpIn, sizeToCopy, sizeToCopy);
+            _tmpInSize = sizeToCopy;
+        }
+
+        if (_contentChecksum)
+        {
+            _hash.Append(new ReadOnlySpan<byte>(src, srcSize));
+        }
+
+        _totalIn += (ulong)srcSize;
+        GC.KeepAlive(this);
+        return (int)(dstPtr - dst);
+    }
+
+    /// <summary><c>LZ4F_flushBlock</c>: the buffered input compressed. The bytes written.</summary>
+    public int Flush(byte* dst)
+    {
+        if (_tmpInSize == 0)
+        {
+            return 0;
+        }
+
+        int written = MakeBlock(dst, _tmp + _tmpIn, _tmpInSize);
+        if (_linked)
+        {
+            _tmpIn += _tmpInSize;
+        }
+
+        _tmpInSize = 0;
+        if (_tmpIn + _maxBlockSize > _tmpBuffCapacity)
+        {
+            LocalSaveDict();
+        }
+
+        GC.KeepAlive(this);
+        return written;
+    }
+
+    /// <summary>
+    /// <c>LZ4F_compressEnd</c>: the buffered input, the end mark and the content checksum. The bytes
+    /// written, or -1 when the content is not the size the header declares (<c>frameSize_wrong</c>).
+    /// </summary>
+    public int End(byte* dst)
+    {
+        if (_contentSize != 0 && _contentSize != _totalIn)
+        {
+            return -1;
+        }
+
+        int written = Flush(dst);
+        BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(dst + written, 4), 0);
+        written += 4;
+        if (_contentChecksum)
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(dst + written, 4), _hash.GetCurrentHashAsUInt32());
+            written += 4;
+        }
+
+        return written;
+    }
+
+    private enum Last
+    {
+        NotDone,
+        FromTmp,
+        FromSrc,
+    }
+
+    /// <summary><c>LZ4F_localSaveDict</c>: up to 64 KiB of history moved to the buffer's start, the input after it.</summary>
+    private void LocalSaveDict()
+    {
+        int dictSize = _level < 2 ? _fast!.SaveDict(_tmp, Kb64) : _high!.SaveDict(_tmp, Kb64);
+        _tmpIn = dictSize;
+    }
+
+    /// <summary>
+    /// <c>LZ4F_makeBlock</c>: the block compressed into <paramref name="srcSize"/> - 1 bytes at most,
+    /// else stored as it is; its header, and its checksum. The bytes written.
+    /// </summary>
+    private int MakeBlock(byte* dst, byte* src, int srcSize)
+    {
+        int cCapacity = srcSize > 1 ? srcSize - 1 : 1;
+        int cSize = Compress(src, dst + BlockHeaderSize, srcSize, cCapacity);
+        if (cSize == 0 || cSize >= srcSize)
+        {
+            cSize = srcSize;
+            BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(dst, 4), (uint)cSize | UncompressedFlag);
+            Buffer.MemoryCopy(src, dst + BlockHeaderSize, srcSize, srcSize);
+        }
+        else
+        {
+            BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(dst, 4), (uint)cSize);
+        }
+
+        if (_blockChecksum)
+        {
+            uint crc = XxHash32.HashToUInt32(new ReadOnlySpan<byte>(dst + BlockHeaderSize, cSize));
+            BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(dst + BlockHeaderSize + cSize, 4), crc);
+        }
+
+        return BlockHeaderSize + cSize + (_blockChecksum ? ChecksumSize : 0);
+    }
+
+    /// <summary><c>LZ4F_selectCompression</c>'s function, called: the bytes written, or 0 when they do not fit.</summary>
+    private int Compress(byte* src, byte* dst, int srcSize, int dstCapacity)
+    {
+        if (_level < 2)
+        {
+            int acceleration = _level >= 0 ? 1 : _level < 1 - AccelerationMax ? AccelerationMax : -_level + 1;
+            if (_linked)
+            {
+                return _fast!.CompressContinue(src, srcSize, dst, dstCapacity, acceleration);
+            }
+
+            if (_hasCdict)
+            {
+                // LZ4F_compressBlock with a dictionary: a fresh stream, the dictionary attached.
+                _fast!.ResetFast();
+                _fast.AttachDictionary(_cdictFast);
+                return _fast.CompressContinue(src, srcSize, dst, dstCapacity, acceleration);
+            }
+
+            return _fast!.CompressFastReset(src, srcSize, dst, dstCapacity, acceleration);
+        }
+
+        if (_linked)
+        {
+            return _high!.CompressContinue(src, srcSize, dst, dstCapacity);
+        }
+
+        if (_hasCdict)
+        {
+            _high!.ResetFast();
+            _high.AttachDictionary(_cdictHigh);
+            return _high.CompressContinue(src, srcSize, dst, dstCapacity);
+        }
+
+        return _high!.Compress(src, srcSize, dst, dstCapacity);
+    }
+
+    /// <summary><c>LZ4F_optimalBSID</c>: the smallest block size up to the one asked for that holds the whole input.</summary>
+    public static Lz4BlockSize OptimalBlockSize(Lz4BlockSize requested, long srcSize)
+    {
+        Lz4BlockSize proposed = Lz4BlockSize.Max64KB;
+        long maxBlockSize = Kb64;
+        while (requested > proposed)
+        {
+            if (srcSize <= maxBlockSize)
+            {
+                return proposed;
+            }
+
+            proposed++;
+            maxBlockSize <<= 2;
+        }
+
+        return requested;
+    }
+
+    /// <summary><c>LZ4F_compressFrameBound</c>: the largest frame of <paramref name="srcSize"/> bytes, one-shot.</summary>
+    public static long FrameBound(long srcSize, Lz4BlockSize blockSize, bool blockChecksum, bool contentChecksum)
+    {
+        long size = BlockSize((int)blockSize);
+        long nbFullBlocks = srcSize / size;
+        long lastBlockSize = srcSize & (size - 1);
+        long nbBlocks = nbFullBlocks + (lastBlockSize > 0 ? 1 : 0);
+        long blockCrc = blockChecksum ? ChecksumSize : 0;
+        long frameEnd = BlockHeaderSize + (contentChecksum ? ChecksumSize : 0);
+        return MaxHeaderSize + ((BlockHeaderSize + blockCrc) * nbBlocks) + (size * nbFullBlocks) + lastBlockSize + frameEnd;
+    }
+
+    /// <summary>
+    /// Forgets the compressor's state, as a fresh context: what <c>LZ4F_compressFrame</c> starts from,
+    /// with a context of its own each time.
+    /// </summary>
+    public void Fresh()
+    {
+        // The fast state's table decides the bytes of small independent blocks: cleared. The high
+        // compression state's positions are left out of reach by each frame: kept, tables and all.
+        _holdsFast = false;
+        _tmpBuffCapacity = 0;
+    }
+}

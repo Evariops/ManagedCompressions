@@ -9,6 +9,17 @@ namespace ManagedCompressions.Lz4;
 public static class Lz4Frame
 {
     /// <summary>
+    /// The largest frame <see cref="Lz4FrameCompressor"/> makes of <paramref name="length"/> bytes with
+    /// <paramref name="options"/> (lz4frame's defaults when null): <c>LZ4F_compressFrameBound</c>.
+    /// </summary>
+    public static long GetMaxCompressedLength(long length, Lz4FrameCompressionOptions? options = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        options ??= new Lz4FrameCompressionOptions();
+        return Lz4FrameWriter.FrameBound(length, options.BlockSize, options.BlockChecksum, options.ContentChecksum);
+    }
+
+    /// <summary>
     /// Reads the header of the frame <paramref name="source"/> starts with, as <c>LZ4F_getFrameInfo</c>
     /// does: false when the source holds less than the whole header, or when the header is not valid.
     /// A legacy frame is read too, whose header is its magic number alone.

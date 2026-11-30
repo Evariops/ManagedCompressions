@@ -1,0 +1,744 @@
+using System;
+using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
+using System.IO;
+using System.IO.Compression;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace ManagedCompressions.Lz4;
+
+/// <summary>
+/// A <see cref="Stream"/> that compresses into, or decompresses from, another one, in the LZ4 frame
+/// format: compression through an <see cref="Lz4FrameEncoder"/>, lz4frame's bytes; decompression
+/// through an <see cref="Lz4FrameDecoder"/>, frame after frame, skippable ones skipped, as the
+/// <c>lz4</c> program reads them. Shaped as ManagedCompressions.Zstd's <c>ZstdStream</c>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Compressing, the stream writes one frame, which <see cref="Flush()"/> ends a block of
+/// (<c>LZ4F_flush</c>) and disposing ends (<c>LZ4F_compressEnd</c>), even when nothing was written: the
+/// frame is then empty. Each write reaches the encoder in pieces of at most 1 MiB, each an
+/// <c>LZ4F_compressUpdate</c>: the frame's bytes are lz4frame's for those calls.
+/// </para>
+/// <para>
+/// Decompressing, a read returns as soon as it has content, rather than wait for more of the
+/// underlying stream. The end of the underlying stream ends this one, between frames; inside a frame,
+/// it is a truncation, and the read throws <see cref="InvalidDataException"/>, as for any data that is
+/// not LZ4.
+/// </para>
+/// <para>
+/// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
+/// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
+/// <see cref="InvalidOperationException"/>.
+/// </para>
+/// </remarks>
+public sealed class Lz4Stream : Stream
+{
+    /// <summary>The input read from the underlying stream at a time.</summary>
+    private const int InputSize = 64 * 1024;
+
+    /// <summary>The largest piece of a write handed to the encoder at a time.</summary>
+    private const int WriteChunk = 1 << 20;
+
+    /// <summary>The room <see cref="CopyTo(Stream, int)"/> decodes into: a block of the largest size, decoded there directly.</summary>
+    private const int CopySize = 4 << 20;
+
+    private readonly Lz4FrameDecoder? _decoder;
+    private readonly Lz4FrameEncoder? _encoder;
+    private readonly bool _leaveOpen;
+    private Stream? _stream;
+    private byte[]? _input;
+    private int _inputStart;
+    private int _inputEnd;
+    private bool _ended;
+    private byte[]? _output;
+    private int _outputSize;
+
+    /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
+    private int _asyncOperation;
+
+    /// <summary>
+    /// Compresses into <paramref name="stream"/>, with lz4frame's default preferences, or decompresses
+    /// from it; the stream disposes of <paramref name="stream"/> with itself.
+    /// </summary>
+    public Lz4Stream(Stream stream, CompressionMode mode)
+        : this(stream, mode, leaveOpen: false)
+    {
+    }
+
+    /// <summary>Compresses into <paramref name="stream"/>, with lz4frame's default preferences, or decompresses from it.</summary>
+    /// <param name="stream">Where the compressed data goes, or comes from.</param>
+    /// <param name="mode">Whether the stream compresses or decompresses.</param>
+    /// <param name="leaveOpen">Whether <paramref name="stream"/> stays open when this stream is disposed of.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written, or read, as the mode needs.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is neither mode.</exception>
+    public Lz4Stream(Stream stream, CompressionMode mode, bool leaveOpen)
+    {
+        if (mode is not (CompressionMode.Compress or CompressionMode.Decompress))
+        {
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "Unknown compression mode.");
+        }
+
+        _stream = Open(stream, mode == CompressionMode.Compress);
+        if (mode == CompressionMode.Compress)
+        {
+            _encoder = new Lz4FrameEncoder();
+        }
+        else
+        {
+            _decoder = new Lz4FrameDecoder();
+        }
+
+        _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>
+    /// Compresses into <paramref name="stream"/> at <paramref name="level"/>: <see cref="CompressionLevel.Optimal"/>
+    /// and <see cref="CompressionLevel.Fastest"/> lz4's default, level 0; <see cref="CompressionLevel.SmallestSize"/>
+    /// level 12; <see cref="CompressionLevel.NoCompression"/> the fastest level of all, which stores most
+    /// blocks as they are.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> is not a level.</exception>
+    public Lz4Stream(Stream stream, CompressionLevel level, bool leaveOpen = false)
+    {
+        int lz4Level = Level(level);
+        _stream = Open(stream, compress: true);
+        _encoder = new Lz4FrameEncoder(lz4Level);
+        _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>Compresses into <paramref name="stream"/> with <paramref name="options"/>.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
+    public Lz4Stream(Stream stream, Lz4FrameCompressionOptions options, bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _stream = Open(stream, compress: true);
+        _encoder = new Lz4FrameEncoder(options);
+        _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>
+    /// Compresses into <paramref name="stream"/> with <paramref name="encoder"/>, which the stream uses from
+    /// its current state, and leaves to its owner.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="encoder"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
+    public Lz4Stream(Stream stream, Lz4FrameEncoder encoder, bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(encoder);
+        _stream = Open(stream, compress: true);
+        _encoder = encoder;
+        _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>Decompresses <paramref name="stream"/> with <paramref name="options"/>: a dictionary, the checksums, legacy frames.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
+    public Lz4Stream(Stream stream, Lz4FrameDecompressionOptions options, bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _stream = Open(stream, compress: false);
+        _decoder = new Lz4FrameDecoder(options);
+        _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>
+    /// Decompresses <paramref name="stream"/> with <paramref name="decoder"/>, which the stream uses from
+    /// its current state, and leaves to its owner.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="decoder"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
+    public Lz4Stream(Stream stream, Lz4FrameDecoder decoder, bool leaveOpen = false)
+    {
+        ArgumentNullException.ThrowIfNull(decoder);
+        _stream = Open(stream, compress: false);
+        _decoder = decoder;
+        _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>The stream the compressed data goes to, or comes from.</summary>
+    public Stream BaseStream => _stream ?? throw new ObjectDisposedException(nameof(Lz4Stream));
+
+    /// <inheritdoc/>
+    public override bool CanRead => _stream is not null && _decoder is not null;
+
+    /// <inheritdoc/>
+    public override bool CanWrite => _stream is not null && _encoder is not null;
+
+    /// <inheritdoc/>
+    public override bool CanSeek => false;
+
+    /// <inheritdoc/>
+    public override long Length => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    /// <summary>
+    /// Pledges the size of the content the stream compresses, as <see cref="Lz4FrameEncoder.SetSourceLength"/>,
+    /// which the frame declares when the options ask for it; a content of another size is refused, with an
+    /// <see cref="InvalidDataException"/>.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="length"/> is negative.</exception>
+    /// <exception cref="InvalidOperationException">The stream decompresses, or has begun its frame.</exception>
+    public void SetSourceLength(long length)
+    {
+        ObjectDisposedException.ThrowIf(_stream is null, this);
+        if (_encoder is null)
+        {
+            throw new InvalidOperationException("A decompression stream has no source length to set.");
+        }
+
+        _encoder.SetSourceLength(length);
+    }
+
+    /// <inheritdoc/>
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return Read(buffer.AsSpan(offset, count));
+    }
+
+    /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
+    public override int Read(Span<byte> buffer)
+    {
+        Stream stream = Reading();
+        if (buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        while (true)
+        {
+            if (Decode(buffer, out int written))
+            {
+                return written;
+            }
+
+            Fill(stream.Read(InputBuffer().Span));
+        }
+    }
+
+    /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
+    public override int ReadByte()
+    {
+        Span<byte> one = stackalloc byte[1];
+        return Read(one) == 0 ? -1 : one[0];
+    }
+
+    /// <summary>
+    /// Decompresses the rest of the stream into <paramref name="destination"/>, through a buffer as large
+    /// as the largest block, which blocks decode straight into.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
+    public override void CopyTo(Stream destination, int bufferSize)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        Stream stream = Reading();
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopySize);
+        try
+        {
+            while (true)
+            {
+                bool done = Decode(buffer.AsSpan(0, CopySize), out int written);
+                if (written > 0)
+                {
+                    destination.Write(buffer, 0, written);
+                }
+                else if (done)
+                {
+                    return;
+                }
+
+                if (!done)
+                {
+                    Fill(stream.Read(InputBuffer().Span));
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    /// <inheritdoc cref="CopyTo(Stream, int)"/>
+    public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        Stream stream = Reading();
+        BeginAsync();
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopySize);
+        try
+        {
+            while (true)
+            {
+                bool done = Decode(buffer.AsSpan(0, CopySize), out int written);
+                if (written > 0)
+                {
+                    await destination.WriteAsync(buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
+                }
+                else if (done)
+                {
+                    return;
+                }
+
+                if (!done)
+                {
+                    int read = await stream.ReadAsync(InputBuffer(), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
+                    Fill(read);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+            EndAsync();
+        }
+    }
+
+    /// <inheritdoc/>
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Stream stream = Reading();
+        if (buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        BeginAsync();
+        try
+        {
+            while (true)
+            {
+                if (Decode(buffer.Span, out int written))
+                {
+                    return written;
+                }
+
+                int read = await stream.ReadAsync(InputBuffer(), cancellationToken).ConfigureAwait(false);
+                ThrowIfDisposed();
+                Fill(read);
+            }
+        }
+        finally
+        {
+            EndAsync();
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        Write(buffer.AsSpan(offset, count));
+    }
+
+    /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream decompresses.</exception>
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        Stream stream = Writing();
+        while (!buffer.IsEmpty)
+        {
+            ReadOnlySpan<byte> piece = buffer[..Math.Min(buffer.Length, WriteChunk)];
+            while (true)
+            {
+                OperationStatus status = Encode(piece, out int consumed, out int written);
+                WriteOutput(stream, written);
+                piece = piece[consumed..];
+                buffer = buffer[consumed..];
+                if (status == OperationStatus.Done && piece.IsEmpty)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void WriteByte(byte value) => Write([value]);
+
+    /// <inheritdoc/>
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream decompresses.</exception>
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Stream stream = Writing();
+        BeginAsync();
+        try
+        {
+            while (!buffer.IsEmpty)
+            {
+                ReadOnlyMemory<byte> piece = buffer[..Math.Min(buffer.Length, WriteChunk)];
+                while (true)
+                {
+                    OperationStatus status = Encode(piece.Span, out int consumed, out int written);
+                    if (written > 0)
+                    {
+                        await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                        ThrowIfDisposed();
+                    }
+
+                    piece = piece[consumed..];
+                    buffer = buffer[consumed..];
+                    if (status == OperationStatus.Done && piece.IsEmpty)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            EndAsync();
+        }
+    }
+
+    /// <summary>
+    /// Compressing, compresses what was written so far as a block (<c>LZ4F_flush</c>), so that it can be
+    /// decoded without the rest, and flushes the underlying stream. Decompressing, does nothing.
+    /// </summary>
+    public override void Flush()
+    {
+        ThrowIfDisposed();
+        EnsureNoAsyncOperation();
+        if (_encoder is null)
+        {
+            return;
+        }
+
+        OperationStatus status;
+        do
+        {
+            status = Checked(_encoder.Flush(OutputBuffer(), out int written));
+            WriteOutput(_stream, written);
+        }
+        while (status != OperationStatus.Done);
+
+        _stream.Flush();
+    }
+
+    /// <inheritdoc cref="Flush()"/>
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        EnsureNoAsyncOperation();
+        if (_encoder is null)
+        {
+            return;
+        }
+
+        Stream stream = _stream;
+        BeginAsync();
+        try
+        {
+            OperationStatus status;
+            do
+            {
+                status = Checked(_encoder.Flush(OutputBuffer(), out int written));
+                if (written > 0)
+                {
+                    await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
+                }
+            }
+            while (status != OperationStatus.Done);
+
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            EndAsync();
+        }
+    }
+
+    /// <inheritdoc/>
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    /// <summary>
+    /// Compressing, ends the frame (<c>LZ4F_compressEnd</c>), then releases the underlying stream, unless
+    /// it is left open.
+    /// </summary>
+    /// <exception cref="InvalidDataException">The content differs from the source length set.</exception>
+    /// <remarks>
+    /// Disposed of while an asynchronous read or write runs, the stream leaves that operation its
+    /// buffers, which the garbage collector then takes, rather than return them to their pool, where the
+    /// underlying stream could still be filling or sending them; nor does it end the frame, whose bytes
+    /// would go through the same buffer. The operation then fails with an
+    /// <see cref="ObjectDisposedException"/> once the underlying stream completes it.
+    /// </remarks>
+    protected override void Dispose(bool disposing)
+    {
+        try
+        {
+            if (disposing && !AsyncOperationActive && _stream is { } stream && _encoder is not null)
+            {
+                OperationStatus status;
+                do
+                {
+                    status = EndFrame(out int written);
+                    WriteOutput(stream, written);
+                }
+                while (status != OperationStatus.Done);
+            }
+        }
+        finally
+        {
+            if (disposing)
+            {
+                Release()?.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <inheritdoc cref="Dispose(bool)"/>
+    public override async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (!AsyncOperationActive && _stream is { } stream && _encoder is not null)
+            {
+                OperationStatus status;
+                do
+                {
+                    status = EndFrame(out int written);
+                    if (written > 0)
+                    {
+                        await stream.WriteAsync(_output.AsMemory(0, written)).ConfigureAwait(false);
+                    }
+                }
+                while (status != OperationStatus.Done);
+            }
+        }
+        finally
+        {
+            if (Release() is { } stream)
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    private static Stream Open(Stream stream, bool compress)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (compress ? !stream.CanWrite : !stream.CanRead)
+        {
+            throw new ArgumentException(compress ? "The stream cannot be written." : "The stream cannot be read.", nameof(stream));
+        }
+
+        return stream;
+    }
+
+    private static int Level(CompressionLevel level) => level switch
+    {
+        CompressionLevel.Optimal => 0,
+        CompressionLevel.Fastest => 0,
+        CompressionLevel.NoCompression => Lz4Compressor.MinLevel,
+        CompressionLevel.SmallestSize => Lz4Compressor.MaxLevel,
+        _ => throw new ArgumentOutOfRangeException(nameof(level), level, "Unknown compression level."),
+    };
+
+    private Stream Reading()
+    {
+        ThrowIfDisposed();
+        EnsureNoAsyncOperation();
+        return _decoder is not null ? _stream : throw new InvalidOperationException("A compression stream cannot be read.");
+    }
+
+    private Stream Writing()
+    {
+        ThrowIfDisposed();
+        EnsureNoAsyncOperation();
+        return _encoder is not null ? _stream : throw new InvalidOperationException("A decompression stream cannot be written.");
+    }
+
+    [MemberNotNull(nameof(_stream))]
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_stream is null, this);
+
+    private bool AsyncOperationActive => Volatile.Read(ref _asyncOperation) != 0;
+
+    private void BeginAsync()
+    {
+        if (Interlocked.Exchange(ref _asyncOperation, 1) != 0)
+        {
+            ThrowOperationActive();
+        }
+    }
+
+    private void EndAsync() => Volatile.Write(ref _asyncOperation, 0);
+
+    private void EnsureNoAsyncOperation()
+    {
+        if (AsyncOperationActive)
+        {
+            ThrowOperationActive();
+        }
+    }
+
+    [DoesNotReturn]
+    private static void ThrowOperationActive() =>
+        throw new InvalidOperationException("An asynchronous operation is still running on this stream: one at a time.");
+
+    /// <summary>
+    /// The stream, let go of: returned to be disposed of unless left open; the buffers returned, unless an
+    /// asynchronous operation still uses them. Once only.
+    /// </summary>
+    private Stream? Release()
+    {
+        Stream? stream = _stream;
+        if (stream is null)
+        {
+            return null;
+        }
+
+        _stream = null;
+        if (!AsyncOperationActive)
+        {
+            Return(ref _input);
+            Return(ref _output);
+        }
+
+        return _leaveOpen ? null : stream;
+
+        static void Return(ref byte[]? buffer)
+        {
+            if (buffer is { } rented)
+            {
+                buffer = null;
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+    }
+
+    private void WriteOutput(Stream stream, int written)
+    {
+        if (written > 0)
+        {
+            stream.Write(_output.AsSpan(0, written));
+        }
+    }
+
+    /// <summary>The output buffer, for the encoder to compress into: room for a whole piece of a write.</summary>
+    private Span<byte> OutputBuffer()
+    {
+        if (_output is null)
+        {
+            _outputSize = (int)_encoder!.GetMaxCompressedLength(WriteChunk);
+            _output = ArrayPool<byte>.Shared.Rent(_outputSize);
+        }
+
+        return _output.AsSpan(0, _outputSize);
+    }
+
+    private OperationStatus Encode(ReadOnlySpan<byte> source, out int consumed, out int written) =>
+        Checked(_encoder!.Compress(source, OutputBuffer(), out consumed, out written, isFinalBlock: false));
+
+    private OperationStatus EndFrame(out int written) =>
+        Checked(_encoder!.Compress(default, OutputBuffer(), out _, out written, isFinalBlock: true));
+
+    private static OperationStatus Checked(OperationStatus status) =>
+        status != OperationStatus.InvalidData
+            ? status
+            : throw new InvalidDataException("The content differs from the source length set, which the frame declares.");
+
+    /// <summary>Decodes what the input holds into <paramref name="buffer"/>.</summary>
+    /// <returns>
+    /// Whether the read can return: some content written, the stream ended, or the buffer full; false
+    /// when the input must be filled first.
+    /// </returns>
+    private bool Decode(Span<byte> buffer, out int written)
+    {
+        written = 0;
+        while (true)
+        {
+            OperationStatus status = _decoder!.Decompress(
+                _input.AsSpan(_inputStart, _inputEnd - _inputStart), buffer[written..], out int consumed, out int wrote);
+            _inputStart += consumed;
+            written += wrote;
+            switch (status)
+            {
+                case OperationStatus.Done:
+                    // The next frame, while there is input and room for its content.
+                    if (written == buffer.Length || (_inputStart == _inputEnd && (written > 0 || _ended)))
+                    {
+                        return written > 0 || _ended;
+                    }
+
+                    break;
+
+                case OperationStatus.DestinationTooSmall:
+                    return true;
+
+                case OperationStatus.NeedMoreData:
+                    if (written > 0)
+                    {
+                        return true;
+                    }
+
+                    if (_ended)
+                    {
+                        return _decoder.InFrame
+                            ? throw new InvalidDataException("The LZ4 stream ends inside a frame.")
+                            : true;
+                    }
+
+                    return false;
+
+                default:
+                    throw new InvalidDataException($"The data is not valid LZ4: {_decoder.LastError}.");
+            }
+        }
+    }
+
+    /// <summary>The input buffer, emptied, for the next read of the underlying stream.</summary>
+    private Memory<byte> InputBuffer()
+    {
+        _input ??= ArrayPool<byte>.Shared.Rent(InputSize);
+        _inputStart = 0;
+        _inputEnd = 0;
+        return _input.AsMemory(0, InputSize);
+    }
+
+    /// <summary>Takes the result of a read of the underlying stream: its byte count, 0 at its end.</summary>
+    private void Fill(int read)
+    {
+        _inputEnd = read;
+        _ended = read == 0;
+    }
+}
