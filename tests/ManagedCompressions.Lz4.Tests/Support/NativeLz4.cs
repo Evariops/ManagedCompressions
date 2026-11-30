@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace ManagedCompressions.Lz4.Tests;
@@ -92,14 +93,18 @@ internal static unsafe class NativeLz4
 
     private static nint Export(string name) => NativeLibrary.GetExport(Library, name);
 
-    private static string RepositoryRoot()
+    /// <summary>
+    /// The repository this file was compiled from: where the fuzzing harness, which links it, runs
+    /// from wherever it was published.
+    /// </summary>
+    private static string RepositoryRoot([CallerFilePath] string here = "")
     {
-        string? directory = AppContext.BaseDirectory;
+        string? directory = Path.GetDirectoryName(here);
         while (directory is not null && !File.Exists(Path.Combine(directory, "ManagedCompressions.slnx")))
         {
             directory = Path.GetDirectoryName(directory);
         }
 
-        return directory ?? throw new DirectoryNotFoundException("ManagedCompressions.slnx not found above " + AppContext.BaseDirectory);
+        return directory ?? string.Empty;
     }
 }
