@@ -3,6 +3,7 @@
     <Project Path="src/ManagedCompressions.Zstd/ManagedCompressions.Zstd.csproj" />
     <Project Path="src/ManagedCompressions.Lz4/ManagedCompressions.Lz4.csproj" />
     <Project Path="src/ManagedCompressions.Brotli/ManagedCompressions.Brotli.csproj" />
+    <Project Path="src/ManagedCompressions.Xz/ManagedCompressions.Xz.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/ManagedCompressions.Zstd.Tests/ManagedCompressions.Zstd.Tests.csproj" />

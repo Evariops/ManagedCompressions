@@ -163,6 +163,8 @@ internal static unsafe class NativeLzma
     private static readonly nint Library = Load(out Name);
 
     private static readonly delegate* unmanaged<uint> VersionNumberFn = (delegate* unmanaged<uint>)Export("lzma_version_number");
+    private static readonly delegate* unmanaged<byte*, nuint, ulong, ulong> Crc64Fn = (delegate* unmanaged<byte*, nuint, ulong, ulong>)Export("lzma_crc64");
+    private static readonly delegate* unmanaged<byte*, nuint, uint, uint> Crc32Fn = (delegate* unmanaged<byte*, nuint, uint, uint>)Export("lzma_crc32");
     private static readonly delegate* unmanaged<LzmaOptions*, uint, byte> LzmaPresetFn = (delegate* unmanaged<LzmaOptions*, uint, byte>)Export("lzma_lzma_preset");
     private static readonly delegate* unmanaged<nuint, nuint> StreamBufferBoundFn = (delegate* unmanaged<nuint, nuint>)Export("lzma_stream_buffer_bound");
     private static readonly delegate* unmanaged<Filter*, nint, byte*, nuint, byte*, nuint*, nuint, Ret> RawBufferEncodeFn =
@@ -183,6 +185,24 @@ internal static unsafe class NativeLzma
 
     /// <summary><c>lzma_version_number</c>: major * 10000000 + minor * 10000 + patch * 10 + stability (2 = stable).</summary>
     public static uint VersionNumber => VersionNumberFn();
+
+    /// <summary><c>lzma_crc64</c>: the CRC-64 of <paramref name="crc"/>'s data followed by <paramref name="data"/>.</summary>
+    public static ulong Crc64(ReadOnlySpan<byte> data, ulong crc = 0)
+    {
+        fixed (byte* p = data)
+        {
+            return Crc64Fn(p, (nuint)data.Length, crc);
+        }
+    }
+
+    /// <summary><c>lzma_crc32</c>.</summary>
+    public static uint Crc32(ReadOnlySpan<byte> data, uint crc = 0)
+    {
+        fixed (byte* p = data)
+        {
+            return Crc32Fn(p, (nuint)data.Length, crc);
+        }
+    }
 
     /// <summary><c>lzma_stream_buffer_bound</c>.</summary>
     public static long StreamBufferBound(long length) => (long)StreamBufferBoundFn((nuint)length);
