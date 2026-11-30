@@ -146,7 +146,8 @@ internal sealed unsafe class LzWindow
     /// </summary>
     public void Init(uint windowSize)
     {
-        uint size = Math.Min(Size, windowSize);
+        // Held to the input, the window keeps the room after it that liblzma's keeps, so that it never moves.
+        uint size = (uint)Math.Min(Size, (long)windowSize + KeepSizeAfter);
         if (_buffer.Length < size + CompareExtra)
         {
             _buffer = GC.AllocateUninitializedArray<byte>((int)(size + CompareExtra), pinned: true);
