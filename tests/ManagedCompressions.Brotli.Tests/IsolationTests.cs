@@ -59,9 +59,14 @@ public sealed class IsolationTests
                 first ??= $"stream {i}, pool 0x11: {a}; pool 0xEE: {b}";
             }
 
-            // Checked after the comparisons: a decoder that fails it must still be compared.
-            reused.Reset();
-            earlierRefused += Feed(reused, earlier, seed).Status == OperationStatus.Done ? 0 : 1;
+            // Every other stream right after the last one, decoded or refused; the others after a valid
+            // one, checked after the comparisons: a decoder that fails it must still be compared.
+            if (i % 2 == 0)
+            {
+                reused.Reset();
+                earlierRefused += Feed(reused, earlier, seed).Status == OperationStatus.Done ? 0 : 1;
+            }
+
             reused.Reset();
             Outcome c = Feed(reused, stream, seed);
             if (!a.SameAs(c))
@@ -76,30 +81,48 @@ public sealed class IsolationTests
     }
 
     /// <summary>
-    /// The one-shot decoder, kept from stream to stream, against a new one: whatever stream it decoded
-    /// before, each stream decodes to the same verdict and content.
+    /// The one-shot decoder, which decodes into the caller's destination, kept from stream to stream,
+    /// against a new one, and a new one made on pinned memory dirtied with one byte then another (its
+    /// tables are allocated uninitialized): each stream decodes to the same verdict and content, and
+    /// leaves the same bytes in the whole destination, past the content too. Right after a refused
+    /// stream as well as after a decoded one.
     /// </summary>
     [Fact]
     public void A_stream_decodes_alike_in_one_shot_whatever_the_decoder_decoded_before()
     {
+        const int Room = 1 << 17;
         byte[][] corpus = Corpus.Value;
         byte[] earlier = Compress(DataKinds.Generate("json", 60_000, 98), 11, 16);
         var random = new Random(20261129);
         var reused = new BrotliDecompressor();
-        byte[] freshOutput = new byte[MaxContent];
-        byte[] reusedOutput = new byte[MaxContent];
+        byte[] scratch = new byte[Room];
+        byte[] freshOutput = new byte[Room];
+        byte[] reusedOutput = new byte[Room];
         int differ = 0;
         string? first = null;
         for (int i = 0; i < Trials; i++)
         {
             byte[] stream = Mutate(random, corpus[random.Next(corpus.Length)]);
-            int capacity = random.Next(3) == 0 ? random.Next(MaxContent) : MaxContent;
+            int capacity = random.Next(3) == 0 ? random.Next(Room) : Room;
+            freshOutput.AsSpan(0, capacity).Fill(0xC3);
+            reusedOutput.AsSpan(0, capacity).Fill(0xC3);
+            if (i % 100 == 0)
+            {
+                DirtyPinnedHeap((byte)(i / 100 % 2 == 0 ? 0x11 : 0xEE));
+            }
+
             var fresh = new BrotliDecompressor();
             OperationStatus a = fresh.Decompress(stream, freshOutput.AsSpan(0, capacity), out int aConsumed, out int aWritten);
-            Assert.Equal(OperationStatus.Done, reused.Decompress(earlier, reusedOutput, out _, out _));
+
+            // Every other stream right after the last one, decoded or refused; the others after a valid one.
+            if (i % 2 == 0)
+            {
+                Assert.Equal(OperationStatus.Done, reused.Decompress(earlier, scratch, out _, out _));
+            }
+
             OperationStatus b = reused.Decompress(stream, reusedOutput.AsSpan(0, capacity), out int bConsumed, out int bWritten);
             if (a != b || fresh.LastError != reused.LastError || aConsumed != bConsumed || aWritten != bWritten
-                || !freshOutput.AsSpan(0, aWritten).SequenceEqual(reusedOutput.AsSpan(0, bWritten)))
+                || !freshOutput.AsSpan(0, capacity).SequenceEqual(reusedOutput.AsSpan(0, capacity)))
             {
                 differ++;
                 first ??= $"stream {i}: new {a} ({fresh.LastError}) {aConsumed}/{aWritten}, reused {b} ({reused.LastError}) {bConsumed}/{bWritten}";
@@ -107,6 +130,28 @@ public sealed class IsolationTests
         }
 
         Assert.True(differ == 0, $"of {Trials} streams, {differ} decode otherwise after another stream; first: {first}");
+    }
+
+    /// <summary>
+    /// Pinned arrays filled with <paramref name="fill"/>, then let go and collected: the pinned heap's next
+    /// allocations that skip clearing may land on that memory.
+    /// </summary>
+    private static void DirtyPinnedHeap(byte fill)
+    {
+        var arrays = new List<byte[]>();
+        for (int size = 4096; size <= 1 << 20; size <<= 1)
+        {
+            for (int n = 0; n < 2; n++)
+            {
+                byte[] array = GC.AllocateUninitializedArray<byte>(size, pinned: true);
+                array.AsSpan().Fill(fill);
+                arrays.Add(array);
+            }
+        }
+
+        arrays.Clear();
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
     }
 
     /// <summary>Content of every kind and three sizes, at qualities and windows across their ranges.</summary>
