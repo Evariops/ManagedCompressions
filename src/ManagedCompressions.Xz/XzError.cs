@@ -109,4 +109,10 @@ public enum XzError
 
     /// <summary>The padding after a stream is not a multiple of four zero bytes: <c>LZMA_DATA_ERROR</c>.</summary>
     StreamPadding,
+
+    /// <summary>
+    /// A block declares a dictionary larger than <see cref="XzDecompressionOptions.MaxDictionarySize"/>
+    /// allows an <see cref="XzDecoder"/>: liblzma's <c>LZMA_MEMLIMIT_ERROR</c>.
+    /// </summary>
+    DictionaryTooLarge,
 }

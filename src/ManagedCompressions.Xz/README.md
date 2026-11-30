@@ -10,8 +10,10 @@ defines.
   and `LastError` names the check that failed. The tests compare it with liblzma on xz-utils' own test
   files, on files liblzma writes with every check, filter and layout of blocks, and on hundreds of
   thousands of corrupted and truncated ones.
-- The destination is the dictionary: decompressing allocates nothing, whatever the file declares. A
-  warm decompressor allocates nothing at all.
+- One call reads a whole file into a destination that is also its dictionary: it allocates nothing,
+  whatever the file declares. `XzDecoder` and `XzStream` read files of any size as they arrive, in a
+  window bounded by the dictionary size a block declares, up to a limit of yours. A warm decompressor
+  or decoder allocates nothing at all.
 
 ManagedCompressions.Xz is an independent implementation of the format. It is not affiliated with the
 XZ Utils project. Compression is not there yet.
@@ -53,6 +55,25 @@ larger destination. `TryGetUncompressedLength` reads the size of the content fro
 the footer and the index of each stream: a claim, checked for nothing but the CRC32 of the fields it
 reads, so allocate from it only up to a limit of your own.
 
+### Streams
+
+```csharp
+using (var xz = new XzStream(File.OpenRead("data.tar.xz"), CompressionMode.Decompress))
+using (var tar = new TarReader(xz))
+{
+    // ...
+}
+```
+
+`XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
+decoders: `Done` at the end of each stream, and again after stream padding, where the input may end;
+`NeedMoreData` when it has taken the whole source inside a stream; `DestinationTooSmall` with more
+content to come; `InvalidData`, with `LastError`. Each LZMA2 chunk decodes whole into a window: the
+dictionary a block declares and half as much again, 2 MiB at least, or the block's declared size when
+smaller. A block declaring a dictionary over `XzDecompressionOptions.MaxDictionarySize`, 128 MiB by
+default and 1 GiB at most, is refused (`DictionaryTooLarge`), as liblzma refuses a stream over its memory
+limit.
+
 ### Options
 
 ```csharp
@@ -60,6 +81,7 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 {
     IgnoreChecks = true,              // liblzma's LZMA_IGNORE_CHECK: the blocks' checks go unverified
     RejectUnsupportedChecks = true,   // refuse a check ID the format reserves, which liblzma skips
+    MaxDictionarySize = 64 << 20,     // XzDecoder and XzStream: the largest dictionary a block may declare
 });
 ```
 
@@ -76,8 +98,8 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 - **The index** of each stream, verified against the blocks in constant memory, as liblzma's
   `lzma_index_hash` does: the count, the sums of the sizes, and a SHA-256 of the records in order.
 
-Not read: `.lzma` files (LZMA_Alone), lzip's `.lz`, raw LZMA streams, and streams in pieces; inputs over
-2 GiB.
+Not read: `.lzma` files (LZMA_Alone), lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
+(`XzStream` reads them).
 
 ## Where it differs from liblzma
 

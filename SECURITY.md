@@ -21,6 +21,9 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
   `lzma_stream_decoder` refuses, with the check that failed (`LastError`), and
   `OperationStatus.DestinationTooSmall` for one whose content does not fit, without decoding past the
   destination's end.
+- `XzDecoder.Decompress` returns `OperationStatus.InvalidData` for a stream liblzma's streaming decoder
+  refuses, however it arrives, and for a block declaring a dictionary over the decoder's
+  `MaxDictionarySize` (`DictionaryTooLarge`).
 
 None reads nor writes outside the spans it is given, and none allocates what the input asks for:
 a decompressor's memory is bounded by the format's block size and by the dictionary the caller passes,
@@ -29,10 +32,13 @@ it decodes, which `ZstdDecompressionOptions.MaxWindowLog` bounds: 128 MiB and a 
 `BrotliDecompressor` holds its prefix codes, at most 256 of each kind and a few megabytes, whatever the
 stream's size: the destination is its window. An `Lz4FrameDecoder` holds a block, gathered, and a window
 of a block and 128 KiB: 8.2 MiB at most, for frames of 4 MiB blocks, and 16.2 MiB for legacy frames,
-read only on request, whatever the frame declares. An `XzDecompressor` holds LZMA's probabilities, 28 KiB,
-whatever the file declares: the destination is its dictionary, and it verifies each index against its
-stream's blocks in constant memory. The tests fuzz the decoders with each buffer
-placed against an inaccessible memory page, so that a single byte read or written out of bounds faults.
+read only on request, whatever the frame declares. An `XzDecompressor` holds LZMA's probabilities,
+28 KiB, whatever the file declares: the destination is its dictionary, and it verifies each index
+against its stream's blocks in constant memory. An `XzDecoder` holds a window of the dictionary a block
+declares and half as much again, at most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB
+by default), and a chunk of input, 64 KiB: a block that declares more is refused. The tests fuzz the
+decoders with each buffer placed against an inaccessible memory page, so that a single byte read or
+written out of bounds faults.
 
 ## What is not
 

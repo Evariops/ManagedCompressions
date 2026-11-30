@@ -127,13 +127,13 @@ internal sealed unsafe class LzmaDecoder
     /// <param name="input">The chunk's compressed bytes, from its range coder's first byte.</param>
     /// <param name="inputEnd">Where the input ends: the chunk's compressed end and one byte more, as liblzma reads it, or the source's end before that.</param>
     /// <param name="consumed">The input read, up to the input's end.</param>
-    /// <param name="dictionary">The output at the last dictionary reset: no distance reaches before it.</param>
+    /// <param name="sinceReset">The content decoded since the last dictionary reset, up to <paramref name="position"/>: the positions' low bits, and the reach of distances. The output holds at least as much of it as the dictionary's size before <paramref name="position"/>.</param>
     /// <param name="dictionarySize">The dictionary's size, as liblzma rounds it: no distance reaches farther.</param>
     /// <param name="position">Where the chunk's content starts; on return, where decoding stopped.</param>
     /// <param name="chunkEnd">Where the chunk's content ends.</param>
     /// <param name="outputEnd">Where the output ends.</param>
     public LzmaStatus DecodeChunk(
-        byte* input, byte* inputEnd, out nint consumed, byte* dictionary, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd)
+        byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd)
     {
         consumed = 0;
 
@@ -178,6 +178,12 @@ internal sealed unsafe class LzmaDecoder
         int lc = _lc;
         uint literalMask = _literalMask;
         LzmaStatus status;
+
+        // Positions count from the last dictionary reset, wherever it lies; before the first byte
+        // after it, there is no previous byte and nothing to repeat.
+        uint originLow = (uint)sinceReset - (uint)(nuint)position;
+        long originSince = sinceReset - (long)(nint)position;
+        byte* firstByte = sinceReset == 0 ? position : null;
 
         fixed (ushort* probs = _probabilities)
         fixed (byte* tail = _tail)
@@ -234,14 +240,15 @@ internal sealed unsafe class LzmaDecoder
                 // stops where it would write.
                 extra = pos == limit;
 
-                // SAFETY: the dictionary is the output from `dictionary` to `pos`, within the output.
-                uint offset = (uint)(pos - dictionary);
+                // SAFETY: the caller keeps the dictionary in the output before `position`, and distances are
+                // checked against it: reads stay from HistoryStart to `pos`.
+                uint offset = (uint)(nuint)pos + originLow;
                 uint posState = offset & posMask;
                 ushort* prob = probs + IsMatch + (state << 4) + posState;
                 if (DecodeBit(prob, ref range, ref code, ref inp) == 0)
                 {
                     // A literal, in the coder of its position's low bits and the previous byte's high ones.
-                    uint previous = pos > dictionary ? pos[-1] : 0u;
+                    uint previous = pos == firstByte ? 0u : pos[-1];
                     ushort* literal = probs + Literal + (3 * ((((offset << 8) + previous) & literalMask) << lc));
                     uint symbol = 1;
                     if (state < LiteralStates)
@@ -256,7 +263,7 @@ internal sealed unsafe class LzmaDecoder
                     else
                     {
                         state = state <= 9 ? state - 3 : state - 6;
-                        Bounds.Within(pos - rep0 - 1, 1, dictionary, pos);
+                        Bounds.Within(pos - rep0 - 1, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
                         uint matchByte = pos[-(nint)rep0 - 1];
                         uint bitOffset = 0x100;
                         do
@@ -361,7 +368,8 @@ internal sealed unsafe class LzmaDecoder
 
                     // dict_is_distance_valid: within what the dictionary holds. The end of payload
                     // marker, a distance of 2^32 - 1, is refused here too, as LZMA2 refuses it.
-                    nint full = Math.Min((nint)(pos - dictionary), dictionarySize);
+                    long since = originSince + (long)(nint)pos;
+                    nint full = since < dictionarySize ? (nint)since : dictionarySize;
                     if (rep0 >= (nuint)full)
                     {
                         status = LzmaStatus.Corrupt;
@@ -371,7 +379,7 @@ internal sealed unsafe class LzmaDecoder
                 else
                 {
                     // A repeated match: nothing to repeat before the first byte.
-                    if (pos == dictionary)
+                    if (pos == firstByte)
                     {
                         status = inTail && inp > realEnd ? LzmaStatus.InputEnd : LzmaStatus.Corrupt;
                         break;
@@ -395,7 +403,7 @@ internal sealed unsafe class LzmaDecoder
                                 break;
                             }
 
-                            Bounds.Within(pos - rep0 - 1, 1, dictionary, pos);
+                            Bounds.Within(pos - rep0 - 1, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
                             Bounds.Within(pos, 1, pos, limit);
                             *pos = pos[-(nint)rep0 - 1];
                             pos++;
@@ -441,7 +449,7 @@ internal sealed unsafe class LzmaDecoder
                 nint room = (nint)(limit - pos);
                 nint count = Math.Min((nint)length, room);
                 byte* from = pos - rep0 - 1;
-                Bounds.Within(from, 1, dictionary, pos);
+                Bounds.Within(from, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
                 Bounds.Within(pos, count, pos, limit);
                 if (rep0 + 1 >= (nuint)count)
                 {
@@ -474,6 +482,10 @@ internal sealed unsafe class LzmaDecoder
         position = pos;
         return status;
     }
+
+    /// <summary>The first byte a distance may reach, for the assertions: the dictionary before the chunk.</summary>
+    private static byte* HistoryStart(byte* position, long sinceReset, nint dictionarySize) =>
+        position - (nint)Math.Min(sinceReset, (long)dictionarySize);
 
     /// <summary>One bit in its probability: <c>rc_if_0</c>, <c>rc_update_0</c>, <c>rc_update_1</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

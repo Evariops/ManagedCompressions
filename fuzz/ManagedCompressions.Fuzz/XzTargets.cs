@@ -116,3 +116,107 @@ internal static class XzTargets
         yield return [0, .. XzSamples.Encode([], 0, NativeLzma.Check.None, 0, 0, XzSamples.Layout.OneShot, random)];
     }
 }
+
+/// <summary>ManagedCompressions.Xz's streaming decoder against liblzma 5.8.4's streaming decoder.</summary>
+internal static class XzStreamTargets
+{
+    private const int MaxContent = 1 << 23;
+
+    private static readonly GuardedBuffer Source = new(1 << 22);
+    private static readonly GuardedBuffer Destination = new(1 << 17);
+    private static readonly XzDecoder Decoder = new();
+    private static readonly XzDecoder Unchecked = new(new XzDecompressionOptions { IgnoreChecks = true });
+    private static readonly System.IO.MemoryStream Content = new();
+
+    /// <summary>
+    /// <c>[flags][seed][file]</c>. Flags: bit 0, the checks not verified (by both). The seed draws the
+    /// pieces the file arrives in, from a byte to all of it, and the destinations, from nothing to 128 KiB.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="XzDecoder"/>, reused after <see cref="XzDecoder.Reset"/>: every call within its spans,
+    /// taking the whole piece when it needs more, filling the destination when it lacks room; at the end of
+    /// the input, the verdict and the content of liblzma's <c>lzma_stream_decoder</c> with
+    /// <c>LZMA_CONCATENATED</c>, given the whole file with <c>LZMA_FINISH</c>.
+    /// </remarks>
+    public static void Decompress(ReadOnlySpan<byte> input)
+    {
+        if (input.Length < 2)
+        {
+            return;
+        }
+
+        bool ignoreChecks = (input[0] & 1) != 0;
+        var random = new Random(input[1]);
+        ReadOnlySpan<byte> file = input[2..];
+        if (file.Length > Source.Capacity)
+        {
+            return;
+        }
+
+        uint flags = NativeLzma.Concatenated | (ignoreChecks ? NativeLzma.IgnoreCheck : 0);
+        NativeLzma.Ret oracle = NativeLzma.StreamDecode(file, flags, out byte[] expected, maxContent: MaxContent);
+        if (oracle == NativeLzma.Ret.MemError)
+        {
+            return;
+        }
+
+        XzDecoder decoder = ignoreChecks ? Unchecked : Decoder;
+        decoder.Reset();
+        Content.SetLength(0);
+        int position = 0;
+        XzError error;
+        while (true)
+        {
+            int piece = Math.Min(file.Length - position, random.Next(4) switch { 0 => 1, 1 => random.Next(1, 40), 2 => random.Next(1, 70_000), _ => file.Length });
+            int room = random.Next(4) switch { 0 => random.Next(0, 2), 1 => random.Next(0, 100), 2 => random.Next(0, 70_000), _ => Destination.Capacity };
+            Span<byte> src = Source.AtEnd(piece);
+            file.Slice(position, piece).CopyTo(src);
+            Span<byte> dst = Destination.AtEnd(room);
+            OperationStatus status = decoder.Decompress(src, dst, out int consumed, out int written);
+            if (consumed < 0 || consumed > piece || written < 0 || written > room
+                || (status == OperationStatus.NeedMoreData && consumed != piece)
+                || (status == OperationStatus.DestinationTooSmall && written != room))
+            {
+                throw new FuzzFailure($"{status}: consumed {consumed} of {piece}, wrote {written} into {room}");
+            }
+
+            position += consumed;
+            Content.Write(dst[..written]);
+            if (Content.Length > MaxContent + (1 << 17))
+            {
+                throw new FuzzFailure($"more content than liblzma's {expected.Length} bytes");
+            }
+
+            if (status == OperationStatus.InvalidData)
+            {
+                error = decoder.LastError;
+                break;
+            }
+
+            if (position == file.Length && status is OperationStatus.Done or OperationStatus.NeedMoreData)
+            {
+                error = decoder.EndOfInput();
+                break;
+            }
+        }
+
+        if (XzVerdict.Kind(error) != oracle)
+        {
+            throw new FuzzFailure($"liblzma says {oracle}; the decoder {error}");
+        }
+
+        if (error == XzError.None && !Content.GetBuffer().AsSpan(0, (int)Content.Length).SequenceEqual(expected))
+        {
+            throw new FuzzFailure($"the content differs: {Content.Length} bytes, liblzma's {expected.Length}");
+        }
+    }
+
+    public static IEnumerable<byte[]> DecompressSeeds()
+    {
+        var random = new Random(43);
+        foreach (byte[] seed in XzTargets.DecompressSeeds())
+        {
+            yield return [(byte)random.Next(2), (byte)random.Next(256), .. seed.AsSpan(1)];
+        }
+    }
+}
