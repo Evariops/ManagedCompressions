@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using ManagedCompressions.Lz4;
+using ManagedCompressions.Lz4.Tests;
 using ManagedCompressions.Zstd;
 using ManagedCompressions.Zstd.Internal;
 using ManagedCompressions.Zstd.Tests.Support;
@@ -718,7 +719,7 @@ internal static unsafe class ZstdTargets
 }
 
 /// <summary>
-/// ManagedCompressions.Lz4 against lz4 1.10.0, the sources and destinations against inaccessible
+/// ManagedCompressions.Lz4 against lz4 (liblz4_ref), the sources and destinations against inaccessible
 /// pages.
 /// </summary>
 internal static class Lz4Targets
@@ -763,7 +764,7 @@ internal static class Lz4Targets
         Span<byte> dst = Destination.AtEnd(capacity);
 
         bool decoded = Lz4Block.TryDecompress(src, dst, out int written);
-        int expected = Native.Lz4Decompress(block, Expected.AsSpan(0, capacity));
+        int expected = NativeLz4.Decompress(block, Expected.AsSpan(0, capacity));
         if (!decoded)
         {
             if (written != 0)
@@ -896,7 +897,7 @@ internal static class Lz4Targets
         content.CopyTo(src);
         Span<byte> dst = Destination.AtEnd(Lz4Compressor.GetMaxCompressedLength(content.Length));
         int size = compressor.Compress(src, dst);
-        byte[] expected = Native.Lz4Compress(content, level);
+        byte[] expected = NativeLz4.Compress(content, level);
         if (!expected.AsSpan().SequenceEqual(dst[..size]))
         {
             throw new FuzzFailure($"level {level}: {size} bytes where lz4 writes {expected.Length}");
@@ -917,7 +918,7 @@ internal static class Lz4Targets
         foreach (string kind in DataKinds.All)
         {
             byte[] content = DataKinds.Generate(kind, 200 + (seed * 1499 % 16_000), seed + 1);
-            byte[] block = Native.Lz4Compress(content, levels[seed % levels.Length]);
+            byte[] block = NativeLz4.Compress(content, levels[seed % levels.Length]);
             yield return [(byte)content.Length, (byte)(content.Length >> 8), (byte)(content.Length >> 16), .. block];
             seed++;
         }
