@@ -224,5 +224,8 @@ public sealed class XzCompressionOptions
         set => _check = Enum.IsDefined(value) ? value : throw new ArgumentOutOfRangeException(nameof(value), value, "Not a check.");
     }
 
+    /// <summary>The filters before LZMA2, at most three, applied in this order at compression: none by default.</summary>
+    public System.Collections.Generic.IList<XzFilter> Filters { get; } = new System.Collections.Generic.List<XzFilter>();
+
     internal Internal.LzmaEncoderOptions EncoderOptions() => (Lzma2 ?? LzmaOptions.FromPreset(_preset, Extreme)).ToEncoderOptions();
 }

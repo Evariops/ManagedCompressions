@@ -44,7 +44,8 @@ compressor.Compress(data, xz, out _, out int xzLength);
 `XzCompressionOptions` takes the preset, `Extreme` (`-e`), the check (CRC64 by default, as xz's; none,
 CRC32, SHA-256), and `Lzma2`, an `LzmaOptions` that replaces the preset: the dictionary size, `lc`, `lp`,
 `pb`, the mode, the nice length, the match finder and its depth, as liblzma's `lzma_options_lzma`.
-`LzmaOptions.FromPreset` gives a preset's, to change from. The file is one stream of one block, both its
+`LzmaOptions.FromPreset` gives a preset's, to change from. `Filters` takes up to three filters before LZMA2,
+`XzFilter.X86()` to `XzFilter.RiscV()` and `XzFilter.Delta(distance)`, as xz's `--x86` to `--delta`. The file is one stream of one block, both its
 sizes in its header, as `lzma_stream_buffer_encode` writes it. Compressing takes the memory liblzma's
 encoder takes: about 94 MiB at presets 5 and 6, 674 MiB at preset 9.
 
@@ -117,8 +118,8 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 - **The index** of each stream, verified against the blocks in constant memory, as liblzma's
   `lzma_index_hash` does: the count, the sums of the sizes, and a SHA-256 of the records in order.
 
-Not written yet: filters before LZMA2, streamed compression (`XzStream` in compression mode), several
-blocks compressed in parallel.
+Not written yet: streamed compression (`XzStream` in compression mode), several blocks compressed in
+parallel.
 
 Not read: `.lzma` files (LZMA_Alone), lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
 (`XzStream` reads them).
