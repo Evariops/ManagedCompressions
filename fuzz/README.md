@@ -4,9 +4,10 @@ Coverage-guided fuzzing of the libraries, with [libFuzzer](https://llvm.org/docs
 [SharpFuzz](https://github.com/Metalnem/sharpfuzz). libFuzzer generates the inputs. SharpFuzz instruments
 the published libraries, so that each input reports the branches it took. A target checks what the
 libraries do with the input against the native libraries: zstd 1.5.7, as NativeCompressions ships it; lz4
-1.11.1 with lz4frame, built from its sources by `tools/native-ref/build-lz4.sh`; and brotli 1.1.1, built from
+1.11.1 with lz4frame, built from its sources by `tools/native-ref/build-lz4.sh`; brotli 1.1.1, built from
 its sources by `tools/native-ref/build-brotli.sh` as .NET builds the one it ships, with the error codes
-.NET's own library does not export on Linux.
+.NET's own library does not export on Linux; and liblzma 5.8.4, built from its sources by
+`tools/native-ref/build-xz.sh`.
 
 The sources and destinations lie against inaccessible pages on Linux and macOS, so a single byte read or
 written past either end faults. A target fails an input by throwing, and libFuzzer keeps the input. A
@@ -29,11 +30,16 @@ an access may use, which the pages around the buffer cannot tell apart.
 | `brotli-compress` | `[quality][window and mode][flags][content]` | brotli 1.1.1's stream byte for byte, qualities 0 to 11, windows 10 to 24, the three modes, into the bound, the stream's size, one byte less or a few hundred bytes, refused where brotli refuses it, nothing consumed or written then; the compressors reused from input to input; it decodes back |
 | `brotli-stream-compress` | `[quality][window][seed][content]` | `BrotliStreamEncoder` and .NET's `BrotliEncoder` given the same calls, which the seed draws (pieces, flushes, the final call, destinations from nothing to 64 KiB): each call takes and writes the same bytes, with the same status; the stream decodes back |
 | `brotli-stream-decompress` | `[seed][stream]` | `BrotliStreamDecoder` given the stream in pieces of up to 64 KiB, into destinations of 0 bytes to 64 KiB, which the seed draws: the content and bytes consumed of the one-shot decoder for a stream it decodes, its error for one it refuses, more input asked for one it finds truncated |
+| `xz-decompress` | `[flags][file]` | a status, nothing consumed or written unless decoded; the verdict and content of liblzma 5.8.4's `lzma_stream_decoder` with `LZMA_CONCATENATED`, given the whole file, checks verified or not; into the content's size, a byte less or a few kilobytes, the verdict of `lzma_stream_buffer_decode` given as much room, but for the case below |
 
 The flags and the exact rules are in [`Targets.cs`](ManagedCompressions.Fuzz/Targets.cs). The LZ4 decoder
 departs from lz4 on three kinds of blocks, all by design. It decodes blocks that break the format's
 end-of-block rules, which lz4 refuses. It refuses a zero offset, which lz4 accepts. And into an empty
 destination, it takes only the block that is a single zero token, as lz4 does.
+
+Into less room than the content, in a block with a branch filter (BCJ), liblzma decodes on, up to 32
+bytes, into the filter's buffer, and may find corrupt data there: it refuses the file where the XZ
+decompressor, which stops at the destination's end, reports no room. The target lets that case through.
 
 The Zstandard decoder refuses the formats before v0.8, whose magic numbers RFC 8878 does not define. The
 libzstd NativeCompressions ships decodes them, and libFuzzer found one at once:

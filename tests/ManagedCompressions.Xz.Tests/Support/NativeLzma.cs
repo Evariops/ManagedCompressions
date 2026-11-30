@@ -329,11 +329,16 @@ internal static unsafe class NativeLzma
     /// lengths <paramref name="steps"/> lists (the rest at once after them), each followed by
     /// <paramref name="between"/>, then <see cref="Action.Finish"/>.
     /// </summary>
-    public static byte[] StreamEncodeInSteps(ReadOnlySpan<byte> data, LzmaOptions options, Check check, ReadOnlySpan<int> steps, Action between = Action.Run)
+    public static byte[] StreamEncodeInSteps(ReadOnlySpan<byte> data, LzmaOptions options, Check check, ReadOnlySpan<int> steps, Action between = Action.Run, ReadOnlySpan<Filter> before = default)
     {
-        Filter* chain = stackalloc Filter[2];
-        chain[0] = new Filter { Id = FilterId.Lzma2, Options = &options };
-        chain[1] = new Filter { Id = FilterId.End };
+        Filter* chain = stackalloc Filter[before.Length + 2];
+        for (int i = 0; i < before.Length; i++)
+        {
+            chain[i] = before[i];
+        }
+
+        chain[before.Length] = new Filter { Id = FilterId.Lzma2, Options = &options };
+        chain[before.Length + 1] = new Filter { Id = FilterId.End };
         Stream stream = default;
         Ret ret = StreamEncoderFn(&stream, chain, check);
         if (ret != Ret.Ok)
@@ -367,6 +372,13 @@ internal static unsafe class NativeLzma
                         stream.AvailOut = (nuint)buffer.Length;
                         ret = CodeFn(&stream, action);
                         output.Write(buffer, 0, buffer.Length - (int)stream.AvailOut);
+
+                        // A piece that brings nothing new makes no progress, which lzma_code reports.
+                        if (ret == Ret.BufError && action == Action.Run)
+                        {
+                            break;
+                        }
+
                         if (ret != Ret.Ok && ret != Ret.StreamEnd)
                         {
                             throw new InvalidOperationException($"lzma_code: {ret}");
@@ -413,9 +425,10 @@ internal static unsafe class NativeLzma
     /// <summary>
     /// <c>lzma_stream_decoder</c> with <paramref name="flags"/>, fed the whole input with
     /// <see cref="Action.Finish"/> into an unbounded output: the verdict of the stream as it arrives
-    /// (<see cref="Ret.StreamEnd"/> when it decodes), and what it decoded until then.
+    /// (<see cref="Ret.StreamEnd"/> when it decodes), and what it decoded until then. Past
+    /// <paramref name="maxContent"/> bytes of content, it gives up with <see cref="Ret.MemError"/>.
     /// </summary>
-    public static Ret StreamDecode(ReadOnlySpan<byte> xz, uint flags, out byte[] content, ulong memlimit = ulong.MaxValue)
+    public static Ret StreamDecode(ReadOnlySpan<byte> xz, uint flags, out byte[] content, ulong memlimit = ulong.MaxValue, long maxContent = long.MaxValue)
     {
         Stream stream = default;
         Ret ret = StreamDecoderFn(&stream, memlimit, flags);
@@ -440,6 +453,11 @@ internal static unsafe class NativeLzma
                     stream.AvailOut = (nuint)buffer.Length;
                     ret = CodeFn(&stream, Action.Finish);
                     output.Write(buffer, 0, buffer.Length - (int)stream.AvailOut);
+                    if (output.Length > maxContent)
+                    {
+                        content = [];
+                        return Ret.MemError;
+                    }
                 }
                 while (ret == Ret.Ok);
             }

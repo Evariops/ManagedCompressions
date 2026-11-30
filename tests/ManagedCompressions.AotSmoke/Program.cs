@@ -9,6 +9,7 @@ using System.Text;
 using System.Threading.Tasks;
 using ManagedCompressions.Brotli;
 using ManagedCompressions.Lz4;
+using ManagedCompressions.Xz;
 using ManagedCompressions.Zstd;
 
 namespace ManagedCompressions.AotSmoke;
@@ -187,6 +188,23 @@ internal static class Program
             Expect(failures, $"brotli stream q{quality}", input, content.ToArray());
         }
 
+        // An .xz file liblzma 5.8.4 wrote: two streams, the first of three blocks without sizes (CRC64),
+        // the second of one block with the x86 filter (SHA-256), four bytes of padding between them.
+        byte[] xz = Convert.FromBase64String(XzSample);
+        byte[] xzContent = new byte[12_192];
+        OperationStatus xzStatus = new XzDecompressor().Decompress(xz, xzContent, out int xzConsumed, out int xzWritten);
+        if (xzStatus != OperationStatus.Done || xzConsumed != xz.Length || xzWritten != xzContent.Length)
+        {
+            failures.Add($"xz: {xzStatus}");
+        }
+
+        byte[] xzText = Text(8192);
+        Expect(failures, "xz", [.. xzText, .. xzText.AsSpan(0, 4000)], xzContent);
+        if (!XzDecompressor.TryGetUncompressedLength(xz, out long xzLength) || xzLength != xzContent.Length)
+        {
+            failures.Add("xz: the length its indexes declare");
+        }
+
         string where = $"{RuntimeInformation.ProcessArchitecture}, {RuntimeInformation.FrameworkDescription}";
         if (failures.Count > 0)
         {
@@ -198,6 +216,55 @@ internal static class Program
         Console.WriteLine($"{where}: {(print ? "hashes printed" : "every frame and block as expected")}");
         return 0;
     }
+
+
+    /// <summary>The .xz file the XZ case reads, in base 64.</summary>
+    private const string XzSample =
+        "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";
 
     private static byte[] Zstd(ZstdCompressor compressor, byte[] content)
     {

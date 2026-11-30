@@ -141,20 +141,23 @@ internal sealed unsafe class Lzma2Decoder
 
                     int size = ((src[inPos] << 8) | src[inPos + 1]) + 1;
                     inPos += 2;
+
+                    // As many as both ends allow, as liblzma copies them: what a container counts of
+                    // the data read and written includes them.
                     int available = sourceLength - inPos;
-                    nint room = (nint)(outputEnd - pos);
-                    if (size > available || size > room)
+                    int count = (int)Math.Min(Math.Min(size, available), outputEnd - pos);
+                    Bounds.Range(inPos, count, sourceLength);
+                    Bounds.Within(pos, count, dst, outputEnd);
+                    Buffer.MemoryCopy(src + inPos, pos, count, count);
+                    inPos += count;
+                    pos += count;
+                    if (count < size)
                     {
-                        // As liblzma copies them: the input runs out first, or at once with the room, and the data is cut short.
-                        status = available < size && available <= room ? Lzma2Status.Truncated : Lzma2Status.OutputFull;
+                        // The input ran out first, or with the room: cut short; otherwise no room.
+                        status = count == available ? Lzma2Status.Truncated : Lzma2Status.OutputFull;
                         break;
                     }
 
-                    Bounds.Range(inPos, size, sourceLength);
-                    Bounds.Within(pos, size, dst, outputEnd);
-                    Buffer.MemoryCopy(src + inPos, pos, size, size);
-                    inPos += size;
-                    pos += size;
                     continue;
                 }
 
@@ -236,7 +239,8 @@ internal sealed unsafe class Lzma2Decoder
             position = (int)(pos - dst);
         }
 
-        consumed = inPos;
+        // Cut short, liblzma reads every byte it is given, a chunk header's included.
+        consumed = status == Lzma2Status.Truncated ? sourceLength : inPos;
         return status;
     }
 }

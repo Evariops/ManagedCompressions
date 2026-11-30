@@ -36,6 +36,7 @@ internal static class Targets
         new("brotli-compress", "[quality][window and mode][flags][content]", BrotliTargets.Compress, BrotliTargets.CompressSeeds),
         new("brotli-stream-compress", "[quality][window][seed][content]", BrotliTargets.StreamCompress, BrotliTargets.StreamCompressSeeds),
         new("brotli-stream-decompress", "[seed][stream]", BrotliTargets.StreamDecompress, BrotliTargets.StreamDecompressSeeds),
+        new("xz-decompress", "[flags][file]", XzTargets.Decompress, XzTargets.DecompressSeeds),
     ];
 
     public static Target? Find(string name) => Array.Find(All, t => t.Name == name);
