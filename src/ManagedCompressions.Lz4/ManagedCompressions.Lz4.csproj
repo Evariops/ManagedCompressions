@@ -14,6 +14,11 @@
   <!-- The package page shows the repository's readme, which covers LZ4 beside Zstandard. -->
 
   <ItemGroup>
+    <!-- XXH32, the frame format's checksums. -->
+    <PackageReference Include="System.IO.Hashing" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="ManagedCompressions.Lz4.Tests" />
   </ItemGroup>
 

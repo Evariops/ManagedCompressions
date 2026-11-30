@@ -1,0 +1,802 @@
+using System;
+using System.Buffers;
+using System.Buffers.Binary;
+using System.IO.Hashing;
+using ManagedCompressions.Internal;
+using ManagedCompressions.Lz4.Internal;
+using static ManagedCompressions.Lz4.Internal.Lz4FrameFormat;
+
+namespace ManagedCompressions.Lz4;
+
+/// <summary>
+/// Decompresses LZ4 frames as their bytes arrive and as room comes for their content: a frame may be
+/// cut anywhere across calls, may declare no content size, and may be larger than any buffer. Its
+/// memory is bounded by the format: a block of 4 MiB, the 64 KiB of content a linked block reaches
+/// back into, and the dictionary. Shaped as ManagedCompressions.Zstd's <c>ZstdDecoder</c>, after
+/// <c>LZ4F_decompress</c>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// It accepts and refuses what lz4 1.11.1's <c>LZ4F_decompress</c> does, frame by frame, with the
+/// same checks in the same order (<see cref="LastError"/>), however the frame arrives, with two
+/// exceptions in the blocks themselves, the ones <see cref="Lz4Block"/> documents: a block that breaks
+/// the format's end-of-block rules, which are rules for encoders, is decoded when every literal and
+/// match lies within its bounds (lz4's own verdict on it depends on its build and on the room it
+/// decodes into); and a match at offset zero, which lz4 copies from whatever its output holds, is
+/// refused.
+/// </para>
+/// <para>
+/// Frames follow each other in a stream: <see cref="Decompress"/> returns
+/// <see cref="OperationStatus.Done"/> at the end of each, skippable frames included, and the next call
+/// starts the next. A block whose content fits in the destination is decoded there, from the content
+/// before it there and the history kept from earlier calls; otherwise into a window, then copied out.
+/// </para>
+/// <para>
+/// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing.
+/// </para>
+/// </remarks>
+public sealed unsafe class Lz4FrameDecoder
+{
+    private readonly bool _verifyBlockChecksums;
+    private readonly bool _verifyContentChecksum;
+    private readonly bool _legacyFrames;
+
+    /// <summary>The last 64 KiB of the caller's dictionary, copied once; null without one.</summary>
+    private readonly byte[]? _dictionary;
+
+    private readonly XxHash32 _contentHash = new();
+    private readonly XxHash32 _blockHash = new();
+
+    /// <summary>The frame header, gathered across calls.</summary>
+    private readonly byte[] _header = new byte[MaxHeaderSize];
+
+    /// <summary>A block header, a checksum or a skippable frame's size, gathered across calls.</summary>
+    private readonly byte[] _small = new byte[4];
+
+    private Stage _stage;
+    private int _headerLength;
+    private int _smallLength;
+    private Lz4FrameInfo _info;
+    private bool _hasInfo;
+
+    // The frame being decoded.
+    private bool _legacy;
+    private int _maxBlockSize;
+    private bool _linked;
+    private bool _blockChecksum;
+    private bool _contentChecksum;
+    private bool _checkSize;
+    private ulong _remaining;
+    private long _skip;
+
+    /// <summary>The compressed block being gathered, its checksum included; grown, never shrunk.</summary>
+    private byte[] _block = [];
+    private int _blockLength;
+    private int _blockTarget;
+    private int _copyLeft;
+
+    /// <summary>
+    /// The window: the history of linked blocks, up to 64 KiB, ending at <see cref="_histEnd"/>, and
+    /// the blocks decoded here for want of room in the destination, not all given out yet. Grown,
+    /// never shrunk.
+    /// </summary>
+    private byte[] _window = [];
+    private int _histEnd;
+    private int _histLength;
+    private int _pendingStart;
+    private int _pendingEnd;
+
+    /// <summary>The position in the content of the window's <see cref="_histEnd"/>.</summary>
+    private ulong _windowContentEnd;
+
+    /// <summary>The content of the frame given out so far.</summary>
+    private ulong _delivered;
+
+    /// <summary>Creates a decoder without a dictionary, which checks every checksum and refuses legacy frames.</summary>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    public Lz4FrameDecoder()
+        : this(new Lz4FrameDecompressionOptions())
+    {
+    }
+
+    /// <summary>Creates a decoder with <paramref name="options"/>, read once: later changes to them do not reach it.</summary>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    public Lz4FrameDecoder(Lz4FrameDecompressionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        LittleEndian.Require();
+        _verifyBlockChecksums = options.VerifyBlockChecksums;
+        _verifyContentChecksum = options.VerifyContentChecksum;
+        _legacyFrames = options.LegacyFrames;
+        if (!options.Dictionary.IsEmpty)
+        {
+            ReadOnlySpan<byte> dictionary = options.Dictionary.Span;
+            _dictionary = dictionary[Math.Max(0, dictionary.Length - HistorySize)..].ToArray();
+        }
+    }
+
+    private enum Stage
+    {
+        FrameStart,
+        Header,
+        BlockHeader,
+        Block,
+        Flush,
+        Uncompressed,
+        UncompressedChecksum,
+        Suffix,
+        SkippableSize,
+        Skip,
+        LegacyBlockHeader,
+        Failed,
+    }
+
+    /// <summary>
+    /// Why the decoder refused its stream, after <see cref="OperationStatus.InvalidData"/>: the check
+    /// that failed. <see cref="Lz4Error.None"/> otherwise.
+    /// </summary>
+    public Lz4Error LastError { get; private set; }
+
+    /// <summary>The header of the frame being decoded, or of the last one, once it has been read.</summary>
+    public Lz4FrameInfo? CurrentFrame => _hasInfo ? _info : null;
+
+    /// <summary>
+    /// Whether the decoder is inside a frame: a stream that ends here is cut short. Between two
+    /// blocks of a legacy frame it is not, since such a frame ends with its stream.
+    /// </summary>
+    internal bool InFrame => _stage switch
+    {
+        Stage.FrameStart => _headerLength != 0,
+        Stage.LegacyBlockHeader => _smallLength != 0,
+        Stage.Failed => false,
+        _ => true,
+    };
+
+    /// <summary>The memory the decoder holds on to, roughly.</summary>
+    internal long RetainedBytes => (long)_window.Length + _block.Length;
+
+    /// <summary>
+    /// Decodes as much of <paramref name="source"/> as it can into <paramref name="destination"/>, up to
+    /// the end of the frame it is in.
+    /// </summary>
+    /// <param name="source">The stream's next bytes; those taken need not be passed again.</param>
+    /// <param name="destination">Where the content goes, from its start.</param>
+    /// <param name="bytesConsumed">The bytes of <paramref name="source"/> taken.</param>
+    /// <param name="bytesWritten">The bytes of content written to <paramref name="destination"/>.</param>
+    /// <returns>
+    /// <see cref="OperationStatus.Done"/> when a frame ends and all its content has been written: the
+    /// next call starts the next frame. <see cref="OperationStatus.NeedMoreData"/> when the source has
+    /// been taken whole, inside a frame or before one. <see cref="OperationStatus.DestinationTooSmall"/>
+    /// when the destination is full, with more content to come. <see cref="OperationStatus.InvalidData"/>
+    /// when the stream is not valid LZ4 (see <see cref="LastError"/>): from then on, until
+    /// <see cref="Reset"/>, the decoder refuses every call.
+    /// </returns>
+    public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
+    {
+        int consumed = 0;
+        int written = 0;
+        OperationStatus status;
+        ulong startDelivered = _delivered;
+        fixed (byte* dst = destination)
+        {
+            status = Run(source, dst, destination.Length, ref consumed, ref written);
+            if (status != OperationStatus.InvalidData && status != OperationStatus.Done && _linked && InFrame)
+            {
+                // The destination may not hold its content until the next call: the history the next
+                // blocks reach back into moves to the window.
+                _delivered = startDelivered + (ulong)written;
+                if (_pendingStart == _pendingEnd)
+                {
+                    SyncHistory(dst, written, startDelivered);
+                }
+            }
+            else if (status != OperationStatus.Done)
+            {
+                _delivered = startDelivered + (ulong)written;
+            }
+        }
+
+        // The window and the gathered block, read through pointers, are arrays only the decoder holds.
+        GC.KeepAlive(this);
+        bytesConsumed = consumed;
+        bytesWritten = written;
+        return status;
+    }
+
+    /// <summary>
+    /// Forgets the frame in progress and any refusal: the next call starts a new stream. The buffers
+    /// and the dictionary are kept.
+    /// </summary>
+    public void Reset()
+    {
+        _stage = Stage.FrameStart;
+        _headerLength = 0;
+        _smallLength = 0;
+        _hasInfo = false;
+        LastError = Lz4Error.None;
+        StartContent();
+    }
+
+    /// <summary>The content of a new frame: no history but the dictionary's, nothing pending.</summary>
+    private void StartContent()
+    {
+        _blockLength = 0;
+        _copyLeft = 0;
+        _pendingStart = 0;
+        _pendingEnd = 0;
+        _histEnd = 0;
+        _histLength = 0;
+        _windowContentEnd = 0;
+        _delivered = 0;
+        _linked = false;
+        _legacy = false;
+        _checkSize = false;
+    }
+
+    private OperationStatus Fail(Lz4Error error)
+    {
+        _stage = Stage.Failed;
+        LastError = error;
+        return OperationStatus.InvalidData;
+    }
+
+    private OperationStatus Run(ReadOnlySpan<byte> source, byte* dst, int capacity, ref int consumed, ref int written)
+    {
+        while (true)
+        {
+            switch (_stage)
+            {
+                case Stage.Failed:
+                    return OperationStatus.InvalidData;
+
+                case Stage.FrameStart:
+                {
+                    if (!Gather(source, ref consumed, _header, ref _headerLength, MagicSize))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    uint magic = BinaryPrimitives.ReadUInt32LittleEndian(_header);
+                    StartContent();
+                    if ((magic & SkippableMask) == SkippableMagic)
+                    {
+                        _info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, default, false, false, false, null, null);
+                        _hasInfo = false;
+                        _headerLength = 0;
+                        _smallLength = 0;
+                        _stage = Stage.SkippableSize;
+                        break;
+                    }
+
+                    if (magic == LegacyMagic && _legacyFrames)
+                    {
+                        _info = new Lz4FrameInfo(Lz4FrameKind.Legacy, MagicSize, default, true, false, false, null, null);
+                        _hasInfo = true;
+                        _headerLength = 0;
+                        _smallLength = 0;
+                        _legacy = true;
+                        _maxBlockSize = LegacyBlockSize;
+                        _stage = Stage.LegacyBlockHeader;
+                        break;
+                    }
+
+                    if (magic != Magic)
+                    {
+                        // lz4 judges the magic number once it holds the minimal header: a stream cut
+                        // before then is only cut short.
+                        if (!Gather(source, ref consumed, _header, ref _headerLength, MinHeaderSize))
+                        {
+                            return OperationStatus.NeedMoreData;
+                        }
+
+                        return Fail(Lz4Error.FrameTypeUnknown);
+                    }
+
+                    _stage = Stage.Header;
+                    break;
+                }
+
+                case Stage.Header:
+                {
+                    // FLG first, as lz4 checks it once it holds the minimal header; then the rest.
+                    if (!Gather(source, ref consumed, _header, ref _headerLength, MinHeaderSize))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    Lz4Error flags = CheckFlags(_header[4]);
+                    if (flags != Lz4Error.None)
+                    {
+                        return Fail(flags);
+                    }
+
+                    if (!Gather(source, ref consumed, _header, ref _headerLength, HeaderLength(_header[4])))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    Lz4Error error = Lz4FrameFormat.Decode(_header.AsSpan(0, _headerLength), out _info);
+                    if (error != Lz4Error.None)
+                    {
+                        return Fail(error);
+                    }
+
+                    _hasInfo = true;
+                    _headerLength = 0;
+                    _maxBlockSize = BlockSize((int)_info.BlockSize);
+                    _linked = !_info.IndependentBlocks;
+                    _blockChecksum = _info.BlockChecksum;
+                    _contentChecksum = _info.ContentChecksum;
+
+                    // lz4 reads a declared size of zero as no size at all.
+                    _checkSize = _info.ContentSize is > 0;
+                    _remaining = _info.ContentSize ?? 0;
+                    if (_contentChecksum)
+                    {
+                        _contentHash.Reset();
+                    }
+
+                    if (_linked && _dictionary is not null)
+                    {
+                        // The dictionary is the content before the frame's.
+                        EnsureWindow();
+                        _dictionary.CopyTo(_window, 0);
+                        _histEnd = _dictionary.Length;
+                        _histLength = _dictionary.Length;
+                    }
+
+                    _stage = Stage.BlockHeader;
+                    break;
+                }
+
+                case Stage.BlockHeader:
+                {
+                    if (!Gather(source, ref consumed, _small, ref _smallLength, BlockHeaderSize))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    _smallLength = 0;
+                    uint blockHeader = BinaryPrimitives.ReadUInt32LittleEndian(_small);
+                    if (blockHeader == 0)
+                    {
+                        // The end mark: the content's size, then its checksum.
+                        if (_checkSize && _remaining != 0)
+                        {
+                            return Fail(Lz4Error.FrameSizeWrong);
+                        }
+
+                        if (!_contentChecksum)
+                        {
+                            return EndFrame();
+                        }
+
+                        _stage = Stage.Suffix;
+                        break;
+                    }
+
+                    int size = (int)(blockHeader & ~UncompressedFlag);
+                    if (size > _maxBlockSize)
+                    {
+                        return Fail(Lz4Error.MaxBlockSizeInvalid);
+                    }
+
+                    if ((blockHeader & UncompressedFlag) != 0)
+                    {
+                        _copyLeft = size;
+                        if (_blockChecksum)
+                        {
+                            _blockHash.Reset();
+                        }
+
+                        _stage = Stage.Uncompressed;
+                        break;
+                    }
+
+                    _blockTarget = size + (_blockChecksum ? ChecksumSize : 0);
+                    _blockLength = 0;
+                    _stage = Stage.Block;
+                    break;
+                }
+
+                case Stage.LegacyBlockHeader:
+                {
+                    if (!Gather(source, ref consumed, _small, ref _smallLength, BlockHeaderSize))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    _smallLength = 0;
+                    uint size = BinaryPrimitives.ReadUInt32LittleEndian(_small);
+                    if (size == 0)
+                    {
+                        // The Linux kernel's end mark, which lz4 reads since 1.11.0.
+                        return EndFrame();
+                    }
+
+                    if (size > LegacyMaxCompressedSize)
+                    {
+                        // No block is this large: the four bytes are the next frame's magic number,
+                        // which the next call reads from where they were gathered.
+                        OperationStatus end = EndFrame();
+                        _small.CopyTo(_header, 0);
+                        _headerLength = MagicSize;
+                        return end;
+                    }
+
+                    _blockTarget = (int)size;
+                    _blockLength = 0;
+                    _stage = Stage.Block;
+                    break;
+                }
+
+                case Stage.Block:
+                {
+                    if (written == capacity)
+                    {
+                        // Nowhere for the block's content: its bytes stay in the source until there is.
+                        return OperationStatus.DestinationTooSmall;
+                    }
+
+                    ReadOnlySpan<byte> block;
+                    if (_blockLength == 0 && source.Length - consumed >= _blockTarget)
+                    {
+                        block = source.Slice(consumed, _blockTarget);
+                        consumed += _blockTarget;
+                    }
+                    else
+                    {
+                        if (_block.Length < _blockTarget)
+                        {
+                            _block = GC.AllocateUninitializedArray<byte>(Math.Max(_blockTarget, _legacy ? LegacyMaxCompressedSize : _maxBlockSize + ChecksumSize));
+                        }
+
+                        if (!Gather(source, ref consumed, _block, ref _blockLength, _blockTarget))
+                        {
+                            return OperationStatus.NeedMoreData;
+                        }
+
+                        block = _block.AsSpan(0, _blockTarget);
+                        _blockLength = 0;
+                    }
+
+                    int dataLength = _blockTarget;
+                    if (_blockChecksum && !_legacy)
+                    {
+                        dataLength -= ChecksumSize;
+                        if (_verifyBlockChecksums
+                            && XxHash32.HashToUInt32(block[..dataLength]) != BinaryPrimitives.ReadUInt32LittleEndian(block[dataLength..]))
+                        {
+                            return Fail(Lz4Error.BlockChecksumInvalid);
+                        }
+                    }
+
+                    int decoded = DecodeBlock(block[..dataLength], dst, capacity, written);
+                    if (decoded < 0)
+                    {
+                        return Fail(Lz4Error.DecompressionFailed);
+                    }
+
+                    if (_pendingStart == _pendingEnd)
+                    {
+                        // Decoded into the destination.
+                        Produced(new ReadOnlySpan<byte>(dst + written, decoded));
+                        written += decoded;
+                        _stage = _legacy ? Stage.LegacyBlockHeader : Stage.BlockHeader;
+                        break;
+                    }
+
+                    Produced(_window.AsSpan(_pendingStart, decoded));
+                    _stage = Stage.Flush;
+                    break;
+                }
+
+                case Stage.Flush:
+                {
+                    int length = Math.Min(_pendingEnd - _pendingStart, capacity - written);
+                    _window.AsSpan(_pendingStart, length).CopyTo(new Span<byte>(dst + written, length));
+                    written += length;
+                    _pendingStart += length;
+                    if (_pendingStart != _pendingEnd)
+                    {
+                        return OperationStatus.DestinationTooSmall;
+                    }
+
+                    _stage = _legacy ? Stage.LegacyBlockHeader : Stage.BlockHeader;
+                    break;
+                }
+
+                case Stage.Uncompressed:
+                {
+                    if (_copyLeft > 0)
+                    {
+                        int length = Math.Min(_copyLeft, Math.Min(source.Length - consumed, capacity - written));
+                        if (length == 0)
+                        {
+                            return written == capacity ? OperationStatus.DestinationTooSmall : OperationStatus.NeedMoreData;
+                        }
+
+                        ReadOnlySpan<byte> bytes = source.Slice(consumed, length);
+                        bytes.CopyTo(new Span<byte>(dst + written, length));
+                        if (_blockChecksum && _verifyBlockChecksums)
+                        {
+                            _blockHash.Append(bytes);
+                        }
+
+                        Produced(bytes);
+                        consumed += length;
+                        written += length;
+                        _copyLeft -= length;
+                        if (_copyLeft > 0)
+                        {
+                            break;
+                        }
+                    }
+
+                    _stage = _blockChecksum ? Stage.UncompressedChecksum : Stage.BlockHeader;
+                    break;
+                }
+
+                case Stage.UncompressedChecksum:
+                {
+                    if (!Gather(source, ref consumed, _small, ref _smallLength, ChecksumSize))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    _smallLength = 0;
+                    if (_verifyBlockChecksums && _blockHash.GetCurrentHashAsUInt32() != BinaryPrimitives.ReadUInt32LittleEndian(_small))
+                    {
+                        return Fail(Lz4Error.BlockChecksumInvalid);
+                    }
+
+                    _stage = Stage.BlockHeader;
+                    break;
+                }
+
+                case Stage.Suffix:
+                {
+                    if (!Gather(source, ref consumed, _small, ref _smallLength, ChecksumSize))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    _smallLength = 0;
+                    if (_verifyContentChecksum && _contentHash.GetCurrentHashAsUInt32() != BinaryPrimitives.ReadUInt32LittleEndian(_small))
+                    {
+                        return Fail(Lz4Error.ContentChecksumInvalid);
+                    }
+
+                    return EndFrame();
+                }
+
+                case Stage.SkippableSize:
+                {
+                    if (!Gather(source, ref consumed, _small, ref _smallLength, 4))
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    _smallLength = 0;
+                    uint size = BinaryPrimitives.ReadUInt32LittleEndian(_small);
+                    _info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, default, false, false, false, size, null);
+                    _hasInfo = true;
+                    _skip = size;
+                    _stage = Stage.Skip;
+                    break;
+                }
+
+                case Stage.Skip:
+                {
+                    int length = (int)Math.Min(_skip, source.Length - consumed);
+                    consumed += length;
+                    _skip -= length;
+                    if (_skip != 0)
+                    {
+                        return OperationStatus.NeedMoreData;
+                    }
+
+                    return EndFrame();
+                }
+            }
+        }
+    }
+
+    private OperationStatus EndFrame()
+    {
+        _stage = Stage.FrameStart;
+        _headerLength = 0;
+        _smallLength = 0;
+        _linked = false;
+        return OperationStatus.Done;
+    }
+
+    /// <summary>The checksum and the remaining size of the frame's content, given content.</summary>
+    private void Produced(ReadOnlySpan<byte> content)
+    {
+        if (_contentChecksum && _verifyContentChecksum)
+        {
+            _contentHash.Append(content);
+        }
+
+        // lz4's frameRemainingSize, which wraps around past the declared size, as a size_t does.
+        _remaining = unchecked(_remaining - (ulong)content.Length);
+    }
+
+    /// <summary>
+    /// Copies bytes into <paramref name="buffer"/> from <paramref name="length"/> up to
+    /// <paramref name="target"/>; true once they are all there.
+    /// </summary>
+    private static bool Gather(ReadOnlySpan<byte> source, ref int consumed, byte[] buffer, ref int length, int target)
+    {
+        int take = Math.Min(target - length, source.Length - consumed);
+        if (take > 0)
+        {
+            source.Slice(consumed, take).CopyTo(buffer.AsSpan(length));
+            consumed += take;
+            length += take;
+        }
+
+        return length >= target;
+    }
+
+    /// <summary>
+    /// Decodes a block into the destination when its content fits there, otherwise into the window,
+    /// where it waits to be given out (<see cref="_pendingStart"/>). The bytes decoded, or -1.
+    /// </summary>
+    private int DecodeBlock(ReadOnlySpan<byte> block, byte* dst, int capacity, int written)
+    {
+        int room = capacity - written;
+        int maxBlock = _maxBlockSize;
+        bool fits = room >= maxBlock || (_checkSize && _remaining <= (ulong)room);
+        fixed (byte* src = block)
+        {
+            if (fits)
+            {
+                int direct = DecodeInto(src, block.Length, dst, written, Math.Min(room, maxBlock));
+                if (direct >= 0 || room >= maxBlock)
+                {
+                    return direct;
+                }
+
+                // Less room than a block: the window has it all, and judges the block as lz4 would.
+            }
+
+            if (_linked)
+            {
+                SyncHistory(dst, written, _delivered);
+            }
+
+            EnsureWindow();
+            int position = 0;
+            if (_linked)
+            {
+                position = _histEnd;
+                if (position + maxBlock > _window.Length)
+                {
+                    // Back to the start, the history moved before it.
+                    int keep = Math.Min(_histLength, HistorySize);
+                    _window.AsSpan(_histEnd - keep, keep).CopyTo(_window);
+                    _histEnd = keep;
+                    _histLength = keep;
+                    position = keep;
+                }
+            }
+
+            int decoded;
+            fixed (byte* window = _window)
+            {
+                byte* output = window + position;
+                decoded = _linked
+                    ? (int)Lz4Decoder.Decode(src, block.Length, output, maxBlock, output - _histLength, null, 0)
+                    : DecodeIndependent(src, block.Length, output, maxBlock);
+            }
+
+            if (decoded < 0)
+            {
+                return decoded;
+            }
+
+            _pendingStart = position;
+            _pendingEnd = position + decoded;
+            if (_linked)
+            {
+                _histEnd = position + decoded;
+                _histLength += decoded;
+                _windowContentEnd += (ulong)decoded;
+            }
+
+            return decoded;
+        }
+    }
+
+    /// <summary>A block decoded into the destination at <paramref name="written"/>, from the content before it.</summary>
+    private int DecodeInto(byte* src, int length, byte* dst, int written, int capacity)
+    {
+        byte* output = dst + written;
+        if (!_linked)
+        {
+            return DecodeIndependent(src, length, output, capacity);
+        }
+
+        // The content before the destination, in the window: as much as the destination lacks of 64 KiB.
+        int extLength = 0;
+        byte* ext = null;
+        if (written < HistorySize && _window.Length != 0)
+        {
+            ulong delivered = _delivered;
+            int behind = (int)(_windowContentEnd - delivered);
+            int available = _histLength - behind;
+            extLength = Math.Min(available, HistorySize - written);
+            if (extLength > 0)
+            {
+                fixed (byte* window = _window)
+                {
+                    ext = window + _histEnd - behind - extLength;
+                    return (int)Lz4Decoder.Decode(src, length, output, capacity, dst, ext, extLength);
+                }
+            }
+        }
+
+        return (int)Lz4Decoder.Decode(src, length, output, capacity, dst, null, 0);
+    }
+
+    /// <summary>A block that decodes on its own, from the dictionary if there is one.</summary>
+    private int DecodeIndependent(byte* src, int length, byte* output, int capacity)
+    {
+        if (_dictionary is null || _legacy)
+        {
+            return (int)Lz4Decoder.Decode(src, length, output, capacity);
+        }
+
+        fixed (byte* dictionary = _dictionary)
+        {
+            return (int)Lz4Decoder.Decode(src, length, output, capacity, output, dictionary, _dictionary.Length);
+        }
+    }
+
+    /// <summary>
+    /// Brings the window's history up to the content written so far, <paramref name="written"/> bytes
+    /// into the destination after <paramref name="startDelivered"/> bytes given out before: the last
+    /// 64 KiB of it, which the next linked block may reach into.
+    /// </summary>
+    private void SyncHistory(byte* dst, int written, ulong startDelivered)
+    {
+        ulong position = startDelivered + (ulong)written;
+        if (_windowContentEnd == position)
+        {
+            return;
+        }
+
+        EnsureWindow();
+        int gap = (int)(position - _windowContentEnd);
+        if (gap >= HistorySize)
+        {
+            new ReadOnlySpan<byte>(dst + written - HistorySize, HistorySize).CopyTo(_window);
+            _histEnd = HistorySize;
+            _histLength = HistorySize;
+        }
+        else
+        {
+            int keep = Math.Min(_histLength, HistorySize - gap);
+            _window.AsSpan(_histEnd - keep, keep).CopyTo(_window);
+            new ReadOnlySpan<byte>(dst + written - gap, gap).CopyTo(_window.AsSpan(keep));
+            _histEnd = keep + gap;
+            _histLength = keep + gap;
+        }
+
+        _windowContentEnd = position;
+    }
+
+    /// <summary>A window for a block and 128 KiB of history before it, as lz4frame's <c>tmpOutBuffer</c>.</summary>
+    private void EnsureWindow()
+    {
+        int size = _maxBlockSize + (2 * HistorySize);
+        if (_window.Length < size)
+        {
+            byte[] window = GC.AllocateUninitializedArray<byte>(size);
+            _window.AsSpan(0, _histEnd).CopyTo(window);
+            _window = window;
+        }
+    }
+}

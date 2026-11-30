@@ -1,0 +1,319 @@
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using Xunit;
+using static ManagedCompressions.Lz4.Tests.NativeLz4;
+
+namespace ManagedCompressions.Lz4.Tests;
+
+/// <summary>
+/// The frame decoder against lz4 1.11.1's lz4frame: every frame lz4 writes, cut anywhere and decoded
+/// into destinations of any size, reads back; a corrupt frame gets lz4's verdict, and its error.
+/// </summary>
+public sealed class Lz4FrameDecoderTests
+{
+    internal static Preferences Prefs(int blockSizeId, bool independent, bool contentChecksum, bool blockChecksum, bool contentSize, int level, uint dictId = 0) => new()
+    {
+        FrameInfo = new FrameInfo
+        {
+            BlockSizeId = blockSizeId,
+            BlockMode = independent ? 1 : 0,
+            ContentChecksumFlag = contentChecksum ? 1 : 0,
+            BlockChecksumFlag = blockChecksum ? 1 : 0,
+            ContentSize = contentSize ? 1UL : 0,
+            DictId = dictId,
+        },
+        CompressionLevel = level,
+    };
+
+    /// <summary>
+    /// The decoder on <paramref name="stream"/>: <paramref name="chunk"/> bytes of it at a time, into
+    /// destinations of <paramref name="room"/> bytes, until the first frame ends, it refuses, or the
+    /// input runs out.
+    /// </summary>
+    internal static (OperationStatus Status, Lz4Error Error, byte[] Content, int Consumed) Decode(Lz4FrameDecoder decoder, ReadOnlySpan<byte> stream, int chunk = int.MaxValue, int room = 1 << 23)
+    {
+        var content = new List<byte>();
+        byte[] output = new byte[room];
+        int position = 0;
+        while (true)
+        {
+            int take = Math.Min(chunk, stream.Length - position);
+            OperationStatus status = decoder.Decompress(stream.Slice(position, take), output, out int consumed, out int written);
+            Assert.InRange(consumed, 0, take);
+            Assert.InRange(written, 0, output.Length);
+            position += consumed;
+            content.AddRange(output.AsSpan(0, written));
+            switch (status)
+            {
+                case OperationStatus.Done:
+                case OperationStatus.InvalidData:
+                    return (status, decoder.LastError, [.. content], position);
+                case OperationStatus.NeedMoreData:
+                    Assert.Equal(take, consumed);
+                    if (position == stream.Length)
+                    {
+                        return (status, decoder.LastError, [.. content], position);
+                    }
+
+                    break;
+                case OperationStatus.DestinationTooSmall:
+                    Assert.Equal(output.Length, written);
+                    break;
+            }
+        }
+    }
+
+    public static TheoryData<int> Seeds => new() { 0, 1, 2, 3, 4, 5, 6, 7 };
+
+    [Theory]
+    [MemberData(nameof(Seeds))]
+    public void EveryFrameLz4WritesReadsBack(int seed)
+    {
+        // Pairs of parameters covered, not their product: each turn rotates through each list.
+        int[] levels = [-3, 0, 1, 2, 3, 9, 10, 12];
+        int[] lengths = [0, 1, 15, 4096, 70_000, 300_000, 1_100_000];
+        Random random = new(1000 + seed);
+        for (int turn = 0; turn < 14; turn++)
+        {
+            int blockSizeId = 4 + ((turn + seed) % 4);
+            bool independent = ((turn + seed) & 1) != 0;
+            bool contentChecksum = (turn % 3) != 0;
+            bool blockChecksum = ((turn + (seed / 2)) % 3) == 0;
+            bool contentSize = (turn & 2) != 0;
+            int level = levels[(turn + (3 * seed)) % levels.Length];
+            int length = lengths[(turn + seed) % lengths.Length];
+            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
+            Preferences prefs = Prefs(blockSizeId, independent, contentChecksum, blockChecksum, contentSize, level);
+
+            // One-shot frames, and streamed ones: small updates and flushes make small and linked blocks.
+            byte[] frame = (turn & 1) == 0
+                ? CompressFrame(data, prefs)
+                : CompressStream(data, prefs, Steps(random, length));
+            string what = $"seed {seed}, turn {turn}: block {blockSizeId}, independent {independent}, level {level}, {length} bytes";
+
+            var decoder = new Lz4FrameDecoder();
+            var (status, error, content, consumed) = Decode(decoder, frame);
+            Assert.True(status == OperationStatus.Done, $"{what}: {status} {error}");
+            Assert.Equal(frame.Length, consumed);
+            Assert.True(data.AsSpan().SequenceEqual(content), what);
+
+            // Cut anywhere, into any room: the same content, by the same decoder reset.
+            int chunk = random.Next(3) switch { 0 => 1, 1 => random.Next(2, 64), _ => random.Next(64, 100_000) };
+            int room = random.Next(3) switch { 0 => 1, 1 => random.Next(2, 70_000), _ => random.Next(70_000, 5_000_000) };
+            decoder.Reset();
+            (status, error, content, consumed) = Decode(decoder, frame, chunk, room);
+            Assert.True(status == OperationStatus.Done, $"{what}, chunk {chunk}, room {room}: {status} {error}");
+            Assert.True(data.AsSpan().SequenceEqual(content), $"{what}, chunk {chunk}, room {room}");
+        }
+    }
+
+    /// <summary>Updates of random sizes, now and then a flush, covering <paramref name="length"/> bytes.</summary>
+    internal static (FrameStep, int)[] Steps(Random random, int length)
+    {
+        var steps = new List<(FrameStep, int)>();
+        int done = 0;
+        while (done < length)
+        {
+            int take = Math.Min(length - done, random.Next(4) switch { 0 => random.Next(1, 100), 1 => random.Next(100, 70_000), _ => random.Next(70_000, 600_000) });
+            steps.Add((FrameStep.Update, take));
+            done += take;
+            if (random.Next(4) == 0)
+            {
+                steps.Add((FrameStep.Flush, 0));
+            }
+        }
+
+        return [.. steps];
+    }
+
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 9)]
+    [InlineData(true, 12)]
+    public void AFrameWithADictionaryReadsBackWithIt(bool independent, int level)
+    {
+        Random random = new(2000 + level);
+        byte[] dictionary = Lz4BlockTests.Shaped(random, 100_000, 2);
+        for (int round = 0; round < 6; round++)
+        {
+            int length = random.Next(0, 300_000);
+            byte[] data = new byte[length];
+            for (int i = 0; i < length; i++)
+            {
+                // Content that repeats the dictionary here and there.
+                data[i] = random.Next(8) == 0 ? (byte)random.Next(256) : dictionary[(i * 7) % dictionary.Length];
+            }
+
+            Preferences prefs = Prefs(4 + (round % 4), independent, round % 2 == 0, false, false, level, dictId: 0x1234);
+            byte[] frame = CompressStream(data, prefs, Steps(random, length), dictionary);
+            var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { Dictionary = dictionary });
+            var (status, error, content, _) = Decode(decoder, frame, random.Next(1, 50_000), random.Next(1, 300_000));
+            Assert.True(status == OperationStatus.Done, $"round {round}: {status} {error}");
+            Assert.True(data.AsSpan().SequenceEqual(content), $"round {round}");
+            Assert.Equal(0x1234u, decoder.CurrentFrame?.DictionaryId);
+        }
+    }
+
+    [Fact]
+    public void ACorruptFrameGetsLz4sVerdict()
+    {
+        Random random = new(3000);
+        var decoder = new Lz4FrameDecoder();
+        for (int round = 0; round < 3000; round++)
+        {
+            int length = random.Next(4) switch { 0 => random.Next(0, 20), 1 => random.Next(20, 5000), _ => random.Next(5000, 200_000) };
+            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
+            Preferences prefs = Prefs(4 + random.Next(4), random.Next(2) == 0, random.Next(2) == 0, random.Next(2) == 0, random.Next(2) == 0, random.Next(-2, 13));
+            byte[] frame = random.Next(2) == 0 ? CompressFrame(data, prefs) : CompressStream(data, prefs, Steps(random, length));
+
+            // Mostly the header and the block headers, where the frame's own checks lie; the data too.
+            int mutations = random.Next(1, 4);
+            for (int m = 0; m < mutations; m++)
+            {
+                int at = random.Next(3) == 0 ? random.Next(Math.Min(frame.Length, 24)) : random.Next(frame.Length);
+                frame[at] ^= (byte)(1 << random.Next(8));
+            }
+
+            if (random.Next(5) == 0)
+            {
+                Array.Resize(ref frame, random.Next(frame.Length));
+            }
+
+            FrameResult expected = DecompressFrame(frame);
+            decoder.Reset();
+            var (status, error, content, _) = Decode(decoder, frame, random.Next(1, 100_000), random.Next(1, 1 << 23));
+            string what = $"round {round}: lz4 {expected.Error} ended {expected.Ended}, decoder {status} {error}";
+
+            // lz4 decodes a match at offset zero from whatever its output holds, then whatever follows
+            // from that; this decoder refuses the block.
+            if (status == OperationStatus.InvalidData && error == Lz4Error.DecompressionFailed && Lz4Scan.FrameHasZeroOffset(frame))
+            {
+                continue;
+            }
+
+            if (expected.Error != 0)
+            {
+                // A block lz4 refuses for its end-of-block rules, this decoder may decode (see the
+                // remarks), and go on to accept the frame, or refuse it further on, for another reason.
+                if (Lz4Scan.FromLz4(expected.Error) == Lz4Error.DecompressionFailed
+                    && (status != OperationStatus.InvalidData || error != Lz4Error.DecompressionFailed))
+                {
+                    Assert.True(content.Length >= expected.Content.Length, what);
+                    continue;
+                }
+
+                Assert.True(status == OperationStatus.InvalidData, what);
+                Assert.Equal(Lz4Scan.FromLz4(expected.Error), error);
+            }
+            else if (expected.Ended)
+            {
+                // lz4 decodes a match at offset zero from whatever its output holds; this decoder refuses it.
+                if (status == OperationStatus.InvalidData && error == Lz4Error.DecompressionFailed && Lz4Scan.FrameHasZeroOffset(frame))
+                {
+                    continue;
+                }
+
+                Assert.True(status == OperationStatus.Done, what);
+                Assert.True(expected.Content.AsSpan().SequenceEqual(content), what);
+            }
+            else
+            {
+                Assert.True(status == OperationStatus.NeedMoreData, what);
+            }
+        }
+    }
+
+    [Fact]
+    public void SkippableFramesAreSkippedAndFramesFollowEachOther()
+    {
+        Random random = new(4000);
+        byte[] first = Lz4BlockTests.Shaped(random, 100_000, 2);
+        byte[] second = Lz4BlockTests.Shaped(random, 5_000, 4);
+        byte[] skippable = [0x5A, 0x2A, 0x4D, 0x18, 5, 0, 0, 0, 1, 2, 3, 4, 5];
+        byte[] stream = [.. CompressFrame(first, Prefs(4, false, true, false, true, 1)), .. skippable, .. CompressFrame(second, Prefs(7, true, false, true, false, 9))];
+
+        var decoder = new Lz4FrameDecoder();
+        var output = new List<byte>();
+        byte[] buffer = new byte[7000];
+        int position = 0;
+        int done = 0;
+        while (position < stream.Length)
+        {
+            OperationStatus status = decoder.Decompress(stream.AsSpan(position, Math.Min(3333, stream.Length - position)), buffer, out int consumed, out int written);
+            Assert.NotEqual(OperationStatus.InvalidData, status);
+            position += consumed;
+            output.AddRange(buffer.AsSpan(0, written));
+            if (status == OperationStatus.Done)
+            {
+                done++;
+                if (done == 2)
+                {
+                    Assert.Equal(Lz4FrameKind.Skippable, decoder.CurrentFrame?.Kind);
+                    Assert.Equal(5UL, decoder.CurrentFrame?.ContentSize);
+                }
+            }
+        }
+
+        Assert.Equal(3, done);
+        Assert.True(output.ToArray().AsSpan().SequenceEqual([.. first, .. second]));
+    }
+
+    [Fact]
+    public void TheHeaderReadsAsLz4ReadsIt()
+    {
+        byte[] frame = CompressFrame(new byte[1000], Prefs(6, true, true, true, true, 1, dictId: 77));
+        Assert.True(Lz4Frame.TryGetFrameInfo(frame, out Lz4FrameInfo info));
+        Assert.Equal(Lz4FrameKind.Frame, info.Kind);
+        Assert.Equal(Lz4BlockSize.Max64KB, info.BlockSize);
+        Assert.True(info.IndependentBlocks);
+        Assert.True(info.ContentChecksum);
+        Assert.True(info.BlockChecksum);
+        Assert.Equal(1000UL, info.ContentSize);
+        Assert.Equal(77u, info.DictionaryId);
+        Assert.Equal(19, info.HeaderLength);
+        Assert.False(Lz4Frame.TryGetFrameInfo(frame.AsSpan(0, 18), out _));
+    }
+
+    [Fact]
+    public void LegacyFramesAreReadOnRequest()
+    {
+        Random random = new(5000);
+        byte[] data = Lz4BlockTests.Shaped(random, 20_000_000, 2);
+
+        // Blocks of 8 MiB, each an LZ4 block of its own, as lz4 -l writes them.
+        var stream = new List<byte>([0x02, 0x21, 0x4C, 0x18]);
+        for (int start = 0; start < data.Length; start += 8 << 20)
+        {
+            byte[] block = NativeLz4.Compress(data.AsSpan(start, Math.Min(8 << 20, data.Length - start)), 1);
+            stream.AddRange(BitConverter.GetBytes(block.Length));
+            stream.AddRange(block);
+        }
+
+        byte[] legacy = [.. stream];
+        Assert.Equal(Lz4Error.FrameTypeUnknown, Decode(new Lz4FrameDecoder(), legacy).Error);
+
+        var options = new Lz4FrameDecompressionOptions { LegacyFrames = true };
+        var (status, _, content, consumed) = Decode(new Lz4FrameDecoder(options), legacy, 1 << 20, 1 << 20);
+        Assert.Equal(OperationStatus.NeedMoreData, status);   // a legacy frame ends with its stream
+        Assert.Equal(legacy.Length, consumed);
+        Assert.True(data.AsSpan().SequenceEqual(content));
+
+        // Followed by an LZ4 frame: the legacy frame ends before its magic number, which starts it.
+        byte[] next = CompressFrame([1, 2, 3], Prefs(4, false, false, false, false, 1));
+        var decoder = new Lz4FrameDecoder(options);
+        byte[] both = [.. legacy, .. next];
+        (status, _, content, consumed) = Decode(decoder, both, 777_777, 1 << 23);
+        Assert.Equal(OperationStatus.Done, status);
+        Assert.True(data.AsSpan().SequenceEqual(content));
+        (status, _, content, _) = Decode(decoder, both.AsSpan(consumed));
+        Assert.Equal(OperationStatus.Done, status);
+        Assert.Equal([1, 2, 3], content);
+
+        // The Linux kernel's end mark, a block size of zero.
+        (status, _, content, _) = Decode(new Lz4FrameDecoder(options), [.. legacy, 0, 0, 0, 0]);
+        Assert.Equal(OperationStatus.Done, status);
+        Assert.True(data.AsSpan().SequenceEqual(content));
+    }
+}
