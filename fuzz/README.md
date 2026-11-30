@@ -54,6 +54,9 @@ decompressor, which stops at the destination's end, reports no room. The target 
 The Zstandard decoder refuses the formats before v0.8, whose magic numbers RFC 8878 does not define. The
 libzstd NativeCompressions ships decodes them, and libFuzzer found one at once:
 `regressions/zstd-decompress/legacy-v05-magic`.
+It also refuses an offset into the header of a zstd-format dictionary (its tables and repeat offsets),
+which libzstd 1.5.7's prepared dictionaries let a frame reach and 1.6.0 refuses (zstd's commit
+56b0b168): `zstd-decompress` excuses it only where libzstd 1.6.0's one-shot decoder refuses the frame too.
 
 In pieces, the streaming decoder refuses a few more frames that libzstd's streaming decoder goes past.
 libzstd decodes a frame whose window is over the limit in one pass when it holds the whole frame and room

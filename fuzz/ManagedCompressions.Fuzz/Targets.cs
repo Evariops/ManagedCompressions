@@ -151,6 +151,7 @@ internal static unsafe class ZstdTargets
             int expected = Native.ZstdDecompress(frame, Expected, native, out _);
             if (expected >= 0 && expected <= capacity && status != OperationStatus.NeedMoreData
                 && decoder.LastError is not (ZstdError.HuffmanStream or ZstdError.BlockTooLarge)
+                && !(decoder.LastError == ZstdError.OffsetTooLarge && dictionary && RefusedOneShotByLibzstd160(frame, capacity))
                 && !IsLegacy(frame))
             {
                 throw new FuzzFailure($"refused ({decoder.LastError}) a frame libzstd decodes to {expected} bytes");
@@ -382,6 +383,14 @@ internal static unsafe class ZstdTargets
     /// (CI's fuzzing does): it refuses the offsets past the window 1.5.7 lets through. Without it, the
     /// refusal is taken on trust.
     /// </summary>
+    /// <summary>
+    /// Whether libzstd 1.6.0's one-shot decoder refuses the frame with the dictionary, where tools/native-ref
+    /// built it: 1.5.7's prepared dictionaries let an offset reach their header, which 1.6.0 refuses
+    /// (zstd's commit 56b0b168) as the decoder does. Without it, the refusal is taken on trust.
+    /// </summary>
+    private static bool RefusedOneShotByLibzstd160(ReadOnlySpan<byte> frame, int capacity) =>
+        LibzstdDecoder.Instance is not { } decoder || decoder.Decompress(frame, Expected.AsSpan(0, capacity), Dictionary) < 0;
+
     private static bool RefusedByLibzstd160(ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
         LibzstdDecoder.Instance is not { } decoder
         || !decoder.DecompressStream(frame, MaxContent, dictionary ? Dictionary : default, windowLogMax, out _);

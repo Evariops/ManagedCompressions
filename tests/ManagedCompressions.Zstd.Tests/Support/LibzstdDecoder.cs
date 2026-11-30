@@ -24,6 +24,7 @@ internal sealed unsafe class LibzstdDecoder
     private readonly delegate* unmanaged<nint, OutBuffer*, InBuffer*, nuint> _decompressStream;
     private readonly delegate* unmanaged<nuint, uint> _isError;
     private readonly delegate* unmanaged<uint> _versionNumber;
+    private readonly delegate* unmanaged<nint, byte*, nuint, byte*, nuint, nint, nuint> _decompressUsingDDict;
 
     private LibzstdDecoder(nint library)
     {
@@ -36,6 +37,40 @@ internal sealed unsafe class LibzstdDecoder
         _decompressStream = (delegate* unmanaged<nint, OutBuffer*, InBuffer*, nuint>)NativeLibrary.GetExport(library, "ZSTD_decompressStream");
         _isError = (delegate* unmanaged<nuint, uint>)NativeLibrary.GetExport(library, "ZSTD_isError");
         _versionNumber = (delegate* unmanaged<uint>)NativeLibrary.GetExport(library, "ZSTD_versionNumber");
+        _decompressUsingDDict = (delegate* unmanaged<nint, byte*, nuint, byte*, nuint, nint, nuint>)NativeLibrary.GetExport(library, "ZSTD_decompress_usingDDict");
+    }
+
+    /// <summary>
+    /// <c>ZSTD_decompress_usingDDict</c>, libzstd 1.6.0's one-shot decoder, on the frames of
+    /// <paramref name="source"/>: the content's size, or -1 when it refuses them.
+    /// </summary>
+    public long Decompress(ReadOnlySpan<byte> source, Span<byte> destination, ReadOnlySpan<byte> dictionary)
+    {
+        nint context = _createDCtx();
+        nint ddict = 0;
+        try
+        {
+            fixed (byte* d = dictionary)
+            fixed (byte* src = source)
+            fixed (byte* dst = destination)
+            {
+                if (!dictionary.IsEmpty)
+                {
+                    ddict = _createDDict(d, (nuint)dictionary.Length);
+                }
+
+                nuint result = _decompressUsingDDict(context, dst, (nuint)destination.Length, src, (nuint)source.Length, ddict);
+                return _isError(result) != 0 ? -1 : (long)result;
+            }
+        }
+        finally
+        {
+            _freeDCtx(context);
+            if (ddict != 0)
+            {
+                _freeDDict(ddict);
+            }
+        }
     }
 
     private static readonly Lazy<LibzstdDecoder?> Shared = new(Load);
