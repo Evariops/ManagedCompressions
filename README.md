@@ -392,6 +392,9 @@ tools/native-ref/testdata.sh         # zstd's golden files, for the tests
 tools/native-ref/build.sh mt         # libzstd with threads, the oracle of the parallel compression tests
 tools/native-ref/brotli-testdata.sh  # brotli's test streams, for the tests
 tools/native-ref/build-brotli.sh     # brotli 1.1.1 with its whole API, the oracle of the Brotli tests
+tools/native-ref/build-lz4.sh        # lz4 1.11.1 with lz4frame, the oracle of the LZ4 tests
+tools/native-ref/xz-testdata.sh      # xz-utils' test files, for the tests
+tools/native-ref/build-xz.sh         # liblzma 5.8.4, the oracle of the XZ tests
 ```
 
 Then run the benchmarks:
@@ -436,7 +439,7 @@ then pushes the packages to nuget.org.
 | `bench/ManagedCompressions.Zstd.Perf` | Zstandard against libzstd built from source, and micro-benchmarks |
 | `bench/jit-profile.sh`, `bench/*-pcprofile.py` | instruction-level profilers, for the JIT and for Native AOT |
 | `bench/results/arm64`, `bench/results/x64` | the results above, for each machine |
-| `tools/native-ref` | libzstd 1.5.7 and brotli 1.1.1 built from source, and the writers of the test data |
+| `tools/native-ref` | libzstd 1.5.7, brotli 1.1.1, lz4 1.11.1 and liblzma 5.8.4 built from source, and the writers of the test data |
 | `tools/brotli` | the generator of Brotli's tables, from brotli's sources |
 
 ## License
