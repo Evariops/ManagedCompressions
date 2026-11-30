@@ -26,7 +26,7 @@ public sealed class Lzma2GuardedTests
             int length = random.Next(4) == 0 ? random.Next(200) : random.Next(600_000);
             byte[] data = Shapes.Make(random, length, random.Next(Shapes.Count));
             int lc = random.Next(5);
-            LzmaOptions options = Preset((uint)random.Next(4));
+            OptionsLzma options = Preset((uint)random.Next(4));
             options.Lc = (uint)lc;
             options.Lp = (uint)random.Next(5 - lc);
             options.Pb = (uint)random.Next(5);

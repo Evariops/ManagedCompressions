@@ -5,9 +5,9 @@
     <AssemblyName>ManagedCompressions.Xz</AssemblyName>
     <IsPackable>true</IsPackable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
-    <Description>XZ decompression (.xz, LZMA2) in fully managed C#, with liblzma 5.8.4's verdicts: no native code, no P/Invoke.</Description>
+    <Description>The XZ format (.xz, LZMA2) in fully managed C#: liblzma 5.8.4's bytes and verdicts, no native code, no P/Invoke.</Description>
     <PackageTags>xz;lzma;lzma2;compression;aot</PackageTags>
-    <!-- The decoder follows liblzma 5.8.4, whose code is under 0BSD, which asks for nothing: see NOTICE. -->
+    <!-- The encoder and the decoder follow liblzma 5.8.4, whose code is under 0BSD, which asks for nothing: see NOTICE. -->
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
   </PropertyGroup>
 

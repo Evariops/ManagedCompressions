@@ -220,3 +220,111 @@ internal static class XzStreamTargets
         }
     }
 }
+
+/// <summary>ManagedCompressions.Xz's compressor against liblzma 5.8.4's.</summary>
+internal static class XzCompressTargets
+{
+    private static readonly XzCompressor?[] Compressors = new XzCompressor?[20];
+    private static readonly NativeLzma.Check[] CompressorChecks = new NativeLzma.Check[20];
+
+    private static XzCompressor Cache(int slot, XzCompressor compressor, NativeLzma.Check check)
+    {
+        Compressors[slot] = compressor;
+        CompressorChecks[slot] = check;
+        return compressor;
+    }
+    private static readonly XzDecompressor Decompressor = new();
+    private static readonly byte[] Output = new byte[(int)XzCompressor.GetMaxCompressedLength(1 << 16)];
+    private static readonly byte[] Content = new byte[1 << 16];
+
+    /// <summary>
+    /// <c>[preset][check][options][content]</c>. Preset: 0 to 9, bit 4 extreme. Check: none, CRC32,
+    /// CRC64, SHA-256. Options: 0 for the preset's; otherwise lc, lp and pb, the match finder, the nice
+    /// length, the depth and a dictionary of 4 KiB to 1 MiB drawn from the byte.
+    /// </summary>
+    /// <remarks>
+    /// The compressor writes <c>lzma_stream_buffer_encode</c>'s bytes, and they decode back; the preset
+    /// compressors are reused from input to input.
+    /// </remarks>
+    public static void Compress(ReadOnlySpan<byte> input)
+    {
+        if (input.Length < 3)
+        {
+            return;
+        }
+
+        int preset = input[0] & 0x0F;
+        if (preset > 9)
+        {
+            return;
+        }
+
+        bool extreme = (input[0] & 0x10) != 0;
+        var check = (NativeLzma.Check)XzSamples.Checks[input[1] & 3];
+        int choice = input[2];
+        ReadOnlySpan<byte> content = input[3..];
+        if (content.Length > Content.Length)
+        {
+            return;
+        }
+
+        NativeLzma.OptionsLzma native = NativeLzma.Preset((uint)preset | (extreme ? NativeLzma.PresetExtreme : 0));
+        XzCompressor compressor;
+        if (choice == 0)
+        {
+            int key = (preset * 2) + (extreme ? 1 : 0);
+            compressor = Compressors[key] is { } cached && CompressorChecks[key] == check
+                ? cached
+                : Cache(key, new XzCompressor(new XzCompressionOptions { Preset = preset, Extreme = extreme, Check = (XzCheck)check }), check);
+        }
+        else
+        {
+            var random = new Random(choice);
+            var options = LzmaOptions.FromPreset(preset, extreme);
+            int lc = random.Next(5);
+            options.LiteralContextBits = lc;
+            options.LiteralPositionBits = random.Next(5 - lc);
+            options.PositionBits = random.Next(5);
+            options.MatchFinder = (LzmaMatchFinder)new[] { 0x03, 0x04, 0x12, 0x13, 0x14 }[random.Next(5)];
+            options.NiceLength = random.Next(2, 274);
+            options.Depth = random.Next(3) == 0 ? 0 : random.Next(1, 200);
+            options.DictionarySize = 1 << random.Next(12, 21);
+            native.Lc = (uint)options.LiteralContextBits;
+            native.Lp = (uint)options.LiteralPositionBits;
+            native.Pb = (uint)options.PositionBits;
+            native.MatchFinder = (int)options.MatchFinder;
+            native.NiceLen = (uint)options.NiceLength;
+            native.Depth = (uint)options.Depth;
+            native.DictSize = (uint)options.DictionarySize;
+            compressor = new XzCompressor(new XzCompressionOptions { Lzma2 = options, Check = (XzCheck)check });
+        }
+
+        byte[] expected = NativeLzma.StreamEncode(content, native, check);
+        if (compressor.Compress(content, Output, out int consumed, out int written) != OperationStatus.Done || consumed != content.Length)
+        {
+            throw new FuzzFailure("the compressor did not finish");
+        }
+
+        if (!Output.AsSpan(0, written).SequenceEqual(expected))
+        {
+            int first = Output.AsSpan(0, Math.Min(written, expected.Length)).CommonPrefixLength(expected);
+            throw new FuzzFailure($"{written} bytes, liblzma's {expected.Length}; first difference at {first}");
+        }
+
+        if (Decompressor.Decompress(Output.AsSpan(0, written), Content, out _, out int decoded) != OperationStatus.Done
+            || !Content.AsSpan(0, decoded).SequenceEqual(content))
+        {
+            throw new FuzzFailure($"it does not decode back: {Decompressor.LastError}");
+        }
+    }
+
+    public static IEnumerable<byte[]> CompressSeeds()
+    {
+        var random = new Random(44);
+        for (int i = 0; i < 24; i++)
+        {
+            byte[] content = Shapes.Make(random, random.Next(1, 20_000), random.Next(Shapes.Count));
+            yield return [(byte)(random.Next(10) | (random.Next(4) == 0 ? 0x10 : 0)), (byte)random.Next(4), (byte)(random.Next(2) == 0 ? 0 : random.Next(256)), .. content];
+        }
+    }
+}
