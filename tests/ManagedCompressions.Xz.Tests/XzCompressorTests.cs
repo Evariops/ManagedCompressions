@@ -50,6 +50,29 @@ public sealed class XzCompressorTests
         Assert.Equal((0, 0), (c, w));
     }
 
+    /// <summary>
+    /// Contents around the room the window keeps after the read position (4,370 bytes): held to the
+    /// input, the window must keep that room too, or it would move before anything is read.
+    /// </summary>
+    [Theory]
+    [InlineData(4_368)]
+    [InlineData(4_369)]
+    [InlineData(4_370)]
+    [InlineData(4_371)]
+    [InlineData(8_740)]
+    public void ContentsAsLongAsTheWindowsMargin(int length)
+    {
+        byte[] data = Shapes.Make(new Random(length), length, 2);
+        foreach (int preset in (int[])[1, 5])
+        {
+            byte[] expected = StreamEncode(data, Preset((uint)preset), Check.Crc64);
+            var compressor = new XzCompressor(preset);
+            byte[] output = new byte[XzCompressor.GetMaxCompressedLength(length)];
+            Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out int written));
+            Lzma2EncoderTests.AssertSame(expected, output.AsSpan(0, written).ToArray(), $"preset {preset}");
+        }
+    }
+
     [Theory]
     [InlineData(0L)]
     [InlineData(1L)]
