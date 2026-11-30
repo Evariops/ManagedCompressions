@@ -11,6 +11,11 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- CRC32, the format's checks and headers'. -->
+    <PackageReference Include="System.IO.Hashing" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="ManagedCompressions.Xz.Tests" />
     <InternalsVisibleTo Include="ManagedCompressions.Fuzz" />
   </ItemGroup>
