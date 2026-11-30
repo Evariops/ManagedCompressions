@@ -23,7 +23,7 @@ public sealed class GuardedFuzzTests
         for (int trial = 0; trial < 1500; trial++)
         {
             int length = random.Next(4) == 0 ? random.Next(0, 200) : random.Next(0, 200_000);
-            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(5));
+            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
             byte[] block = NativeLz4.Compress(data, random.Next(-3, 13));
             for (int e = random.Next(0, 4); e > 0 && block.Length > 0; e--)
             {
@@ -66,7 +66,7 @@ public sealed class GuardedFuzzTests
         for (int trial = 0; trial < (level >= 10 ? 60 : 300); trial++)
         {
             int length = random.Next(3) == 0 ? random.Next(0, 100) : random.Next(0, 300_000);
-            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(5));
+            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
             int bound = Lz4Compressor.GetMaxCompressedLength(length);
             foreach (bool atEnd in new[] { true, false })
             {

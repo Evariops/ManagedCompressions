@@ -13,7 +13,7 @@ public sealed class Lz4DecoderTests
         Random random = new(400);
         for (int round = 0; round < 500; round++)
         {
-            byte[] data = Lz4BlockTests.Shaped(random, random.Next(0, 3000), random.Next(5));
+            byte[] data = Lz4BlockTests.Shaped(random, random.Next(0, 3000), random.Next(Lz4BlockTests.Shapes));
             byte[] block = NativeLz4.Compress(data, random.Next(-2, 13));
             byte[] read = new byte[data.Length + random.Next(0, 200)];
             Assert.True(Lz4Block.TryDecompress(block, read, out int written));
