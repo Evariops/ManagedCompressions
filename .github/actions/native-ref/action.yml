@@ -1,8 +1,8 @@
 name: Native references
 description: >-
   What the tests compare against and read, which the repository does not keep (tools/native-ref):
-  libzstd built with threads, brotli 1.1.1 built as .NET builds it, and the test data of zstd and
-  brotli. Built from their sources, which the scripts check, or restored from the cache of the same
+  libzstd built with threads, brotli 1.1.1 built as .NET builds it, lz4 with lz4frame, and the test
+  data of zstd and brotli. Built from their sources, which the scripts check, or restored from the cache of the same
   scripts on the same runner image.
 
 inputs:
@@ -29,6 +29,7 @@ runs:
         path: |
           tools/native-ref/out/libzstd_mt.so
           tools/native-ref/out/libbrotli_ref.so
+          tools/native-ref/out/liblz4_ref.so
           tests/ManagedCompressions.Zstd.Tests/testdata
           tests/ManagedCompressions.Brotli.Tests/testdata
         key: native-ref-${{ steps.image.outputs.name }}-${{ runner.arch }}-${{ hashFiles('tools/native-ref/*.sh', 'tools/native-ref/*.c') }}
@@ -54,6 +55,12 @@ runs:
       shell: bash
       run: bash tools/native-ref/build-brotli.sh
 
+    # lz4 built with lz4frame and the functions it keeps for static linking: the oracle of the LZ4 tests.
+    - name: Build lz4
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash tools/native-ref/build-lz4.sh
+
     # libzstd built with threads, the oracle of the parallel compression tests, which skip without it.
     - name: Build libzstd with threads
       if: steps.restore.outputs.cache-hit != 'true'
@@ -66,6 +73,7 @@ runs:
         path: |
           tools/native-ref/out/libzstd_mt.so
           tools/native-ref/out/libbrotli_ref.so
+          tools/native-ref/out/liblz4_ref.so
           tests/ManagedCompressions.Zstd.Tests/testdata
           tests/ManagedCompressions.Brotli.Tests/testdata
         key: native-ref-${{ steps.image.outputs.name }}-${{ runner.arch }}-${{ hashFiles('tools/native-ref/*.sh', 'tools/native-ref/*.c') }}

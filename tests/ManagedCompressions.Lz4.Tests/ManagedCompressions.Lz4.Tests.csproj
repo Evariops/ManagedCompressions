@@ -11,8 +11,6 @@
 
   <ItemGroup>
     <PackageReference Include="xunit.v3" />
-    <!-- lz4 1.10.0, the oracle: it must read every block this library writes, and this library every block it writes. -->
-    <PackageReference Include="NativeCompressions.LZ4" />
   </ItemGroup>
 
   <ItemGroup>

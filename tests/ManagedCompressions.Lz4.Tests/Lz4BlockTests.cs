@@ -1,7 +1,5 @@
 using System;
 using System.IO;
-using System.Runtime.InteropServices;
-using NativeCompressions.Interop;
 using Xunit;
 
 namespace ManagedCompressions.Lz4.Tests;
@@ -90,12 +88,7 @@ public sealed class Lz4BlockTests
                 byte[] compressed = new byte[Lz4Block.MaxCompressedLength(length)];
                 int size = Lz4Block.Compress(data, compressed);
                 byte[] read = new byte[length + 64];
-                int written;
-                fixed (byte* src = compressed)
-                fixed (byte* dst = read)
-                {
-                    written = LZ4NativeMethods.LZ4_decompress_safe(src, dst, size, read.Length);
-                }
+                int written = NativeLz4.Decompress(compressed.AsSpan(0, size), read);
 
                 Assert.Equal(length, written);
                 Assert.True(data.AsSpan().SequenceEqual(read.AsSpan(0, length)), $"length {length}, shape {shape}");
@@ -116,18 +109,8 @@ public sealed class Lz4BlockTests
             for (int shape = 0; shape < 5; shape++)
             {
                 byte[] data = Shaped(random, length, shape);
-                byte[] compressed = new byte[LZ4NativeMethods.LZ4_compressBound(length) + 1];
-                int size;
-
-                // Never a null source, even when empty: lz4's optimal parser (levels 10 to 12) reads through it.
-                fixed (byte* src = &MemoryMarshal.GetArrayDataReference(data))
-                fixed (byte* dst = compressed)
-                {
-                    size = level < 3
-                        ? LZ4NativeMethods.LZ4_compress_default(src, dst, length, compressed.Length)
-                        : LZ4NativeMethods.LZ4_compress_HC(src, dst, length, compressed.Length, level);
-                }
-
+                byte[] compressed = NativeLz4.Compress(data, level < 3 ? 1 : level);
+                int size = compressed.Length;
                 Assert.True(size > 0);
                 byte[] read = new byte[length];
                 Lz4Block.Decompress(compressed.AsSpan(0, size), read);

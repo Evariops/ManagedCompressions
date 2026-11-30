@@ -51,7 +51,7 @@ jobs:
         with:
           global-json-file: global.json
 
-      # The libFuzzer driver and brotli, built from their checked sources once per runner image (they
+      # The libFuzzer driver, lz4 and brotli, built from their checked sources once per runner image (they
       # link against its C library), then restored from the cache.
       - name: Name the runner image
         id: image
@@ -63,6 +63,7 @@ jobs:
           path: |
             tools/native-ref/out/libfuzzer-dotnet
             tools/native-ref/out/libbrotli_ref.so
+            tools/native-ref/out/liblz4_ref.so
           key: fuzz-tools-${{ steps.image.outputs.name }}-${{ env.LIBFUZZER_DOTNET_COMMIT }}-${{ hashFiles('tools/native-ref/*.sh') }}
 
       # libFuzzer comes with clang's compiler-rt, which the runner may lack.
@@ -81,6 +82,11 @@ jobs:
             clang -fsanitize=fuzzer libfuzzer-dotnet.cc -o "$GITHUB_WORKSPACE/tools/native-ref/out/libfuzzer-dotnet"
           fi
 
+      # lz4 with lz4frame, the oracle of the lz4 targets.
+      - name: Build lz4
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: bash tools/native-ref/build-lz4.sh
+
       # brotli 1.1.1 built as .NET builds it, with the error codes the brotli target compares.
       - name: Build brotli
         if: steps.tools.outputs.cache-hit != 'true'
@@ -92,6 +98,7 @@ jobs:
           path: |
             tools/native-ref/out/libfuzzer-dotnet
             tools/native-ref/out/libbrotli_ref.so
+            tools/native-ref/out/liblz4_ref.so
           key: fuzz-tools-${{ steps.image.outputs.name }}-${{ env.LIBFUZZER_DOTNET_COMMIT }}-${{ hashFiles('tools/native-ref/*.sh') }}
 
       # Pull requests fuzz the Release build, the one that ships. The nightly runs fuzz the Debug build,

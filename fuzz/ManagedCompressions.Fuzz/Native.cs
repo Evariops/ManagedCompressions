@@ -6,7 +6,7 @@ using NativeCompressions.Interop;
 namespace ManagedCompressions.Fuzz;
 
 /// <summary>
-/// zstd 1.5.7 and lz4 1.10.0 as NativeCompressions ships them, through its raw bindings: the oracles.
+/// zstd 1.5.7 as NativeCompressions ships it, through its raw bindings: the oracle (lz4's is NativeLz4).
 /// A process runs one target on one thread, so each keeps one context, created on first use, but for
 /// the streaming decoder's.
 /// </summary>
@@ -14,8 +14,6 @@ internal static unsafe class Native
 {
     private static ZSTD_DCtx_s* s_decompression;
     private static ZSTD_CCtx_s* s_compression;
-    private static void* s_lz4State;
-    private static void* s_lz4StateHC;
 
     /// <summary>
     /// libzstd's one-shot decoder on the first frame of <paramref name="source"/>, as libzstd delimits
@@ -236,51 +234,6 @@ internal static unsafe class Native
             nuint trained = ZstandardNativeMethods.ZDICT_trainFromBuffer(dst, (nuint)capacity, src, size, (uint)count);
             return ZstandardNativeMethods.ZDICT_isError(trained) != 0 ? null : dictionary.AsSpan(0, (int)trained).ToArray();
         }
-    }
-
-    /// <summary><c>LZ4_decompress_safe</c>: the content size, or a negative value when lz4 refuses the block.</summary>
-    public static int Lz4Decompress(ReadOnlySpan<byte> block, Span<byte> destination)
-    {
-        // Never null pointers, even for empty spans: lz4 dereferences them before checking the sizes.
-        byte dummy = 0;
-        fixed (byte* src = block)
-        fixed (byte* dst = destination)
-        {
-            return LZ4NativeMethods.LZ4_decompress_safe(src == null ? &dummy : src, dst == null ? &dummy : dst, block.Length, destination.Length);
-        }
-    }
-
-    /// <summary>
-    /// What lz4 writes at <paramref name="level"/>, through the entry points the tests use: level 1 and
-    /// below <c>LZ4_compress_fast_extState</c> at acceleration 1 - level, 2 to 12
-    /// <c>LZ4_compress_HC_extStateHC</c>. Both reset their state, so it is reused.
-    /// </summary>
-    public static byte[] Lz4Compress(ReadOnlySpan<byte> content, int level)
-    {
-        bool fast = level <= 1;
-        if (fast && s_lz4State == null)
-        {
-            s_lz4State = NativeMemory.AlignedAlloc((nuint)LZ4NativeMethods.LZ4_sizeofState(), 64);
-        }
-        else if (!fast && s_lz4StateHC == null)
-        {
-            s_lz4StateHC = NativeMemory.AlignedAlloc((nuint)LZ4NativeMethods.LZ4_sizeofStateHC(), 64);
-        }
-
-        byte[] block = new byte[Lz4.Lz4Compressor.GetMaxCompressedLength(content.Length) + 1];
-        byte[] source = content.ToArray();
-        int size;
-
-        // Never a null source, even when empty: lz4's optimal parser reads through it.
-        fixed (byte* src = &MemoryMarshal.GetArrayDataReference(source))
-        fixed (byte* dst = &MemoryMarshal.GetArrayDataReference(block))
-        {
-            size = fast
-                ? LZ4NativeMethods.LZ4_compress_fast_extState(s_lz4State, src, dst, source.Length, block.Length, level < 1 ? 1 - level : 1)
-                : LZ4NativeMethods.LZ4_compress_HC_extStateHC(s_lz4StateHC, src, dst, source.Length, block.Length, level);
-        }
-
-        return block.AsSpan(0, size).ToArray();
     }
 
     private static nuint Check(nuint result) =>
