@@ -16,7 +16,7 @@ namespace ManagedCompressions.AotSmoke;
 /// <summary>
 /// Round trips through the libraries, as compiled: CI runs this under Native AOT, on x64 and arm64.
 /// Each frame or block must decode back, and must hash to the value below. The compressors write the
-/// bytes of libzstd 1.5.7 and lz4 1.10.0, which depend neither on the machine nor on the instruction
+/// bytes of libzstd 1.5.7 and lz4 1.11.1, which depend neither on the machine nor on the instruction
 /// sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
 /// </summary>
 /// <remarks>Run with <c>--print</c> to print the hashes instead of checking them.</remarks>
@@ -32,11 +32,11 @@ internal static class Program
         ["zstd L19"] = "b68707d34e8e9fd7",
         ["zstd L3 dictionary"] = "b69ba8d0047b8e3e",
         ["zstd L1 jobs"] = "cd03fc20b6e2bba7",
-        ["lz4 L-1"] = "02f083c3a5546343",
-        ["lz4 L1"] = "e952faa01cd845b2",
-        ["lz4 L2"] = "99860d8e9e2d522e",
+        ["lz4 L-1"] = "9ce08d5015193835",
+        ["lz4 L1"] = "55ee832ac15a7b84",
+        ["lz4 L2"] = "39d01013cdd97e8c",
         ["lz4 L9"] = "14705d8759b5fb3c",
-        ["lz4 L12"] = "e34956c7a32e5804",
+        ["lz4 L12"] = "2c88ac0092c851c3",
     };
 
     private static int Main(string[] args)

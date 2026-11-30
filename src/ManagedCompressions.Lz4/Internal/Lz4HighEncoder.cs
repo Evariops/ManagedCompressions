@@ -11,7 +11,7 @@ namespace ManagedCompressions.Lz4.Internal;
 /// <summary>
 /// lz4's high compression, <c>LZ4_compress_HC</c> without a dictionary, levels 2 to 12: the
 /// two-table search of level 2, the hash chains of levels 3 to 9, and the optimal parser of levels
-/// 10 to 12. It writes the bytes lz4 1.10.0 writes, at every level.
+/// 10 to 12. It writes the bytes lz4 1.11.1 writes, at every level.
 /// </summary>
 /// <remarks>
 /// lz4 clears its 256 KiB of tables before every block (<c>LZ4_compress_HC_extStateHC</c>). This one
@@ -52,7 +52,15 @@ internal sealed unsafe class Lz4HighEncoder
     private readonly Strategy _strategy;
     private readonly int _nbSearches;
     private readonly int _targetLength;
-    private readonly bool _fullUpdate;
+
+    /// <summary>The optimal parser's search budget at positions only worth a sequence, when favoring the decompression speed.</summary>
+    private readonly int _nbSearchesSeq;
+
+    /// <summary>
+    /// The optimal parser favors the decompression speed (<c>LZ4_favorDecompressionSpeed</c>): no
+    /// offset under 8, matches of 19 to 36 bytes shortened to 18, fewer sequences on an equal size.
+    /// </summary>
+    private readonly bool _favorDecSpeed;
 
     /// <summary>The number of the position after the last block's last.</summary>
     private uint _nextBase;
@@ -62,24 +70,26 @@ internal sealed unsafe class Lz4HighEncoder
     private uint _prefixIndex;
     private uint _nextToUpdate;
 
-    public Lz4HighEncoder(int level)
+    public Lz4HighEncoder(int level, bool favorDecompressionSpeed = false)
     {
         level = Math.Clamp(level, 2, 12);
-        (_strategy, _nbSearches, _targetLength) = level switch
+        (_strategy, _nbSearches, _targetLength, _nbSearchesSeq) = level switch
         {
-            2 => (Strategy.Mid, 2, 16),
-            3 => (Strategy.HashChain, 4, 16),
-            4 => (Strategy.HashChain, 8, 16),
-            5 => (Strategy.HashChain, 16, 16),
-            6 => (Strategy.HashChain, 32, 16),
-            7 => (Strategy.HashChain, 64, 16),
-            8 => (Strategy.HashChain, 128, 16),
-            9 => (Strategy.HashChain, 256, 16),
-            10 => (Strategy.Optimal, 96, 64),
-            11 => (Strategy.Optimal, 512, 128),
-            _ => (Strategy.Optimal, 16384, OptimalNum),
+            2 => (Strategy.Mid, 2, 16, 0),
+            3 => (Strategy.HashChain, 4, 16, 0),
+            4 => (Strategy.HashChain, 8, 16, 0),
+            5 => (Strategy.HashChain, 16, 16, 0),
+            6 => (Strategy.HashChain, 32, 16, 0),
+            7 => (Strategy.HashChain, 64, 16, 0),
+            8 => (Strategy.HashChain, 128, 16, 0),
+            9 => (Strategy.HashChain, 256, 16, 0),
+            10 => (Strategy.Optimal, 96, 64, 1),
+            11 => (Strategy.Optimal, 512, 128, 2),
+            _ => (Strategy.Optimal, 16384, OptimalNum, 64),
         };
-        _fullUpdate = level >= 12;
+
+        // lz4 favors the decompression speed only in its optimal parser.
+        _favorDecSpeed = favorDecompressionSpeed && _strategy == Strategy.Optimal;
         _hashTable = (uint*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_hashArray));
         _chainTable = (ushort*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_chainArray));
         if (_strategy == Strategy.Optimal)
@@ -125,8 +135,12 @@ internal sealed unsafe class Lz4HighEncoder
             (Strategy.HashChain, true) => _nbSearches > 128
                 ? CompressHashChain<Yes, Limited>(source, length, destination, capacity)
                 : CompressHashChain<No, Limited>(source, length, destination, capacity),
-            (Strategy.Optimal, false) => CompressOptimal<Unlimited>(source, length, destination, capacity),
-            _ => CompressOptimal<Limited>(source, length, destination, capacity),
+            (Strategy.Optimal, false) => _favorDecSpeed
+                ? CompressOptimal<Unlimited, Yes>(source, length, destination, capacity)
+                : CompressOptimal<Unlimited, No>(source, length, destination, capacity),
+            _ => _favorDecSpeed
+                ? CompressOptimal<Limited, Yes>(source, length, destination, capacity)
+                : CompressOptimal<Limited, No>(source, length, destination, capacity),
         };
 
         GC.KeepAlive(this);
@@ -305,18 +319,21 @@ internal sealed unsafe class Lz4HighEncoder
     /// <summary>
     /// The longest match at <paramref name="ip"/> longer than <paramref name="longest"/>, which may
     /// start up to <paramref name="iLowLimit"/> before it: <c>LZ4HC_InsertAndGetWiderMatch</c>, without
-    /// a dictionary and favoring the ratio. <typeparamref name="TPattern"/> is its pattern analysis
-    /// (level 9 and the optimal parser), <typeparamref name="TSwap"/> its chain swap (the optimal
-    /// parser): levels 3 to 8 take neither, and a loop of a few instructions a candidate.
+    /// a dictionary. <typeparamref name="TPattern"/> is its pattern analysis (level 9 and the optimal
+    /// parser), <typeparamref name="TSwap"/> its chain swap (the optimal parser),
+    /// <typeparamref name="TFavor"/> whether it favors the decompression speed, skipping offsets under 8
+    /// (the optimal parser, on request): levels 3 to 8 take none, and a loop of a few instructions a
+    /// candidate.
     /// </summary>
     /// <remarks>
     /// Nothing is called from the loop but the analysis of a repeated pattern, which is rare: a call
     /// would keep the loop's values in the few registers a call preserves, and the rest in memory.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Match InsertAndGetWiderMatch<TPattern, TSwap>(byte* ip, byte* iLowLimit, byte* iHighLimit, int longest, int maxNbAttempts)
+    private Match InsertAndGetWiderMatch<TPattern, TSwap, TFavor>(byte* ip, byte* iLowLimit, byte* iHighLimit, int longest, int maxNbAttempts)
         where TPattern : struct, IFlag
         where TSwap : struct, IFlag
+        where TFavor : struct, IFlag
     {
         ushort* chainTable = _chainTable;
         uint* hashTable = _hashTable;
@@ -342,14 +359,21 @@ internal sealed unsafe class Lz4HighEncoder
         ushort probe = Read16(iLowLimit + longest - 1);
         nint probeDelta = longest - 1 - lookBackLength;
 
-        while (matchIndex >= lowestMatchIndex && nbAttempts > 0)
+        // No match is longer than the span from iLowLimit to iHighLimit: once the longest reaches it,
+        // no candidate replaces it, and lz4 1.11 stops there.
+        int maxLength = (int)(iHighLimit - iLowLimit);
+        while (matchIndex >= lowestMatchIndex && nbAttempts > 0 && longest < maxLength)
         {
             int matchLength = 0;
             nbAttempts--;
             byte* matchPtr = @base + matchIndex;
             AssertCandidate(matchPtr, prefixPtr, ip, iHighLimit + LastLiterals);
             Bounds.Within(matchPtr + probeDelta, sizeof(ushort), prefixPtr, iHighLimit + LastLiterals);
-            if (Read16(matchPtr + probeDelta) == probe && Read32(matchPtr) == pattern)
+            if (TFavor.On && ipIndex - matchIndex < 8)
+            {
+                // Favoring the decompression speed: no offset under 8.
+            }
+            else if (Read16(matchPtr + probeDelta) == probe && Read32(matchPtr) == pattern)
             {
                 int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, prefixPtr) : 0;
                 matchLength = MinMatch + (int)CountInline(ip + MinMatch, matchPtr + MinMatch, iHighLimit);
@@ -651,6 +675,24 @@ internal sealed unsafe class Lz4HighEncoder
         return (int)(op - dest);
     }
 
+    /// <summary>
+    /// The length of the match between <paramref name="ip"/> and the candidate at <paramref name="pos"/>,
+    /// or 0 when the candidate is out of reach, before the block or more than 64 KiB away:
+    /// <c>LZ4MID_countMatch</c> without a dictionary.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint MidCountMatch(byte* ip, uint ipIndex, uint pos, byte* matchlimit, byte* prefixPtr, uint prefixIdx, byte* iend)
+    {
+        if (ipIndex - pos > MaxDistance || pos < prefixIdx)
+        {
+            return 0;
+        }
+
+        byte* matchPtr = prefixPtr + (pos - prefixIdx);
+        AssertCandidate(matchPtr, prefixPtr, ip, iend);
+        return Count(ip, matchPtr, matchlimit);
+    }
+
     /// <summary>Level 2: a table of 8-byte hashes, then one of 4-byte hashes, no chain: <c>LZ4MID_compress</c>.</summary>
     private int CompressMid<TLimit>(byte* src, int srcSize, byte* dst, int maxOutputSize)
         where TLimit : struct, ILimit
@@ -677,61 +719,46 @@ internal sealed unsafe class Lz4HighEncoder
         while (ip <= mflimit)
         {
             uint ipIndex = (uint)(ip - prefixPtr) + prefixIdx;
-            uint matchLength = 0;
-            uint matchDistance = 0;
+            uint matchLength;
+            uint matchDistance;
 
             // A long match first.
             {
                 uint h8 = MidHash8(ip);
                 uint pos8 = hash8Table[h8];
                 hash8Table[h8] = ipIndex;
-                if (ipIndex - pos8 <= MaxDistance && pos8 >= prefixIdx)
-                {
-                    byte* matchPtr = prefixPtr + pos8 - prefixIdx;
-                    AssertCandidate(matchPtr, prefixPtr, ip, iend);
-                    matchLength = Count(ip, matchPtr, matchlimit);
-                    if (matchLength >= MinMatch)
-                    {
-                        matchDistance = ipIndex - pos8;
-                        goto EncodeSequenceLabel;
-                    }
-                }
+                matchLength = MidCountMatch(ip, ipIndex, pos8, matchlimit, prefixPtr, prefixIdx, iend);
+                matchDistance = ipIndex - pos8;
             }
 
             // Then a short one.
+            if (matchLength < MinMatch)
             {
                 uint h4 = MidHash4(ip);
                 uint pos4 = hash4Table[h4];
                 hash4Table[h4] = ipIndex;
-                if (ipIndex - pos4 <= MaxDistance && pos4 >= prefixIdx)
-                {
-                    byte* matchPtr = prefixPtr + (pos4 - prefixIdx);
-                    AssertCandidate(matchPtr, prefixPtr, ip, iend);
-                    matchLength = Count(ip, matchPtr, matchlimit);
-                    if (matchLength >= MinMatch)
-                    {
-                        // A short match: one look at ip + 1 for a longer one.
-                        uint h8 = MidHash8(ip + 1);
-                        uint pos8 = hash8Table[h8];
-                        uint m2Distance = ipIndex + 1 - pos8;
-                        matchDistance = ipIndex - pos4;
-                        if (m2Distance <= MaxDistance && pos8 >= prefixIdx && ip < mflimit)
-                        {
-                            byte* m2Ptr = prefixPtr + (pos8 - prefixIdx);
-                            AssertCandidate(m2Ptr, prefixPtr, ip + 1, iend);
-                            uint ml2 = Count(ip + 1, m2Ptr, matchlimit);
-                            if (ml2 > matchLength)
-                            {
-                                hash8Table[h8] = ipIndex + 1;
-                                ip++;
-                                matchLength = ml2;
-                                matchDistance = m2Distance;
-                            }
-                        }
+                matchLength = MidCountMatch(ip, ipIndex, pos4, matchlimit, prefixPtr, prefixIdx, iend);
+                matchDistance = ipIndex - pos4;
+            }
 
-                        goto EncodeSequenceLabel;
+            if (matchLength >= MinMatch)
+            {
+                // A short match: one look at ip + 1 for a longer one, other than ip itself.
+                if (matchLength < 8 && ip < mflimit)
+                {
+                    uint h8 = MidHash8(ip + 1);
+                    uint pos8 = hash8Table[h8];
+                    uint ml2 = MidCountMatch(ip + 1, ipIndex + 1, pos8, matchlimit, prefixPtr, prefixIdx, iend);
+                    if (ml2 > matchLength && pos8 != ipIndex)
+                    {
+                        hash8Table[h8] = ipIndex + 1;
+                        ip++;
+                        matchLength = ml2;
+                        matchDistance = ipIndex + 1 - pos8;
                     }
                 }
+
+                goto EncodeSequenceLabel;
             }
 
             // No match: faster over incompressible data.
@@ -746,10 +773,13 @@ internal sealed unsafe class Lz4HighEncoder
                 matchLength++;
             }
 
-            // The table filled with the beginning of the match.
-            hash8Table[MidHash8(ip + 1)] = ipIndex + 1;
-            hash8Table[MidHash8(ip + 2)] = ipIndex + 2;
-            hash4Table[MidHash4(ip + 1)] = ipIndex + 1;
+            // The table filled with the beginning of the match, wherever ip has moved since ipIndex.
+            {
+                uint startMatchIdx = (uint)(ip - prefixPtr) + prefixIdx;
+                hash8Table[MidHash8(ip + 1)] = startMatchIdx + 1;
+                hash8Table[MidHash8(ip + 2)] = startMatchIdx + 2;
+                hash4Table[MidHash4(ip + 1)] = startMatchIdx + 1;
+            }
 
             if (!EncodeSequence<TLimit>(ref ip, ref op, ref anchor, (int)matchLength, (int)matchDistance, oend))
             {
@@ -806,7 +836,7 @@ internal sealed unsafe class Lz4HighEncoder
 
         while (ip <= mflimit)
         {
-            m1 = InsertAndGetWiderMatch<TPattern, No>(ip, ip, matchlimit, MinMatch - 1, maxNbAttempts);
+            m1 = InsertAndGetWiderMatch<TPattern, No, No>(ip, ip, matchlimit, MinMatch - 1, maxNbAttempts);
             if (m1.Length < MinMatch)
             {
                 ip++;
@@ -821,7 +851,7 @@ internal sealed unsafe class Lz4HighEncoder
             if (ip + m1.Length <= mflimit)
             {
                 start2 = ip + m1.Length - 2;
-                m2 = InsertAndGetWiderMatch<TPattern, No>(start2, ip, matchlimit, m1.Length, maxNbAttempts);
+                m2 = InsertAndGetWiderMatch<TPattern, No, No>(start2, ip, matchlimit, m1.Length, maxNbAttempts);
                 start2 += m2.Back;
             }
             else
@@ -880,7 +910,7 @@ internal sealed unsafe class Lz4HighEncoder
             if (start2 + m2.Length <= mflimit)
             {
                 start3 = start2 + m2.Length - 3;
-                m3 = InsertAndGetWiderMatch<TPattern, No>(start3, start2, matchlimit, m2.Length, maxNbAttempts);
+                m3 = InsertAndGetWiderMatch<TPattern, No, No>(start3, start2, matchlimit, m2.Length, maxNbAttempts);
                 start3 += m3.Back;
             }
             else
@@ -991,7 +1021,16 @@ internal sealed unsafe class Lz4HighEncoder
         return EncodeLastLiterals<TLimit>(op, oend, anchor, iend, dest);
     }
 
-    /// <summary>The cost of a run of literals, in bytes.</summary>
+    /// <summary>Prices are in quarters of a byte, which leaves room for a price per sequence: <c>LZ4HC_PRICE_SCALE</c>.</summary>
+    private const int PriceScale = 4;
+
+    /// <summary>What a sequence costs more when favoring the decompression speed: a tie-breaker, under a byte.</summary>
+    private const int SequencePriceFds = 1;
+
+    /// <summary>How close to the end of the furthest match a position only worth a sequence is searched.</summary>
+    private const int SequenceSearchDistance = 4;
+
+    /// <summary>The cost of a run of literals: <c>LZ4HC_literalsPrice</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LiteralsPrice(int litlen)
     {
@@ -1001,41 +1040,101 @@ internal sealed unsafe class Lz4HighEncoder
             price += 1 + ((litlen - RunMask) / 255);
         }
 
-        return price;
+        return price * PriceScale;
     }
 
-    /// <summary>The cost of a sequence, in bytes.</summary>
+    /// <summary>The cost of a sequence: <c>LZ4HC_sequencePrice</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int SequencePrice(int litlen, int mlen)
     {
-        int price = 1 + 2 + LiteralsPrice(litlen);
+        int price = 1 + 2;
         if (mlen >= MatchLengthMask + MinMatch)
         {
             price += 1 + ((mlen - (MatchLengthMask + MinMatch)) / 255);
         }
 
-        return price;
+        return (price * PriceScale) + LiteralsPrice(litlen);
+    }
+
+    /// <summary>
+    /// The run of literals before a window, reduced to what its prices depend on, its place among the
+    /// 255-steps of the length field, so that a long run does not overflow them: <c>LZ4HC_pricedLitlen</c>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int PricedLitlen(int llen)
+    {
+        const int ReduceFrom = RunMask + 255;
+        return llen < ReduceFrom ? llen : ReduceFrom + ((llen - RunMask) % 255);
     }
 
     /// <summary>
     /// The optimal parser's search: a method of its own, called once a position, where the search
-    /// loop has the registers to itself rather than share them with the parser's.
+    /// loop has the registers to itself rather than share them with the parser's: <c>LZ4HC_FindLongestMatch</c>.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private Match FindLongerMatch(byte* ip, byte* iHighLimit, int minLen, int nbSearches)
+    private Match FindLongestMatch<TFavor>(byte* ip, byte* iHighLimit, int nbSearches)
+        where TFavor : struct, IFlag
     {
-        Match md = InsertAndGetWiderMatch<Yes, Yes>(ip, ip, iHighLimit, minLen, nbSearches);
-        return md.Length <= minLen ? default : md;
+        Match md = InsertAndGetWiderMatch<Yes, Yes, TFavor>(ip, ip, iHighLimit, MinMatch - 1, nbSearches);
+        if (md.Length < MinMatch)
+        {
+            return default;
+        }
+
+        // Favoring the decompression speed: a match of 19 to 36 bytes shortened to 18, two fewer bytes to decode.
+        if (TFavor.On && md.Length > 18 && md.Length <= 36)
+        {
+            md.Length = 18;
+        }
+
+        return md;
+    }
+
+    /// <summary>The prices of the positions <paramref name="match"/> reaches from <paramref name="cur"/>: <c>LZ4HC_addMatch</c>; the end of the furthest match.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int AddMatch<TFavor>(OptimalEntry* opt, int cur, Match match, int lastPos)
+        where TFavor : struct, IFlag
+    {
+        int ll = opt[cur].Litlen;
+
+        // The price where the run of literals ending at cur starts, 0 when it started before the window.
+        int basePrice = (ll <= cur ? opt[cur - ll].Price : 0) + (TFavor.On ? SequencePriceFds : 0);
+        Bounds.Index(cur + match.Length, OptimalNum);
+        for (int ml = MinMatch; ml <= match.Length; ml++)
+        {
+            int pos = cur + ml;
+            int price = basePrice + SequencePrice(ll, ml);
+
+            // On an equal price, favoring the decompression speed keeps the solution there.
+            if (pos > lastPos + TrailingLiterals || price <= opt[pos].Price - (TFavor.On ? 1 : 0))
+            {
+                opt[pos] = new OptimalEntry(price, match.Offset, ml, 0);
+                if (ml == match.Length && lastPos < pos)
+                {
+                    lastPos = pos;
+                }
+            }
+        }
+
+        // The positions after, literals.
+        Bounds.Index(lastPos + TrailingLiterals, OptimalNum + TrailingLiterals);
+        for (int addLit = 1; addLit <= TrailingLiterals; addLit++)
+        {
+            opt[lastPos + addLit] = new OptimalEntry(opt[lastPos].Price + LiteralsPrice(addLit), 0, 1, addLit);
+        }
+
+        return lastPos;
     }
 
     /// <summary>Levels 10 to 12: the cheapest parse of every stretch the matches cover: <c>LZ4HC_compress_optimal</c>.</summary>
-    private int CompressOptimal<TLimit>(byte* source, int srcSize, byte* dst, int dstCapacity)
+    private int CompressOptimal<TLimit, TFavor>(byte* source, int srcSize, byte* dst, int dstCapacity)
         where TLimit : struct, ILimit
+        where TFavor : struct, IFlag
     {
         OptimalEntry* opt = _opt;
         int nbSearches = _nbSearches;
+        int nbSearchesSeq = _nbSearchesSeq;
         int sufficientLen = Math.Min(_targetLength, OptimalNum - 1);
-        bool fullUpdate = _fullUpdate;
 
         byte* ip = source;
         byte* anchor = ip;
@@ -1045,8 +1144,6 @@ internal sealed unsafe class Lz4HighEncoder
         byte* op = dst;
         byte* oend = op + dstCapacity;
 
-        // lz4 has no such guard here, and reads through a null source when it is empty. The bytes are
-        // the same: a shorter input never enters the loop.
         if (srcSize < MinLength)
         {
             return EncodeLastLiterals<TLimit>(op, oend, anchor, iend, dst);
@@ -1054,13 +1151,11 @@ internal sealed unsafe class Lz4HighEncoder
 
         while (ip <= mflimit)
         {
-            int llen = (int)(ip - anchor);
-            int bestMlen;
-            int bestOff;
-            int cur;
-            int lastMatchPos;
+            int llen = PricedLitlen((int)(ip - anchor));
+            int lastSeqPos;
+            Match lastSeq;
 
-            Match firstMatch = FindLongerMatch(ip, matchlimit, MinMatch - 1, nbSearches);
+            Match firstMatch = FindLongestMatch<TFavor>(ip, matchlimit, nbSearches);
             if (firstMatch.Length == 0)
             {
                 ip++;
@@ -1070,40 +1165,21 @@ internal sealed unsafe class Lz4HighEncoder
             if (firstMatch.Length > sufficientLen)
             {
                 // Good enough: encoded right away.
-                if (!EncodeSequence<TLimit>(ref ip, ref op, ref anchor, firstMatch.Length, firstMatch.Offset, oend))
-                {
-                    return 0;
-                }
-
-                continue;
+                lastSeqPos = 0;
+                lastSeq = firstMatch;
+                goto Encode;
             }
 
-            // The prices of the first positions, literals.
+            // The prices of the first positions, literals, then with the first match.
             for (int rPos = 0; rPos < MinMatch; rPos++)
             {
                 opt[rPos] = new OptimalEntry(LiteralsPrice(llen + rPos), 0, 1, llen + rPos);
             }
 
-            // The prices with the first match.
-            {
-                int matchML = firstMatch.Length;
-                int offset = firstMatch.Offset;
-                for (int mlen = MinMatch; mlen <= matchML; mlen++)
-                {
-                    Bounds.Index(mlen, OptimalNum + TrailingLiterals);
-                    opt[mlen] = new OptimalEntry(SequencePrice(llen, mlen), offset, mlen, llen);
-                }
-            }
-
-            lastMatchPos = firstMatch.Length;
-            Bounds.Index(lastMatchPos + TrailingLiterals, OptimalNum + TrailingLiterals);
-            for (int addLit = 1; addLit <= TrailingLiterals; addLit++)
-            {
-                opt[lastMatchPos + addLit] = new OptimalEntry(opt[lastMatchPos].Price + LiteralsPrice(addLit), 0, 1, addLit);
-            }
+            int lastPos = AddMatch<TFavor>(opt, 0, firstMatch, 0);
 
             // The positions further on.
-            for (cur = 1; cur < lastMatchPos; cur++)
+            for (int cur = 1; cur < lastPos; cur++)
             {
                 byte* curPtr = ip + cur;
                 if (curPtr > mflimit)
@@ -1111,23 +1187,26 @@ internal sealed unsafe class Lz4HighEncoder
                     break;
                 }
 
-                if (fullUpdate)
-                {
-                    // No use searching where the next position costs as much or less, unless the
-                    // cost rises sharply after it.
-                    if (opt[cur + 1].Price <= opt[cur].Price && opt[cur + MinMatch].Price < opt[cur].Price + 3)
-                    {
-                        continue;
-                    }
-                }
-                else if (opt[cur + 1].Price <= opt[cur].Price)
+                // No use searching where the next position costs as much or less.
+                if (opt[cur + 1].Price <= opt[cur].Price)
                 {
                     continue;
                 }
 
-                Match newMatch = fullUpdate
-                    ? FindLongerMatch(curPtr, matchlimit, MinMatch - 1, nbSearches)
-                    : FindLongerMatch(curPtr, matchlimit, lastMatchPos - cur, nbSearches);
+                int nbS = nbSearches;
+                if (TFavor.On && opt[cur + 1].Price < opt[cur].Price + PriceScale)
+                {
+                    // The next position costs less than a byte more: a match here might save a
+                    // sequence, worth a cheaper search close to the furthest match's end.
+                    if (lastPos - cur > SequenceSearchDistance)
+                    {
+                        continue;
+                    }
+
+                    nbS = nbSearchesSeq;
+                }
+
+                Match newMatch = FindLongestMatch<TFavor>(curPtr, matchlimit, nbS);
                 if (newMatch.Length == 0)
                 {
                     continue;
@@ -1136,98 +1215,44 @@ internal sealed unsafe class Lz4HighEncoder
                 if (newMatch.Length > sufficientLen || newMatch.Length + cur >= OptimalNum)
                 {
                     // Encoded right away.
-                    bestMlen = newMatch.Length;
-                    bestOff = newMatch.Offset;
-                    lastMatchPos = cur + 1;
+                    lastSeqPos = cur;
+                    lastSeq = newMatch;
                     goto Encode;
                 }
 
-                // Before the match: the prices with literals first.
-                {
-                    int baseLitlen = opt[cur].Litlen;
-                    for (int litlen = 1; litlen < MinMatch; litlen++)
-                    {
-                        int price = opt[cur].Price - LiteralsPrice(baseLitlen) + LiteralsPrice(baseLitlen + litlen);
-                        int pos = cur + litlen;
-                        if (price < opt[pos].Price)
-                        {
-                            opt[pos] = new OptimalEntry(price, 0, 1, baseLitlen + litlen);
-                        }
-                    }
-                }
-
-                // The prices with the match at cur.
-                {
-                    int matchML = newMatch.Length;
-                    for (int ml = MinMatch; ml <= matchML; ml++)
-                    {
-                        int pos = cur + ml;
-                        Bounds.Index(pos, OptimalNum + TrailingLiterals);
-                        int offset = newMatch.Offset;
-                        int price;
-                        int ll;
-                        if (opt[cur].Mlen == 1)
-                        {
-                            ll = opt[cur].Litlen;
-                            price = (cur > ll ? opt[cur - ll].Price : 0) + SequencePrice(ll, ml);
-                        }
-                        else
-                        {
-                            ll = 0;
-                            price = opt[cur].Price + SequencePrice(0, ml);
-                        }
-
-                        if (pos > lastMatchPos + TrailingLiterals || price <= opt[pos].Price)
-                        {
-                            if (ml == matchML && lastMatchPos < pos)
-                            {
-                                lastMatchPos = pos;
-                            }
-
-                            opt[pos] = new OptimalEntry(price, offset, ml, ll);
-                        }
-                    }
-                }
-
-                // The positions after, literals.
-                Bounds.Index(lastMatchPos + TrailingLiterals, OptimalNum + TrailingLiterals);
-                for (int addLit = 1; addLit <= TrailingLiterals; addLit++)
-                {
-                    opt[lastMatchPos + addLit] = new OptimalEntry(opt[lastMatchPos].Price + LiteralsPrice(addLit), 0, 1, addLit);
-                }
+                lastPos = AddMatch<TFavor>(opt, cur, newMatch, lastPos);
             }
 
-            bestMlen = opt[lastMatchPos].Mlen;
-            bestOff = opt[lastMatchPos].Off;
-            cur = lastMatchPos - bestMlen;
+            lastSeq = new Match(opt[lastPos].Mlen, opt[lastPos].Off, 0);
+            lastSeqPos = lastPos - lastSeq.Length;
 
         Encode:
-            // Backwards, from the end to the beginning: the shortest path.
+            // Each step of the path moved from the position it ends at to the one it starts at,
+            // walking it backwards.
             {
-                int candidatePos = cur;
-                int selectedMatchLength = bestMlen;
-                int selectedOffset = bestOff;
-                while (true)
+                int pos = lastSeqPos;
+                int mlen = lastSeq.Length;
+                int off = lastSeq.Offset;
+                while (pos > 0)
                 {
-                    int nextMatchLength = opt[candidatePos].Mlen;
-                    int nextOffset = opt[candidatePos].Off;
-                    opt[candidatePos].Mlen = selectedMatchLength;
-                    opt[candidatePos].Off = selectedOffset;
-                    selectedMatchLength = nextMatchLength;
-                    selectedOffset = nextOffset;
-                    if (nextMatchLength > candidatePos)
-                    {
-                        break;
-                    }
-
-                    candidatePos -= nextMatchLength;
+                    int prevMlen = opt[pos].Mlen;
+                    int prevOff = opt[pos].Off;
+                    opt[pos].Mlen = mlen;
+                    opt[pos].Off = off;
+                    mlen = prevMlen;
+                    off = prevOff;
+                    Debug.Assert(mlen > 0 && mlen <= pos, "a step of the path within the window");
+                    pos -= mlen;
                 }
+
+                opt[0].Mlen = mlen;
+                opt[0].Off = off;
             }
 
             // Every sequence recorded, in order.
             {
                 int rPos = 0;
-                while (rPos < lastMatchPos)
+                while (rPos <= lastSeqPos)
                 {
                     int ml = opt[rPos].Mlen;
                     int offset = opt[rPos].Off;

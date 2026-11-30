@@ -9,7 +9,7 @@ namespace ManagedCompressions.Lz4.Internal;
 /// <summary>
 /// lz4's fast compressor, <c>LZ4_compress_fast</c> without a dictionary: one hash table of the last
 /// position of each hash, a step that grows the longer nothing matches, and every match taken
-/// greedily. It writes the bytes lz4 1.10.0 writes, at every acceleration.
+/// greedily. It writes the bytes lz4 1.11.1 writes, at every acceleration.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -314,18 +314,31 @@ internal sealed unsafe class Lz4FastEncoder
                 break;
             }
 
-            // Fill the table with a position inside the match.
-            TTable.Put(table, TTable.Hash(Read64(ip - 2)), (uint)(ip - 2 - @base));
-
-            // A match right away, with no literal between.
+            // A match right away, with no literal between. First the position after the previous
+            // occurrence of ip - 1, when it matches eight bytes: lz4 1.11 takes it to break the chains of
+            // short matches the table alone yields on periodic data. ip - 1 fills the table meanwhile.
             {
                 ulong next = Read64(ip);
                 nuint h = TTable.Hash(next);
                 uint current = (uint)(ip - @base);
-                uint matchIndex = TTable.Get(table, h);
+                nuint hPrev = TTable.Hash(Read64(ip - 1));
+                uint prevIndex = TTable.Get(table, hPrev);
+                TTable.Put(table, hPrev, current - 1);
                 if (TTable.Tagged)
                 {
-                    matchIndex = matchIndex < startIndex ? startIndex : matchIndex;
+                    prevIndex = prevIndex < startIndex ? startIndex : prevIndex;
+                }
+
+                uint matchIndex = prevIndex + 1;
+                Debug.Assert(@base + matchIndex >= source && @base + matchIndex < ip, "the position after an earlier one, before ip");
+                Bounds.Within(@base + matchIndex, sizeof(ulong), source, cold->End);
+                if ((TTable.CheckDistance && matchIndex + MaxDistance < current) || Read64(@base + matchIndex) != next)
+                {
+                    matchIndex = TTable.Get(table, h);
+                    if (TTable.Tagged)
+                    {
+                        matchIndex = matchIndex < startIndex ? startIndex : matchIndex;
+                    }
                 }
 
                 match = @base + matchIndex;

@@ -7,7 +7,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <Description>The LZ4 block format in fully managed C#: no native code, no P/Invoke.</Description>
     <PackageTags>lz4;compression;aot</PackageTags>
-    <!-- The compressors are derived from lz4 1.10.0 and remain under its BSD license: see NOTICE. -->
+    <!-- The compressors are derived from lz4 1.11.1 and remain under its BSD license: see NOTICE. -->
     <PackageLicenseExpression>MIT AND BSD-2-Clause</PackageLicenseExpression>
   </PropertyGroup>
 

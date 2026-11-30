@@ -5,8 +5,8 @@
 out="$here/out"
 mkdir -p "$out"
 
-lz4_version=1.10.0
-lz4_sha256=537512904744b35e232912055ccf8ec66d768639ff3abe5788d90d792ec5f48b
+lz4_version=1.11.1
+lz4_sha256=683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7
 
 # The SHA-256 of a file: sha256sum where it exists (Linux), shasum elsewhere (macOS).
 sha256_of() {

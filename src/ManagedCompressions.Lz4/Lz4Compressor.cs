@@ -6,7 +6,7 @@ namespace ManagedCompressions.Lz4;
 
 /// <summary>
 /// An LZ4 block compressor at one level, which keeps its tables from block to block. It writes the
-/// blocks lz4 1.10.0 writes at the same level, byte for byte.
+/// blocks lz4 1.11.1 writes at the same level, byte for byte.
 /// </summary>
 /// <remarks>
 /// <para>

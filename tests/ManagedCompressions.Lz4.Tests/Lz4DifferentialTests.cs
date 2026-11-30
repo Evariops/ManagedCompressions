@@ -4,7 +4,7 @@ using Xunit;
 namespace ManagedCompressions.Lz4.Tests;
 
 /// <summary>
-/// lz4 1.10.0 as the oracle of the compressor: at every level, the same blocks, byte for byte, from a
+/// lz4 as the oracle of the compressor: at every level, the same blocks, byte for byte, from a
 /// fresh compressor and from one that has compressed other blocks before, into a destination of any
 /// size; and the decoder against every block lz4 writes.
 /// </summary>
@@ -28,7 +28,7 @@ public sealed class Lz4DifferentialTests
         var compressor = new Lz4Compressor(level);
         foreach (int length in Lengths)
         {
-            for (int shape = 0; shape < 5; shape++)
+            for (int shape = 0; shape < Lz4BlockTests.Shapes; shape++)
             {
                 byte[] data = Lz4BlockTests.Shaped(random, length, shape);
                 byte[] expected = NativeLz4.Compress(data, level);
@@ -59,7 +59,7 @@ public sealed class Lz4DifferentialTests
                 2 => random.Next(60_000, 70_000),
                 _ => random.Next(4096, 200_000),
             };
-            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(5));
+            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
             Assert.True(NativeLz4.Compress(data, level).AsSpan().SequenceEqual(Managed(compressor, data)), $"level {level}, round {round}, length {length}");
         }
     }
@@ -77,7 +77,7 @@ public sealed class Lz4DifferentialTests
         var compressor = new Lz4Compressor(level);
         for (int round = 0; round < 200; round++)
         {
-            byte[] data = Lz4BlockTests.Shaped(random, random.Next(0, 5000), random.Next(5));
+            byte[] data = Lz4BlockTests.Shaped(random, random.Next(0, 5000), random.Next(Lz4BlockTests.Shapes));
             int bound = Lz4Compressor.GetMaxCompressedLength(data.Length);
             int capacity = random.Next(0, bound);
             byte[] expected = NativeLz4.Compress(data, level, capacity);

@@ -8,7 +8,7 @@ wherever .NET runs on a little-endian processor, trims, and compiles with Native
   with brotli's verdict and error code for every stream ([`src/ManagedCompressions.Brotli`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Brotli/README.md)).
 
 - **Same bytes as the native libraries.** Every frame, block and stream is byte-for-byte what libzstd
-  1.5.7, lz4 1.10.0 and brotli 1.1.1 write, at every level, so the compression ratios are theirs. The
+  1.5.7, lz4 1.11.1 and brotli 1.1.1 write, at every level, so the compression ratios are theirs. The
   tests check this.
 - **Faster where it counts.** Zstandard decompresses **1.3 to 1.5× faster** than native libzstd on arm64,
   and 1.0 to 1.2× on x64, where native libzstd has hand-written assembly. LZ4 decompresses 2 to 4 % faster

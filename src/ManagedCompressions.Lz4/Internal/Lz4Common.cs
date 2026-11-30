@@ -6,7 +6,7 @@ using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Lz4.Internal;
 
-/// <summary>The block format's constants and the primitives every encoder shares, as lz4 1.10.0 defines them.</summary>
+/// <summary>The block format's constants and the primitives every encoder shares, as lz4 1.11.1 defines them.</summary>
 internal static unsafe class Lz4Common
 {
     public const int MinMatch = 4;

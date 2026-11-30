@@ -13,6 +13,9 @@ public sealed class Lz4BlockTests
 {
     private static readonly int[] Lengths = [0, 1, 4, 5, 12, 13, 15, 16, 17, 100, 4096, 65_535, 65_536, 65_537, 300_000];
 
+    /// <summary>The number of shapes <see cref="Shaped"/> knows.</summary>
+    internal const int Shapes = 7;
+
     internal static byte[] Shaped(Random random, int length, int shape)
     {
         byte[] data = new byte[length];
@@ -44,12 +47,45 @@ public sealed class Lz4BlockTests
                 }
 
                 break;
-            default:
+            case 4:
                 // Short periods: copies whose source overlaps what they write.
                 int period = random.Next(1, 17);
                 for (int i = 0; i < length; i++)
                 {
                     data[i] = (byte)(i % period);
+                }
+
+                break;
+            case 5:
+                // Long periods of noise: the chains of short matches lz4 1.11 breaks at its fast levels.
+                byte[] cycle = new byte[random.Next(17, 400)];
+                random.NextBytes(cycle);
+                for (int i = 0; i < length; i++)
+                {
+                    data[i] = random.Next(64) == 0 ? (byte)random.Next(256) : cycle[i % cycle.Length];
+                }
+
+                break;
+            default:
+                // Runs of hundreds to thousands of literals between repeats: the optimal parser's
+                // prices of long literal runs.
+                for (int i = 0; i < length;)
+                {
+                    int run = Math.Min(length - i, random.Next(1, 3000));
+                    if (i >= 1000 && random.Next(2) == 0)
+                    {
+                        int from = i - random.Next(4, Math.Min(i, 60_000) + 1);
+                        for (int j = 0; j < run; j++)
+                        {
+                            data[i + j] = data[from + j];
+                        }
+                    }
+                    else
+                    {
+                        random.NextBytes(data.AsSpan(i, run));
+                    }
+
+                    i += run;
                 }
 
                 break;
@@ -64,7 +100,7 @@ public sealed class Lz4BlockTests
         Random random = new(5);
         foreach (int length in Lengths)
         {
-            for (int shape = 0; shape < 5; shape++)
+            for (int shape = 0; shape < Lz4BlockTests.Shapes; shape++)
             {
                 byte[] data = Shaped(random, length, shape);
                 byte[] compressed = new byte[Lz4Block.MaxCompressedLength(length)];
@@ -82,7 +118,7 @@ public sealed class Lz4BlockTests
         Random random = new(7);
         foreach (int length in Lengths)
         {
-            for (int shape = 0; shape < 5; shape++)
+            for (int shape = 0; shape < Lz4BlockTests.Shapes; shape++)
             {
                 byte[] data = Shaped(random, length, shape);
                 byte[] compressed = new byte[Lz4Block.MaxCompressedLength(length)];
@@ -106,7 +142,7 @@ public sealed class Lz4BlockTests
         Random random = new(11 + level);
         foreach (int length in Lengths)
         {
-            for (int shape = 0; shape < 5; shape++)
+            for (int shape = 0; shape < Lz4BlockTests.Shapes; shape++)
             {
                 byte[] data = Shaped(random, length, shape);
                 byte[] compressed = NativeLz4.Compress(data, level < 3 ? 1 : level);
@@ -155,7 +191,7 @@ public sealed class Lz4BlockTests
         Random random = new(41);
         for (int trial = 0; trial < 4_000; trial++)
         {
-            byte[] data = Shaped(random, random.Next(0, 3_000), random.Next(5));
+            byte[] data = Shaped(random, random.Next(0, 3_000), random.Next(Lz4BlockTests.Shapes));
             byte[] compressed = new byte[Lz4Block.MaxCompressedLength(data.Length)];
             int size = Lz4Block.Compress(data, compressed);
             byte[] stream = compressed.AsSpan(0, size).ToArray();
