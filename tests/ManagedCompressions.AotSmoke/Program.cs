@@ -37,6 +37,10 @@ internal static class Program
         ["lz4 L2"] = "39d01013cdd97e8c",
         ["lz4 L9"] = "14705d8759b5fb3c",
         ["lz4 L12"] = "2c88ac0092c851c3",
+        ["lz4 frame L1"] = "040849ab5260215d",
+        ["lz4 stream L1"] = "83d1a2095393a4ab",
+        ["lz4 frame L9"] = "406f78092d9c407b",
+        ["lz4 stream L9"] = "81e0b29f4c710781",
     };
 
     private static int Main(string[] args)
@@ -88,6 +92,30 @@ internal static class Program
             byte[] content = new byte[text.Length];
             Lz4Block.Decompress(block.AsSpan(0, size), content);
             Expect(failures, $"lz4 L{level}", text, content);
+        }
+
+        // LZ4 frames, one-shot and streamed, linked blocks reaching into each other, read back.
+        foreach (int level in (int[])[1, 9])
+        {
+            var options = new Lz4FrameCompressionOptions { Level = level, ContentChecksum = true, BlockSize = Lz4BlockSize.Max256KB };
+            var compressor = new Lz4FrameCompressor(options);
+            byte[] frame = new byte[compressor.GetMaxCompressedLength(text.Length)];
+            int size = compressor.Compress(text, frame);
+            Check($"lz4 frame L{level}", frame.AsSpan(0, size).ToArray());
+
+            using var compressed = new MemoryStream();
+            using (var writer = new Lz4Stream(compressed, options, leaveOpen: true))
+            {
+                writer.Write(text, 0, 300_000);
+                writer.Flush();
+                writer.Write(text, 300_000, text.Length - 300_000);
+            }
+
+            Check($"lz4 stream L{level}", compressed.ToArray());
+            using var reader = new Lz4Stream(new MemoryStream(compressed.ToArray()), CompressionMode.Decompress);
+            using var content = new MemoryStream();
+            reader.CopyTo(content);
+            Expect(failures, $"lz4 stream L{level}", text, content.ToArray());
         }
 
         // Brotli streams that brotli writes, through .NET's System.IO.Compression, decoded back.

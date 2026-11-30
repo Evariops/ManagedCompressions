@@ -184,13 +184,31 @@ internal static unsafe class NativeLz4
     /// </summary>
     public static byte[] CompressStream(ReadOnlySpan<byte> data, Preferences preferences, (FrameStep Step, int Length)[] steps, byte[]? dictionary = null)
     {
-        nint context;
-        if (FrameError(CreateCompressionContextFn(&context, FrameVersion)) != 0)
-        {
-            throw new InvalidOperationException("LZ4F_createCompressionContext");
-        }
-
+        nint context = CreateCompressionContext();
         try
+        {
+            return CompressStream(context, data, preferences, steps, dictionary);
+        }
+        finally
+        {
+            FreeCompressionContextFn(context);
+        }
+    }
+
+    /// <summary>An lz4frame compression context, to compress several frames with: free it with <see cref="FreeCompressionContext"/>.</summary>
+    public static nint CreateCompressionContext()
+    {
+        nint context;
+        return FrameError(CreateCompressionContextFn(&context, FrameVersion)) != 0
+            ? throw new InvalidOperationException("LZ4F_createCompressionContext")
+            : context;
+    }
+
+    public static void FreeCompressionContext(nint context) => FreeCompressionContextFn(context);
+
+    /// <summary><see cref="CompressStream(ReadOnlySpan{byte}, Preferences, ValueTuple{FrameStep, int}[], byte[])"/> with a context kept from frame to frame.</summary>
+    public static byte[] CompressStream(nint context, ReadOnlySpan<byte> data, Preferences preferences, (FrameStep Step, int Length)[] steps, byte[]? dictionary = null)
+    {
         {
             var frame = new List<byte>();
             Preferences begin = preferences;
@@ -200,6 +218,7 @@ internal static unsafe class NativeLz4
             {
                 begin.FrameInfo.ContentSize = (ulong)data.Length;
             }
+
             byte[] buffer = new byte[1 << 16];
             byte[] source = data.ToArray();
 
@@ -271,10 +290,6 @@ internal static unsafe class NativeLz4
             }
 
             return [.. frame];
-        }
-        finally
-        {
-            FreeCompressionContextFn(context);
         }
     }
 

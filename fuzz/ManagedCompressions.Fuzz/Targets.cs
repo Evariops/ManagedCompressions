@@ -31,6 +31,7 @@ internal static class Targets
         new("lz4-decompress", "[capacity, 3 bytes][block]", Lz4Targets.Decompress, Lz4Targets.DecompressSeeds),
         new("lz4-compress", "[level][content]", Lz4Targets.Compress, Lz4Targets.CompressSeeds),
         new("lz4-frame-decompress", "[flags][stream]", Lz4FrameTargets.Decompress, Lz4FrameTargets.DecompressSeeds),
+        new("lz4-frame-compress", "[level][flags][seed][content]", Lz4FrameTargets.Compress, Lz4FrameTargets.CompressSeeds),
         new("brotli-decompress", "[flags][stream]", BrotliTargets.Decompress, BrotliTargets.DecompressSeeds),
         new("brotli-compress", "[quality][window and mode][flags][content]", BrotliTargets.Compress, BrotliTargets.CompressSeeds),
         new("brotli-stream-compress", "[quality][window][seed][content]", BrotliTargets.StreamCompress, BrotliTargets.StreamCompressSeeds),

@@ -62,17 +62,28 @@ internal sealed unsafe class Lz4HighEncoder
     /// </summary>
     private readonly bool _favorDecSpeed;
 
-    /// <summary>The number of the position after the last block's last.</summary>
-    private uint _nextBase;
-
-    // The block being compressed: its first position, and its number.
+    // LZ4HC_CCtx_internal: the prefix, contiguous with the input, from _prefixStart (number
+    // _prefixIndex, lz4's dictLimit) to _end; before it, the external dictionary from _dictStart
+    // (number _lowLimit) to the prefix's number. Without one, _lowLimit is _prefixIndex.
     private byte* _prefixStart;
     private uint _prefixIndex;
+    private byte* _end;
+    private byte* _dictStart;
+    private uint _lowLimit;
     private uint _nextToUpdate;
+
+    /// <summary>A dictionary's state attached to this one, at its level (<c>LZ4_attach_HC_dictionary</c>); null without.</summary>
+    private Lz4HighEncoder? _dictCtx;
+
+    /// <summary>Whether the block being compressed looks into <see cref="_dictCtx"/> (lz4's <c>usingDictCtxHc</c>).</summary>
+    private bool _usingDictCtx;
+
+    private int _level;
 
     public Lz4HighEncoder(int level, bool favorDecompressionSpeed = false)
     {
         level = Math.Clamp(level, 2, 12);
+        _level = level;
         (_strategy, _nbSearches, _targetLength, _nbSearchesSeq) = level switch
         {
             2 => (Strategy.Mid, 2, 16, 0),
@@ -110,37 +121,330 @@ internal sealed unsafe class Lz4HighEncoder
             return 0;
         }
 
-        if (_nextBase > ResetAbove)
+        // LZ4_compress_HC_extStateHC_fastReset: the earlier blocks' positions left out of reach.
+        ResetFast();
+        InitInternal(source);
+        _end = source + length;
+        return Run<No>(source, length, destination, capacity);
+    }
+
+    /// <summary>
+    /// <c>LZ4_compress_HC_continue</c>: a block that may reach into the ones before it, kept where they
+    /// were (the prefix, when this one follows them) or saved (<see cref="SaveDict"/>), as an external
+    /// dictionary. The bytes written, or 0 when they do not fit.
+    /// </summary>
+    public int CompressContinue(byte* source, int length, byte* destination, int capacity)
+    {
+        if (_prefixStart == null)
         {
-            Array.Clear(_hashArray);
-            Array.Clear(_chainArray);
-            _nextBase = 0;
+            InitInternal(source);
         }
 
-        uint start = _nextBase + (64 * 1024);
-        _prefixStart = source;
-        _prefixIndex = start;
-        _nextToUpdate = start;
-        _nextBase = start + (uint)length;
+        // The numbering past 2 GiB: the last 64 KiB loaded again as a dictionary.
+        if ((ulong)(_end - _prefixStart) + _prefixIndex > (2UL << 30))
+        {
+            int dictSize = (int)Math.Min(_end - _prefixStart, 64 * 1024);
+            LoadDict(_end - dictSize, dictSize);
+        }
 
+        if (source != _end)
+        {
+            SetExternalDict(source);
+        }
+
+        // Input over the external dictionary: only its part past the input remains.
+        {
+            byte* sourceEnd = source + length;
+            byte* dictBegin = _dictStart;
+            byte* dictEnd = _dictStart + (_prefixIndex - _lowLimit);
+            if (sourceEnd > dictBegin && source < dictEnd)
+            {
+                if (sourceEnd > dictEnd)
+                {
+                    sourceEnd = dictEnd;
+                }
+
+                _lowLimit += (uint)(sourceEnd - _dictStart);
+                _dictStart += sourceEnd - _dictStart;
+                if (_prefixIndex - _lowLimit < MinMatch)
+                {
+                    _lowLimit = _prefixIndex;
+                    _dictStart = _prefixStart;
+                }
+            }
+        }
+
+        // LZ4HC_compress_generic_dictCtx: an attached dictionary, while the block is close to it.
+        _usingDictCtx = false;
+        if (_dictCtx is not null)
+        {
+            ulong position = (ulong)(_end - _prefixStart) + (_prefixIndex - _lowLimit);
+            if (position >= 64 * 1024)
+            {
+                _dictCtx = null;
+            }
+            else if (position == 0 && length >= DictCopyMin(_level) && (_dictCtx._strategy == Strategy.Mid) == (_strategy == Strategy.Mid))
+            {
+                // A large first block: the dictionary's tables copied, the dictionary then external.
+                CopyStateFrom(_dictCtx);
+                SetExternalDict(source);
+            }
+            else
+            {
+                _usingDictCtx = true;
+            }
+        }
+
+        // LZ4HC_compress_generic_internal.
+        if ((uint)length > MaxInputSize || capacity < 1)
+        {
+            return 0;
+        }
+
+        if (length == 0)
+        {
+            *destination = 0;
+            return 1;
+        }
+
+        _end += length;
+        return _lowLimit < _prefixIndex
+            ? Run<Yes>(source, length, destination, capacity)
+            : Run<No>(source, length, destination, capacity);
+    }
+
+    /// <summary><c>LZ4_attach_HC_dictionary</c>: a dictionary's state, at this level, the next blocks look into.</summary>
+    public void AttachDictionary(Lz4HighEncoder? dictionary) => _dictCtx = dictionary;
+
+    /// <summary>From this input size, an attached dictionary's tables are copied rather than looked into: <c>dictCopyMin</c>.</summary>
+    private static int DictCopyMin(int level) => level switch
+    {
+        11 => 2048,
+        12 => 1024,
+        _ => 4096,
+    };
+
+    /// <summary>The <c>memcpy</c> of <c>LZ4HC_CCtx_internal</c>: another state's tables and positions, this one's parameters kept.</summary>
+    private void CopyStateFrom(Lz4HighEncoder other)
+    {
+        Array.Copy(other._hashArray, _hashArray, HashTableSize);
+        Array.Copy(other._chainArray, _chainArray, ChainTableSize);
+        _prefixStart = other._prefixStart;
+        _prefixIndex = other._prefixIndex;
+        _end = other._end;
+        _dictStart = other._dictStart;
+        _lowLimit = other._lowLimit;
+        _nextToUpdate = other._nextToUpdate;
+        _dictCtx = other._dictCtx;
+    }
+
+    /// <summary>
+    /// <c>LZ4_saveDictHC</c>: up to <paramref name="dictSize"/> bytes of the prefix, 64 KiB at most,
+    /// moved to <paramref name="safeBuffer"/>, which becomes the prefix. The bytes saved.
+    /// </summary>
+    public int SaveDict(byte* safeBuffer, int dictSize)
+    {
+        if (_prefixStart == null)
+        {
+            return 0;
+        }
+
+        int prefixSize = (int)(_end - _prefixStart);
+        if (dictSize > 64 * 1024)
+        {
+            dictSize = 64 * 1024;
+        }
+
+        if (dictSize < 4)
+        {
+            dictSize = 0;
+        }
+
+        if (dictSize > prefixSize)
+        {
+            dictSize = prefixSize;
+        }
+
+        if (dictSize > 0)
+        {
+            Buffer.MemoryCopy(_end - dictSize, safeBuffer, dictSize, dictSize);
+        }
+
+        uint endIndex = (uint)prefixSize + _prefixIndex;
+        _end = safeBuffer + dictSize;
+        _prefixStart = safeBuffer;
+        _prefixIndex = endIndex - (uint)dictSize;
+        _lowLimit = endIndex - (uint)dictSize;
+        _dictStart = _prefixStart;
+        if (_nextToUpdate < _prefixIndex)
+        {
+            _nextToUpdate = _prefixIndex;
+        }
+
+        return dictSize;
+    }
+
+    /// <summary>
+    /// <c>LZ4_loadDictHC</c>: the state cleared, then the last 64 KiB of <paramref name="dictionary"/>
+    /// as the prefix the next block follows or reaches into. It must stay where it is while it serves.
+    /// </summary>
+    public int LoadDict(byte* dictionary, int dictSize)
+    {
+        if (dictSize < 0)
+        {
+            dictSize = 0;
+        }
+
+        if (dictSize > 64 * 1024)
+        {
+            dictionary += dictSize - (64 * 1024);
+            dictSize = 64 * 1024;
+        }
+
+        // LZ4_initStreamHC: everything zeroed.
+        Array.Clear(_hashArray);
+        Array.Clear(_chainArray);
+        _prefixStart = null;
+        _end = null;
+        _dictStart = null;
+        _prefixIndex = 0;
+        _lowLimit = 0;
+        _nextToUpdate = 0;
+
+        _dictCtx = null;
+        InitInternal(dictionary);
+        _end = dictionary + dictSize;
+        if (_strategy == Strategy.Mid)
+        {
+            MidFillHTable(dictionary, dictSize);
+        }
+        else if (dictSize >= MinMatch)
+        {
+            Insert(_end - 3);
+        }
+
+        GC.KeepAlive(this);
+        return dictSize;
+    }
+
+    /// <summary><c>LZ4_resetStreamHC_fast</c>: the positions so far left behind, out of reach of the next stream.</summary>
+    public void ResetFast()
+    {
+        if (_prefixStart != null)
+        {
+            _prefixIndex += (uint)(_end - _prefixStart);
+        }
+
+        _prefixStart = null;
+        _end = null;
+        _dictCtx = null;
+    }
+
+    /// <summary><c>LZ4HC_init_internal</c>: a new prefix at <paramref name="start"/>, numbered 64 KiB past the last position.</summary>
+    private void InitInternal(byte* start)
+    {
+        ulong bufferSize = _prefixStart == null ? 0 : (ulong)(_end - _prefixStart);
+        ulong newStartingOffset = bufferSize + _prefixIndex;
+        if (newStartingOffset > ResetAbove)
+        {
+            // LZ4HC_clearTables.
+            Array.Clear(_hashArray);
+            Array.Fill(_chainArray, (ushort)0xFFFF);
+            newStartingOffset = 0;
+        }
+
+        newStartingOffset += 64 * 1024;
+        _nextToUpdate = (uint)newStartingOffset;
+        _prefixStart = start;
+        _end = start;
+        _dictStart = start;
+        _prefixIndex = (uint)newStartingOffset;
+        _lowLimit = (uint)newStartingOffset;
+    }
+
+    /// <summary>
+    /// <c>LZ4HC_setExternalDict</c>: the prefix becomes the external dictionary, its last positions
+    /// inserted (but at level 2), and <paramref name="newBlock"/> starts the new prefix.
+    /// </summary>
+    private void SetExternalDict(byte* newBlock)
+    {
+        if (_strategy != Strategy.Mid)
+        {
+            uint endIdx = _prefixIndex + (uint)(_end - _prefixStart);
+            if (_end >= _prefixStart + 4)
+            {
+                Insert(_end - 3);
+            }
+
+            // The last positions cannot be inserted: no stale chain left from earlier history.
+            for (uint idx = _nextToUpdate; idx < endIdx; idx++)
+            {
+                _chainTable[(ushort)idx] = 0;
+            }
+        }
+
+        _lowLimit = _prefixIndex;
+        _dictStart = _prefixStart;
+        _prefixIndex += (uint)(_end - _prefixStart);
+        _prefixStart = newBlock;
+        _end = newBlock;
+        _nextToUpdate = _prefixIndex;
+
+        // An external dictionary and an attached one exclude each other.
+        _dictCtx = null;
+    }
+
+    /// <summary><c>LZ4MID_fillHTable</c>: a dictionary's positions, for level 2.</summary>
+    private void MidFillHTable(byte* dictionary, int size)
+    {
+        uint* hash4Table = _hashTable;
+        uint* hash8Table = _hashTable + MidHashTableSize;
+        byte* prefixPtr = dictionary;
+        uint prefixIdx = _prefixIndex;
+        uint target = prefixIdx + (uint)size - 8;
+        uint idx = _nextToUpdate;
+        if (size <= 8)
+        {
+            return;
+        }
+
+        for (; idx < target; idx += 3)
+        {
+            hash4Table[MidHash4(prefixPtr + idx - prefixIdx)] = idx;
+            hash8Table[MidHash8(prefixPtr + idx + 1 - prefixIdx)] = idx + 1;
+        }
+
+        idx = size > (32 * 1024) + 8 ? target - (32 * 1024) : _nextToUpdate;
+        for (; idx < target; idx++)
+        {
+            hash8Table[MidHash8(prefixPtr + idx - prefixIdx)] = idx;
+        }
+
+        _nextToUpdate = target;
+    }
+
+    /// <summary>The block at the current prefix, compressed by the level's strategy, <typeparamref name="TExt"/> whether an external dictionary precedes it.</summary>
+    private int Run<TExt>(byte* source, int length, byte* destination, int capacity)
+        where TExt : struct, IFlag
+    {
         bool limited = capacity < CompressBound(length);
         int result = (_strategy, limited) switch
         {
-            (Strategy.Mid, false) => CompressMid<Unlimited>(source, length, destination, capacity),
-            (Strategy.Mid, true) => CompressMid<Limited>(source, length, destination, capacity),
+            (Strategy.Mid, false) => CompressMid<Unlimited, TExt>(source, length, destination, capacity),
+            (Strategy.Mid, true) => CompressMid<Limited, TExt>(source, length, destination, capacity),
             // Pattern analysis from level 9, as lz4 decides it: more than 128 attempts.
             (Strategy.HashChain, false) => _nbSearches > 128
-                ? CompressHashChain<Yes, Unlimited>(source, length, destination, capacity)
-                : CompressHashChain<No, Unlimited>(source, length, destination, capacity),
+                ? CompressHashChain<Yes, Unlimited, TExt>(source, length, destination, capacity)
+                : CompressHashChain<No, Unlimited, TExt>(source, length, destination, capacity),
             (Strategy.HashChain, true) => _nbSearches > 128
-                ? CompressHashChain<Yes, Limited>(source, length, destination, capacity)
-                : CompressHashChain<No, Limited>(source, length, destination, capacity),
+                ? CompressHashChain<Yes, Limited, TExt>(source, length, destination, capacity)
+                : CompressHashChain<No, Limited, TExt>(source, length, destination, capacity),
             (Strategy.Optimal, false) => _favorDecSpeed
-                ? CompressOptimal<Unlimited, Yes>(source, length, destination, capacity)
-                : CompressOptimal<Unlimited, No>(source, length, destination, capacity),
+                ? CompressOptimal<Unlimited, Yes, TExt>(source, length, destination, capacity)
+                : CompressOptimal<Unlimited, No, TExt>(source, length, destination, capacity),
             _ => _favorDecSpeed
-                ? CompressOptimal<Limited, Yes>(source, length, destination, capacity)
-                : CompressOptimal<Limited, No>(source, length, destination, capacity),
+                ? CompressOptimal<Limited, Yes, TExt>(source, length, destination, capacity)
+                : CompressOptimal<Limited, No, TExt>(source, length, destination, capacity),
         };
 
         GC.KeepAlive(this);
@@ -330,10 +634,11 @@ internal sealed unsafe class Lz4HighEncoder
     /// would keep the loop's values in the few registers a call preserves, and the rest in memory.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private Match InsertAndGetWiderMatch<TPattern, TSwap, TFavor>(byte* ip, byte* iLowLimit, byte* iHighLimit, int longest, int maxNbAttempts)
+    private Match InsertAndGetWiderMatch<TPattern, TSwap, TFavor, TExt>(byte* ip, byte* iLowLimit, byte* iHighLimit, int longest, int maxNbAttempts)
         where TPattern : struct, IFlag
         where TSwap : struct, IFlag
         where TFavor : struct, IFlag
+        where TExt : struct, IFlag
     {
         ushort* chainTable = _chainTable;
         uint* hashTable = _hashTable;
@@ -341,8 +646,10 @@ internal sealed unsafe class Lz4HighEncoder
         uint prefixIdx = _prefixIndex;
         byte* @base = prefixPtr - prefixIdx;
         uint ipIndex = (uint)(ip - prefixPtr) + prefixIdx;
-        bool withinStartDistance = prefixIdx + (MaxDistance + 1) > ipIndex;
-        uint lowestMatchIndex = withinStartDistance ? prefixIdx : ipIndex - MaxDistance;
+        bool withinStartDistance = (TExt.On ? _lowLimit : prefixIdx) + (MaxDistance + 1) > ipIndex;
+        uint lowestMatchIndex = withinStartDistance ? (TExt.On ? _lowLimit : prefixIdx) : ipIndex - MaxDistance;
+        byte* dictStart = _dictStart;
+        uint dictIdx = _lowLimit;
         int lookBackLength = (int)(ip - iLowLimit);
         int nbAttempts = maxNbAttempts;
         uint matchChainPos = 0;
@@ -366,25 +673,60 @@ internal sealed unsafe class Lz4HighEncoder
         {
             int matchLength = 0;
             nbAttempts--;
-            byte* matchPtr = @base + matchIndex;
-            AssertCandidate(matchPtr, prefixPtr, ip, iHighLimit + LastLiterals);
-            Bounds.Within(matchPtr + probeDelta, sizeof(ushort), prefixPtr, iHighLimit + LastLiterals);
             if (TFavor.On && ipIndex - matchIndex < 8)
             {
                 // Favoring the decompression speed: no offset under 8.
             }
-            else if (Read16(matchPtr + probeDelta) == probe && Read32(matchPtr) == pattern)
+            else if (!TExt.On || matchIndex >= prefixIdx)
             {
-                int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, prefixPtr) : 0;
-                matchLength = MinMatch + (int)CountInline(ip + MinMatch, matchPtr + MinMatch, iHighLimit);
-                matchLength -= back;
-                if (matchLength > longest)
+                byte* matchPtr = @base + matchIndex;
+                AssertCandidate(matchPtr, prefixPtr, ip, iHighLimit + LastLiterals);
+                Bounds.Within(matchPtr + probeDelta, sizeof(ushort), prefixPtr, iHighLimit + LastLiterals);
+                if (Read16(matchPtr + probeDelta) == probe && Read32(matchPtr) == pattern)
                 {
-                    longest = matchLength;
-                    offset = (int)(ipIndex - matchIndex);
-                    sBack = back;
-                    probe = Read16(iLowLimit + longest - 1);
-                    probeDelta = longest - 1 - lookBackLength;
+                    int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, prefixPtr) : 0;
+                    matchLength = MinMatch + (int)CountInline(ip + MinMatch, matchPtr + MinMatch, iHighLimit);
+                    matchLength -= back;
+                    if (matchLength > longest)
+                    {
+                        longest = matchLength;
+                        offset = (int)(ipIndex - matchIndex);
+                        sBack = back;
+                        probe = Read16(iLowLimit + longest - 1);
+                        probeDelta = longest - 1 - lookBackLength;
+                    }
+                }
+            }
+            else
+            {
+                // A candidate in the external dictionary: its match may run on from the dictionary's
+                // end into the prefix, and back no further than the dictionary's start.
+                byte* matchPtr = dictStart + (matchIndex - dictIdx);
+                Bounds.Within(matchPtr, matchIndex <= prefixIdx - MinMatch ? MinMatch : 0, dictStart, dictStart + (prefixIdx - dictIdx));
+                if (matchIndex <= prefixIdx - MinMatch && Read32(matchPtr) == pattern)
+                {
+                    byte* vLimit = ip + (prefixIdx - matchIndex);
+                    if (vLimit > iHighLimit)
+                    {
+                        vLimit = iHighLimit;
+                    }
+
+                    matchLength = (int)Count(ip + MinMatch, matchPtr + MinMatch, vLimit) + MinMatch;
+                    if (ip + matchLength == vLimit && vLimit < iHighLimit)
+                    {
+                        matchLength += (int)Count(ip + matchLength, prefixPtr, iHighLimit);
+                    }
+
+                    int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, dictStart) : 0;
+                    matchLength -= back;
+                    if (matchLength > longest)
+                    {
+                        longest = matchLength;
+                        offset = (int)(ipIndex - matchIndex);
+                        sBack = back;
+                        probe = Read16(iLowLimit + longest - 1);
+                        probeDelta = longest - 1 - lookBackLength;
+                    }
                 }
             }
 
@@ -425,7 +767,9 @@ internal sealed unsafe class Lz4HighEncoder
                 state.MatchIndex = matchIndex;
                 state.Longest = longest;
                 state.Offset = offset;
-                int action = TPattern.Inline
+                int action = TExt.On
+                    ? AnalyzePatternExternal(ref state, ip, iHighLimit, prefixPtr, prefixIdx, dictStart, dictIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable)
+                    : TPattern.Inline
                     ? AnalyzePatternInline(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable)
                     : AnalyzePattern(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable);
                 if (action != 0)
@@ -452,7 +796,149 @@ internal sealed unsafe class Lz4HighEncoder
             matchIndex -= chainTable[(ushort)(matchIndex + (TSwap.On ? matchChainPos : 0))];
         }
 
+        if (_usingDictCtx && nbAttempts > 0 && longest < maxLength && withinStartDistance)
+        {
+            // Then the attached dictionary, its positions numbered right before the prefix.
+            Lz4HighEncoder dictCtx = _dictCtx!;
+            uint dictEndOffset = (uint)(dictCtx._end - dictCtx._prefixStart) + dictCtx._prefixIndex;
+            uint dictMatchIndex = dictCtx._hashTable[HashPtr(ip)];
+            byte* dictBase = dictCtx._prefixStart - dictCtx._prefixIndex;
+            matchIndex = dictMatchIndex + lowestMatchIndex - dictEndOffset;
+            while (ipIndex - matchIndex <= MaxDistance && longest < maxLength && nbAttempts-- > 0)
+            {
+                byte* matchPtr = dictBase + dictMatchIndex;
+                if (Read32(matchPtr) == pattern)
+                {
+                    byte* vLimit = ip + (dictEndOffset - dictMatchIndex);
+                    if (vLimit > iHighLimit)
+                    {
+                        vLimit = iHighLimit;
+                    }
+
+                    int mlt = (int)Count(ip + MinMatch, matchPtr + MinMatch, vLimit) + MinMatch;
+                    int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, dictCtx._prefixStart) : 0;
+                    mlt -= back;
+                    if (mlt > longest)
+                    {
+                        longest = mlt;
+                        offset = (int)(ipIndex - matchIndex);
+                        sBack = back;
+                    }
+                }
+
+                uint nextOffset = dictCtx._chainTable[(ushort)dictMatchIndex];
+                dictMatchIndex -= nextOffset;
+                matchIndex -= nextOffset;
+            }
+
+            GC.KeepAlive(dictCtx);
+        }
+
         return new Match(longest, offset, sBack);
+    }
+
+    /// <summary>
+    /// <see cref="AnalyzePatternInline"/> with an external dictionary before the prefix, as lz4 1.11
+    /// measures a pattern across their boundary (<c>LZ4HC_patternSegment</c>): a candidate in the
+    /// dictionary runs on into the prefix, one at the prefix's start back into the dictionary.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int AnalyzePatternExternal(ref PatternState state, byte* ip, byte* iHighLimit, byte* prefixPtr, uint prefixIdx, byte* dictStart, uint dictIdx, uint lowestMatchIndex, int lookBackLength, uint ipIndex, uint pattern, ushort* chainTable)
+    {
+        uint matchIndex = state.MatchIndex;
+        uint matchCandidateIdx = matchIndex - 1;
+        if (state.Repeat == RepeatState.Untested)
+        {
+            if (((pattern & 0xFFFF) == (pattern >> 16)) & ((pattern & 0xFF) == (pattern >> 24)))
+            {
+                state.Repeat = RepeatState.Confirmed;
+                state.SourcePatternLength = CountPattern(ip + sizeof(uint), iHighLimit, pattern) + sizeof(uint);
+            }
+            else
+            {
+                state.Repeat = RepeatState.Not;
+            }
+        }
+
+        if (state.Repeat != RepeatState.Confirmed || matchCandidateIdx < lowestMatchIndex || !ProtectDictEnd(prefixIdx, matchCandidateIdx))
+        {
+            return 0;
+        }
+
+        // LZ4HC_patternSegment.
+        byte* dictEnd = dictStart + (prefixIdx - dictIdx);
+        bool extDict = matchCandidateIdx < prefixIdx;
+        byte* matchPtr = extDict ? dictStart + (matchCandidateIdx - dictIdx) : prefixPtr + (matchCandidateIdx - prefixIdx);
+        if (Read32(matchPtr) != pattern)
+        {
+            return 0;
+        }
+
+        nuint forwardPatternLength;
+        {
+            byte* iLimit = extDict ? dictEnd : iHighLimit;
+            forwardPatternLength = CountPattern(matchPtr + sizeof(uint), iLimit, pattern) + sizeof(uint);
+            if (extDict && matchPtr + forwardPatternLength == iLimit)
+            {
+                uint rotated = RotatePattern(forwardPatternLength, pattern);
+                forwardPatternLength += CountPattern(prefixPtr, iHighLimit, rotated);
+            }
+        }
+
+        nuint backLength = ReverseCountPattern(matchPtr, extDict ? dictStart : prefixPtr, pattern);
+        if (!extDict && matchPtr - backLength == prefixPtr && dictIdx < prefixIdx)
+        {
+            uint rotated = RotatePattern((nuint)(-(nint)backLength), pattern);
+            backLength += ReverseCountPattern(dictEnd, dictStart, rotated);
+        }
+
+        backLength = matchCandidateIdx - Math.Max(matchCandidateIdx - (uint)backLength, lowestMatchIndex);
+
+        nuint srcPatternLength = state.SourcePatternLength;
+        nuint currentSegmentLength = backLength + forwardPatternLength;
+        bool fullPatternFits = currentSegmentLength >= srcPatternLength && forwardPatternLength <= srcPatternLength;
+        uint newMatchIndex = fullPatternFits
+            ? matchCandidateIdx + (uint)forwardPatternLength - (uint)srcPatternLength
+            : matchCandidateIdx - (uint)backLength;
+        if (!ProtectDictEnd(prefixIdx, newMatchIndex))
+        {
+            state.MatchIndex = prefixIdx;
+            return 1;
+        }
+
+        state.MatchIndex = newMatchIndex;
+        if (!fullPatternFits && lookBackLength == 0)
+        {
+            nuint maxML = Math.Min(currentSegmentLength, srcPatternLength);
+            if ((nuint)state.Longest < maxML)
+            {
+                if ((nuint)(ip - prefixPtr) + prefixIdx - newMatchIndex > MaxDistance)
+                {
+                    return 2;
+                }
+
+                state.Longest = (int)maxML;
+                state.Offset = (int)(ipIndex - newMatchIndex);
+            }
+
+            uint distToNextPattern = chainTable[(ushort)newMatchIndex];
+            if (distToNextPattern > newMatchIndex)
+            {
+                return 2;
+            }
+
+            state.MatchIndex = newMatchIndex - distToNextPattern;
+        }
+
+        return 1;
+    }
+
+    /// <summary>A repeated pattern of 4 bytes, rotated as it reads <paramref name="rotate"/> bytes further: <c>LZ4HC_rotatePattern</c>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint RotatePattern(nuint rotate, uint pattern)
+    {
+        int bitsToRotate = (int)(rotate & (sizeof(uint) - 1)) << 3;
+        return bitsToRotate == 0 ? pattern : BitOperations.RotateLeft(pattern, bitsToRotate);
     }
 
     /// <summary>
@@ -678,24 +1164,119 @@ internal sealed unsafe class Lz4HighEncoder
     /// <summary>
     /// The length of the match between <paramref name="ip"/> and the candidate at <paramref name="pos"/>,
     /// or 0 when the candidate is out of reach, before the block or more than 64 KiB away:
-    /// <c>LZ4MID_countMatch</c> without a dictionary.
+    /// <c>LZ4MID_countMatch</c>. A candidate in the external dictionary matches up to its end, no further.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint MidCountMatch(byte* ip, uint ipIndex, uint pos, byte* matchlimit, byte* prefixPtr, uint prefixIdx, byte* iend)
+    private static uint MidCountMatch<TExt>(byte* ip, uint ipIndex, uint pos, byte* matchlimit, byte* prefixPtr, uint prefixIdx, byte* iend, byte* dictStart, uint dictIdx)
+        where TExt : struct, IFlag
     {
-        if (ipIndex - pos > MaxDistance || pos < prefixIdx)
+        if (ipIndex - pos > MaxDistance)
         {
             return 0;
         }
 
-        byte* matchPtr = prefixPtr + (pos - prefixIdx);
-        AssertCandidate(matchPtr, prefixPtr, ip, iend);
-        return Count(ip, matchPtr, matchlimit);
+        if (pos >= prefixIdx)
+        {
+            byte* matchPtr = prefixPtr + (pos - prefixIdx);
+            AssertCandidate(matchPtr, prefixPtr, ip, iend);
+            return Count(ip, matchPtr, matchlimit);
+        }
+
+        if (TExt.On && pos >= dictIdx)
+        {
+            byte* matchPtr = dictStart + (pos - dictIdx);
+            nuint safeLength = Math.Min(prefixIdx - pos, (nuint)(matchlimit - ip));
+            Bounds.Within(matchPtr, (nint)safeLength, dictStart, dictStart + (prefixIdx - dictIdx));
+            return Count(ip, matchPtr, ip + safeLength);
+        }
+
+        return 0;
+    }
+
+    /// <summary>
+    /// Level 2's look into an attached dictionary: its long match, then its short one, when the
+    /// dictionary is at level 2 too (<c>LZ4MID_searchExtDict</c>), or two links of its hash chains
+    /// otherwise (<c>LZ4MID_searchHCDict</c>).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Match MidSearchIntoDict(byte* ip, uint ipIndex, byte* iHighLimit, Lz4HighEncoder dictCtx, uint gDictEndIndex)
+    {
+        uint lDictEndIndex = (uint)(dictCtx._end - dictCtx._prefixStart) + dictCtx._prefixIndex;
+        byte* dictBase = dictCtx._prefixStart - dictCtx._prefixIndex;
+        if (dictCtx._strategy != Strategy.Mid)
+        {
+            // LZ4HC_searchExtDict, two attempts, from MINMATCH - 1.
+            int currentBestML = MinMatch - 1;
+            int offset = 0;
+            uint lDictMatchIndex = dictCtx._hashTable[HashPtr(ip)];
+            uint matchIndex = lDictMatchIndex + gDictEndIndex - lDictEndIndex;
+            int nbAttempts = 2;
+            while (ipIndex - matchIndex <= MaxDistance && nbAttempts-- > 0)
+            {
+                byte* matchPtr = dictBase + lDictMatchIndex;
+                if (Read32(matchPtr) == Read32(ip))
+                {
+                    byte* vLimit = ip + (lDictEndIndex - lDictMatchIndex);
+                    if (vLimit > iHighLimit)
+                    {
+                        vLimit = iHighLimit;
+                    }
+
+                    int mlt = (int)Count(ip + MinMatch, matchPtr + MinMatch, vLimit) + MinMatch;
+                    if (mlt > currentBestML)
+                    {
+                        currentBestML = mlt;
+                        offset = (int)(ipIndex - matchIndex);
+                    }
+                }
+
+                uint nextOffset = dictCtx._chainTable[(ushort)lDictMatchIndex];
+                lDictMatchIndex -= nextOffset;
+                matchIndex -= nextOffset;
+            }
+
+            return new Match(currentBestML, offset, 0);
+        }
+
+        uint* hash4Table = dictCtx._hashTable;
+        uint* hash8Table = hash4Table + MidHashTableSize;
+        {
+            uint l8 = hash8Table[MidHash8(ip)];
+            uint m8Index = l8 + gDictEndIndex - lDictEndIndex;
+            if (ipIndex - m8Index <= MaxDistance)
+            {
+                byte* matchPtr = dictBase + l8;
+                nuint safeLen = Math.Min(lDictEndIndex - l8, (nuint)(iHighLimit - ip));
+                int mlt = (int)Count(ip, matchPtr, ip + safeLen);
+                if (mlt >= MinMatch)
+                {
+                    return new Match(mlt, (int)(ipIndex - m8Index), 0);
+                }
+            }
+        }
+
+        {
+            uint l4 = hash4Table[MidHash4(ip)];
+            uint m4Index = l4 + gDictEndIndex - lDictEndIndex;
+            if (ipIndex - m4Index <= MaxDistance)
+            {
+                byte* matchPtr = dictBase + l4;
+                nuint safeLen = Math.Min(lDictEndIndex - l4, (nuint)(iHighLimit - ip));
+                int mlt = (int)Count(ip, matchPtr, ip + safeLen);
+                if (mlt >= MinMatch)
+                {
+                    return new Match(mlt, (int)(ipIndex - m4Index), 0);
+                }
+            }
+        }
+
+        return default;
     }
 
     /// <summary>Level 2: a table of 8-byte hashes, then one of 4-byte hashes, no chain: <c>LZ4MID_compress</c>.</summary>
-    private int CompressMid<TLimit>(byte* src, int srcSize, byte* dst, int maxOutputSize)
+    private int CompressMid<TLimit, TExt>(byte* src, int srcSize, byte* dst, int maxOutputSize)
         where TLimit : struct, ILimit
+        where TExt : struct, IFlag
     {
         uint* hash4Table = _hashTable;
         uint* hash8Table = _hashTable + MidHashTableSize;
@@ -710,6 +1291,8 @@ internal sealed unsafe class Lz4HighEncoder
         byte* prefixPtr = _prefixStart;
         uint prefixIdx = _prefixIndex;
         uint ilimitIdx = (uint)(ilimit - prefixPtr) + prefixIdx;
+        byte* dictStart = _dictStart;
+        uint dictIdx = _lowLimit;
 
         if (srcSize < MinLength)
         {
@@ -727,7 +1310,7 @@ internal sealed unsafe class Lz4HighEncoder
                 uint h8 = MidHash8(ip);
                 uint pos8 = hash8Table[h8];
                 hash8Table[h8] = ipIndex;
-                matchLength = MidCountMatch(ip, ipIndex, pos8, matchlimit, prefixPtr, prefixIdx, iend);
+                matchLength = MidCountMatch<TExt>(ip, ipIndex, pos8, matchlimit, prefixPtr, prefixIdx, iend, dictStart, dictIdx);
                 matchDistance = ipIndex - pos8;
             }
 
@@ -737,7 +1320,7 @@ internal sealed unsafe class Lz4HighEncoder
                 uint h4 = MidHash4(ip);
                 uint pos4 = hash4Table[h4];
                 hash4Table[h4] = ipIndex;
-                matchLength = MidCountMatch(ip, ipIndex, pos4, matchlimit, prefixPtr, prefixIdx, iend);
+                matchLength = MidCountMatch<TExt>(ip, ipIndex, pos4, matchlimit, prefixPtr, prefixIdx, iend, dictStart, dictIdx);
                 matchDistance = ipIndex - pos4;
             }
 
@@ -748,7 +1331,7 @@ internal sealed unsafe class Lz4HighEncoder
                 {
                     uint h8 = MidHash8(ip + 1);
                     uint pos8 = hash8Table[h8];
-                    uint ml2 = MidCountMatch(ip + 1, ipIndex + 1, pos8, matchlimit, prefixPtr, prefixIdx, iend);
+                    uint ml2 = MidCountMatch<TExt>(ip + 1, ipIndex + 1, pos8, matchlimit, prefixPtr, prefixIdx, iend, dictStart, dictIdx);
                     if (ml2 > matchLength && pos8 != ipIndex)
                     {
                         hash8Table[h8] = ipIndex + 1;
@@ -759,6 +1342,18 @@ internal sealed unsafe class Lz4HighEncoder
                 }
 
                 goto EncodeSequenceLabel;
+            }
+
+            // Nothing in the prefix nor the external dictionary: the attached dictionary.
+            if (_usingDictCtx && ipIndex - _lowLimit < MaxDistance - 8)
+            {
+                Match dMatch = MidSearchIntoDict(ip, ipIndex, matchlimit, _dictCtx!, _lowLimit);
+                matchLength = (uint)dMatch.Length;
+                matchDistance = (uint)dMatch.Offset;
+                if (matchLength >= MinMatch)
+                {
+                    goto EncodeSequenceLabel;
+                }
             }
 
             // No match: faster over incompressible data.
@@ -810,9 +1405,10 @@ internal sealed unsafe class Lz4HighEncoder
     }
 
     /// <summary>Levels 3 to 9: hash chains, and up to three overlapping matches weighed: <c>LZ4HC_compress_hashChain</c>.</summary>
-    private int CompressHashChain<TPattern, TLimit>(byte* source, int inputSize, byte* dest, int maxOutputSize)
+    private int CompressHashChain<TPattern, TLimit, TExt>(byte* source, int inputSize, byte* dest, int maxOutputSize)
         where TPattern : struct, IFlag
         where TLimit : struct, ILimit
+        where TExt : struct, IFlag
     {
         int maxNbAttempts = _nbSearches;
 
@@ -836,7 +1432,7 @@ internal sealed unsafe class Lz4HighEncoder
 
         while (ip <= mflimit)
         {
-            m1 = InsertAndGetWiderMatch<TPattern, No, No>(ip, ip, matchlimit, MinMatch - 1, maxNbAttempts);
+            m1 = InsertAndGetWiderMatch<TPattern, No, No, TExt>(ip, ip, matchlimit, MinMatch - 1, maxNbAttempts);
             if (m1.Length < MinMatch)
             {
                 ip++;
@@ -851,7 +1447,7 @@ internal sealed unsafe class Lz4HighEncoder
             if (ip + m1.Length <= mflimit)
             {
                 start2 = ip + m1.Length - 2;
-                m2 = InsertAndGetWiderMatch<TPattern, No, No>(start2, ip, matchlimit, m1.Length, maxNbAttempts);
+                m2 = InsertAndGetWiderMatch<TPattern, No, No, TExt>(start2, ip, matchlimit, m1.Length, maxNbAttempts);
                 start2 += m2.Back;
             }
             else
@@ -910,7 +1506,7 @@ internal sealed unsafe class Lz4HighEncoder
             if (start2 + m2.Length <= mflimit)
             {
                 start3 = start2 + m2.Length - 3;
-                m3 = InsertAndGetWiderMatch<TPattern, No, No>(start3, start2, matchlimit, m2.Length, maxNbAttempts);
+                m3 = InsertAndGetWiderMatch<TPattern, No, No, TExt>(start3, start2, matchlimit, m2.Length, maxNbAttempts);
                 start3 += m3.Back;
             }
             else
@@ -1072,10 +1668,11 @@ internal sealed unsafe class Lz4HighEncoder
     /// loop has the registers to itself rather than share them with the parser's: <c>LZ4HC_FindLongestMatch</c>.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private Match FindLongestMatch<TFavor>(byte* ip, byte* iHighLimit, int nbSearches)
+    private Match FindLongestMatch<TFavor, TExt>(byte* ip, byte* iHighLimit, int nbSearches)
         where TFavor : struct, IFlag
+        where TExt : struct, IFlag
     {
-        Match md = InsertAndGetWiderMatch<Yes, Yes, TFavor>(ip, ip, iHighLimit, MinMatch - 1, nbSearches);
+        Match md = InsertAndGetWiderMatch<Yes, Yes, TFavor, TExt>(ip, ip, iHighLimit, MinMatch - 1, nbSearches);
         if (md.Length < MinMatch)
         {
             return default;
@@ -1127,9 +1724,10 @@ internal sealed unsafe class Lz4HighEncoder
     }
 
     /// <summary>Levels 10 to 12: the cheapest parse of every stretch the matches cover: <c>LZ4HC_compress_optimal</c>.</summary>
-    private int CompressOptimal<TLimit, TFavor>(byte* source, int srcSize, byte* dst, int dstCapacity)
+    private int CompressOptimal<TLimit, TFavor, TExt>(byte* source, int srcSize, byte* dst, int dstCapacity)
         where TLimit : struct, ILimit
         where TFavor : struct, IFlag
+        where TExt : struct, IFlag
     {
         OptimalEntry* opt = _opt;
         int nbSearches = _nbSearches;
@@ -1155,7 +1753,7 @@ internal sealed unsafe class Lz4HighEncoder
             int lastSeqPos;
             Match lastSeq;
 
-            Match firstMatch = FindLongestMatch<TFavor>(ip, matchlimit, nbSearches);
+            Match firstMatch = FindLongestMatch<TFavor, TExt>(ip, matchlimit, nbSearches);
             if (firstMatch.Length == 0)
             {
                 ip++;
@@ -1206,7 +1804,7 @@ internal sealed unsafe class Lz4HighEncoder
                     nbS = nbSearchesSeq;
                 }
 
-                Match newMatch = FindLongestMatch<TFavor>(curPtr, matchlimit, nbS);
+                Match newMatch = FindLongestMatch<TFavor, TExt>(curPtr, matchlimit, nbS);
                 if (newMatch.Length == 0)
                 {
                     continue;

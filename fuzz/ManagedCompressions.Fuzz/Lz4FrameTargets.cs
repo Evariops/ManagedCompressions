@@ -158,6 +158,176 @@ internal static class Lz4FrameTargets
         }
     }
 
+    private static readonly Dictionary<int, Lz4FrameCompressor> Compressors = [];
+    private static readonly Lz4FrameDecoder RoundTrip = new();
+    private static readonly byte[] Dictionary = DataKinds.Generate(DataKinds.All[0], 70_000, 11);
+
+    /// <summary>
+    /// <c>[level][flags][seed][content]</c>. Level: -8 to 12 (the byte modulo 21, minus 8). Flags: bits 0
+    /// and 1, the block size; bit 2, independent blocks; bit 3, a content checksum; bit 4, block
+    /// checksums; bit 5, the content size; bit 6, autoFlush; bit 7, favorDecSpeed. Seed: bit 7 a
+    /// dictionary; the rest draws the calls, updates of 1 byte to 300 KB and flushes.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="Lz4FrameCompressor"/> writes <c>LZ4F_compressFrame</c>'s frame, and a new
+    /// <see cref="Lz4FrameEncoder"/> those of <c>LZ4F_compressBegin</c>, <c>Update</c>, <c>Flush</c> and
+    /// <c>End</c> given the same calls, into destinations the seed sizes; both decode back.
+    /// </remarks>
+    public static void Compress(ReadOnlySpan<byte> input)
+    {
+        if (input.Length < 3)
+        {
+            return;
+        }
+
+        int level = (input[0] % 21) - 8;
+        int flags = input[1];
+        int seed = input[2];
+        ReadOnlySpan<byte> content = input[3..];
+        byte[]? dictionary = (seed & 0x80) != 0 ? Dictionary : null;
+        var prefs = new NativeLz4.Preferences
+        {
+            FrameInfo = new NativeLz4.FrameInfo
+            {
+                BlockSizeId = 4 + (flags & 3),
+                BlockMode = (flags >> 2) & 1,
+                ContentChecksumFlag = (flags >> 3) & 1,
+                BlockChecksumFlag = (flags >> 4) & 1,
+                ContentSize = (flags & 0x20) != 0 ? 1UL : 0,
+                DictId = dictionary is null ? 0u : 7u,
+            },
+            CompressionLevel = level,
+            AutoFlush = (uint)((flags >> 6) & 1),
+            FavorDecSpeed = (uint)((flags >> 7) & 1),
+        };
+        var options = new Lz4FrameCompressionOptions
+        {
+            Level = level,
+            BlockSize = (Lz4BlockSize)(4 + (flags & 3)),
+            IndependentBlocks = (flags & 4) != 0,
+            ContentChecksum = (flags & 8) != 0,
+            BlockChecksum = (flags & 0x10) != 0,
+            WriteContentSize = (flags & 0x20) != 0,
+            AutoFlush = (flags & 0x40) != 0,
+            FavorDecompressionSpeed = (flags & 0x80) != 0,
+            DictionaryId = dictionary is null ? 0u : 7u,
+            Dictionary = dictionary,
+        };
+
+        // One-shot, without a dictionary (LZ4F_compressFrame takes none).
+        if (dictionary is null)
+        {
+            int key = (level << 8) | flags;
+            if (!Compressors.TryGetValue(key, out Lz4FrameCompressor? compressor))
+            {
+                Compressors[key] = compressor = new Lz4FrameCompressor(options);
+            }
+
+            byte[] expected = NativeLz4.CompressFrame(content, prefs);
+            Span<byte> frame = Destination.AtEnd((int)compressor.GetMaxCompressedLength(content.Length));
+            int written = compressor.Compress(content, frame);
+            if (!frame[..written].SequenceEqual(expected))
+            {
+                throw new FuzzFailure($"LZ4F_compressFrame writes {expected.Length} bytes, the compressor {written} or other ones");
+            }
+
+            Check(frame[..written], content, null);
+        }
+
+        // Streamed: the seed draws the calls.
+        {
+            Random random = new(seed & 0x7F);
+            var steps = new List<(NativeLz4.FrameStep, int)>();
+            for (int done = 0; done < content.Length;)
+            {
+                int take = Math.Min(content.Length - done, random.Next(3) switch { 0 => random.Next(1, 64), 1 => random.Next(64, 70_000), _ => random.Next(70_000, 300_000) });
+                steps.Add((NativeLz4.FrameStep.Update, take));
+                done += take;
+                if (random.Next(4) == 0)
+                {
+                    steps.Add((NativeLz4.FrameStep.Flush, 0));
+                }
+            }
+
+            byte[] expected = NativeLz4.CompressStream(content, prefs, [.. steps], dictionary);
+            var encoder = new Lz4FrameEncoder(options);
+            if ((flags & 0x20) != 0)
+            {
+                encoder.SetSourceLength(content.Length);
+            }
+
+            int room = random.Next(3) switch { 0 => 1, 1 => random.Next(2, 3000), _ => 1 << 22 };
+            Span<byte> output = Destination.AtEnd(room);
+            var frame = new List<byte>();
+            int position = 0;
+            foreach ((NativeLz4.FrameStep step, int length) in steps)
+            {
+                if (step == NativeLz4.FrameStep.Flush)
+                {
+                    OperationStatus flushed;
+                    do
+                    {
+                        flushed = encoder.Flush(output, out int w);
+                        frame.AddRange(output[..w]);
+                    }
+                    while (flushed == OperationStatus.DestinationTooSmall);
+                    continue;
+                }
+
+                ReadOnlySpan<byte> piece = content.Slice(position, length);
+                OperationStatus status = encoder.Compress(piece, output, out int consumed, out int written, isFinalBlock: false);
+                frame.AddRange(output[..written]);
+                while (status == OperationStatus.DestinationTooSmall || consumed < piece.Length)
+                {
+                    status = encoder.Compress(piece[consumed..], output, out int more, out written, isFinalBlock: false);
+                    consumed += more;
+                    frame.AddRange(output[..written]);
+                }
+
+                position += length;
+            }
+
+            OperationStatus end;
+            do
+            {
+                end = encoder.Compress(default, output, out _, out int w, isFinalBlock: true);
+                frame.AddRange(output[..w]);
+            }
+            while (end == OperationStatus.DestinationTooSmall);
+
+            if (end != OperationStatus.Done || !frame.ToArray().AsSpan().SequenceEqual(expected))
+            {
+                throw new FuzzFailure($"lz4frame writes {expected.Length} bytes for the calls, the encoder {frame.Count} or other ones ({end})");
+            }
+
+            Check([.. frame], content, dictionary);
+        }
+    }
+
+    private static void Check(ReadOnlySpan<byte> frame, ReadOnlySpan<byte> content, byte[]? dictionary)
+    {
+        Lz4FrameDecoder decoder = dictionary is null ? RoundTrip : new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { Dictionary = dictionary });
+        decoder.Reset();
+        byte[] decoded = new byte[content.Length];
+        OperationStatus status = decoder.Decompress(frame, decoded, out int consumed, out int written);
+        if (status != OperationStatus.Done || consumed != frame.Length || written != content.Length || !content.SequenceEqual(decoded))
+        {
+            throw new FuzzFailure($"the frame decodes as {status}, {written} bytes");
+        }
+    }
+
+    /// <summary>Contents of each kind, at levels and flags of each kind, with and without a dictionary.</summary>
+    public static IEnumerable<byte[]> CompressSeeds()
+    {
+        int index = 0;
+        foreach (string kind in DataKinds.All)
+        {
+            byte[] data = DataKinds.Generate(kind, 30_000 + (index * 7000), index);
+            yield return [(byte)(8 + (index % 13)), (byte)(index * 37), (byte)(index * 53), .. data];
+            index++;
+        }
+    }
+
     /// <summary>Frames of each kind lz4 writes, a skippable frame, and a legacy one, under several flags.</summary>
     public static IEnumerable<byte[]> DecompressSeeds()
     {
