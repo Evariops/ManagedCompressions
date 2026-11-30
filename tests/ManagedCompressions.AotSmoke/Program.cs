@@ -44,6 +44,7 @@ internal static class Program
         ["lz4 stream L9"] = "81e0b29f4c710781",
         ["xz p1"] = "7a2a7267c68f05fc",
         ["xz p6"] = "64e909b3ff169578",
+        ["xz stream p1"] = "f2150e7e6a8031f8",
     };
 
     private static int Main(string[] args)
@@ -217,6 +218,23 @@ internal static class Program
             byte[] back = new byte[text.Length];
             OperationStatus backStatus = new XzDecompressor().Decompress(file.AsSpan(0, fileLength), back, out _, out _);
             Expect(failures, $"xz p{preset}", text, backStatus == OperationStatus.Done ? back : []);
+        }
+
+        // An .xz stream written through XzStream, as lzma_stream_encoder writes it, and read back.
+        var xzStreamed = new MemoryStream();
+        using (var xzWriter = new XzStream(xzStreamed, new XzCompressionOptions { Preset = 1 }, leaveOpen: true))
+        {
+            xzWriter.Write(text.AsSpan(0, 300_000));
+            xzWriter.Flush();
+            xzWriter.Write(text.AsSpan(300_000));
+        }
+
+        Check("xz stream p1", xzStreamed.ToArray());
+        using (var xzReader = new XzStream(new MemoryStream(xzStreamed.ToArray()), CompressionMode.Decompress))
+        {
+            var xzRead = new MemoryStream();
+            xzReader.CopyTo(xzRead);
+            Expect(failures, "xz stream p1", text, xzRead.ToArray());
         }
 
         using (var xzStream = new XzStream(new MemoryStream(xz), CompressionMode.Decompress))

@@ -339,16 +339,15 @@ x64 alike.
 | Parameters | the level, the window, the long-distance matcher, the header's flags (`ZstdCompressionOptions`) | the level; frames: lz4frame's preferences (`Lz4FrameCompressionOptions`) | the quality, the window (10 to 24 bits), the mode (generic, text, font) | the preset, the check, or LZMA2's options (`LzmaOptions`: dictionary, `lc`, `lp`, `pb`, mode, match finder, nice length, depth) |
 | Checksums | XXH64, written on request, always verified | not in the block format; a frame's XXH32 of its blocks and of its content, written on request, verified | not in the format | CRC32, CRC64, SHA-256, written (CRC64 by default), verified unless `IgnoreChecks`; the reserved check IDs skipped, as liblzma does, or refused on request; each index verified against its blocks |
 | Parallel compression | `CompressAsync`, libzstd's multithreaded frames | no | – | – |
-| Streaming | decompression (`ZstdDecoder`), any size, its memory bounded by the window; compression (`ZstdEncoder`), libzstd's streamed frames; `ZstdStream`, both ways | frames: compression (`Lz4FrameEncoder`), lz4frame's streamed bytes; decompression (`Lz4FrameDecoder`), any size, its memory bounded by a block; `Lz4Stream`, both ways | `BrotliCompressionStream`, both ways; compression (`BrotliStreamEncoder`), brotli's streamed bytes; decompression (`BrotliStreamDecoder`), any size, its memory bounded by the window and a meta-block | decompression (`XzDecoder`), any size, its memory bounded by the dictionary a block declares; `XzStream`, reading |
+| Streaming | decompression (`ZstdDecoder`), any size, its memory bounded by the window; compression (`ZstdEncoder`), libzstd's streamed frames; `ZstdStream`, both ways | frames: compression (`Lz4FrameEncoder`), lz4frame's streamed bytes; decompression (`Lz4FrameDecoder`), any size, its memory bounded by a block; `Lz4Stream`, both ways | `BrotliCompressionStream`, both ways; compression (`BrotliStreamEncoder`), brotli's streamed bytes; decompression (`BrotliStreamDecoder`), any size, its memory bounded by the window and a meta-block | compression (`XzEncoder`), liblzma's streamed bytes; decompression (`XzDecoder`), any size, its memory bounded by the dictionary a block declares; `XzStream`, both ways |
 | Validation | accepts and refuses what libzstd does | refuses any literal or match past either end; frames: accepts and refuses what lz4frame does, with its error codes | accepts and refuses what brotli 1.1.1 does, with its error codes; refuses the large window | accepts and refuses what liblzma 5.8.4 does, with the check that failed |
 | Processors | little-endian: x64 and arm64; 32-bit x86, checked by hand; big-endian refused | the same | the same | the same |
 
 Not supported: lz4frame's multithreaded compression, Brotli's large window and shared
-dictionaries, XZ's streamed and multithreaded compression, `.lzma` and `.lz`
-files, one-shot inputs over 2 GiB (`ZstdEncoder` and `BrotliStreamEncoder` stream them),
-libzstd's finer parameters (strategy, hash and chain logs, target block size), and big-endian
-processors (IBM Z), where the constructors throw `PlatformNotSupportedException`. WebAssembly has not
-been tried.
+dictionaries, XZ's multithreaded compression, `.lzma` and `.lz` files, one-shot inputs over 2 GiB
+(`ZstdEncoder`, `BrotliStreamEncoder` and `XzEncoder` stream them), libzstd's finer parameters
+(strategy, hash and chain logs, target block size), and big-endian processors (IBM Z), where the
+constructors throw `PlatformNotSupportedException`. WebAssembly has not been tried.
 
 ## Unsafe code, and what checks it
 
