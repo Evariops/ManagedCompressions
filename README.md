@@ -147,6 +147,24 @@ Lz4Block.Decompress(block.AsSpan(0, blockLength), content);
 `Lz4Block.TryDecompress` reads into a larger destination and returns false on a corrupt block.
 `Lz4Compressor.TryCompress` returns false when the destination is too small.
 
+LZ4 frames, the `.lz4` files of the `lz4` program, with lz4frame's bytes:
+
+```csharp
+using (var lz4 = new Lz4Stream(File.Create("data.lz4"), new Lz4FrameCompressionOptions { ContentChecksum = true }))
+{
+    input.CopyTo(lz4);
+}
+
+using (var lz4 = new Lz4Stream(File.OpenRead("data.lz4"), CompressionMode.Decompress))
+{
+    lz4.CopyTo(output);
+}
+```
+
+`Lz4FrameCompressor` writes a frame in one call, and `Lz4FrameEncoder` and `Lz4FrameDecoder` stream
+frames with `OperationStatus` calls: see
+[`src/ManagedCompressions.Lz4/README.md`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Lz4/README.md).
+
 ### Brotli
 
 ```csharp
@@ -300,11 +318,11 @@ x64 alike.
 | Parameters | the level, the window, the long-distance matcher, the header's flags (`ZstdCompressionOptions`) | the level; frames: lz4frame's preferences (`Lz4FrameCompressionOptions`) | the quality, the window (10 to 24 bits), the mode (generic, text, font) |
 | Checksums | XXH64, written on request, always verified | not in the block format; a frame's XXH32 of its blocks and of its content, written on request, verified | not in the format |
 | Parallel compression | `CompressAsync`, libzstd's multithreaded frames | no | – |
-| Streaming | decompression (`ZstdDecoder`), any size, its memory bounded by the window; compression (`ZstdEncoder`), libzstd's streamed frames; `ZstdStream`, both ways | frames: compression (`Lz4FrameEncoder`), lz4frame's streamed bytes; decompression (`Lz4FrameDecoder`), any size, its memory bounded by a block | `BrotliCompressionStream`, both ways; compression (`BrotliStreamEncoder`), brotli's streamed bytes; decompression (`BrotliStreamDecoder`), any size, its memory bounded by the window and a meta-block |
+| Streaming | decompression (`ZstdDecoder`), any size, its memory bounded by the window; compression (`ZstdEncoder`), libzstd's streamed frames; `ZstdStream`, both ways | frames: compression (`Lz4FrameEncoder`), lz4frame's streamed bytes; decompression (`Lz4FrameDecoder`), any size, its memory bounded by a block; `Lz4Stream`, both ways | `BrotliCompressionStream`, both ways; compression (`BrotliStreamEncoder`), brotli's streamed bytes; decompression (`BrotliStreamDecoder`), any size, its memory bounded by the window and a meta-block |
 | Validation | accepts and refuses what libzstd does | refuses any literal or match past either end; frames: accepts and refuses what lz4frame does, with its error codes | accepts and refuses what brotli 1.1.1 does, with its error codes; refuses the large window |
 | Processors | little-endian: x64 and arm64; 32-bit x86, checked by hand; big-endian refused | the same | the same |
 
-Not supported: `Lz4Stream`, which comes next, lz4frame's multithreaded compression, Brotli's large window and shared
+Not supported: lz4frame's multithreaded compression, Brotli's large window and shared
 dictionaries, one-shot inputs over 2 GiB (`ZstdEncoder` and `BrotliStreamEncoder` stream them),
 libzstd's finer parameters (strategy, hash and chain logs, target
 block size), and big-endian processors (IBM Z), where the constructors throw

@@ -1,0 +1,133 @@
+# ManagedCompressions.Lz4
+
+LZ4 compression and decompression for .NET, in fully managed C#: the
+[block format](https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md) and the
+[frame format](https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md) (the `.lz4` files of the
+`lz4` program, Kafka's and Arrow's LZ4).
+
+- It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
+  little-endian processor, and it is compatible with trimming and Native AOT.
+- Its compressors write the bytes lz4 1.11.1 writes. Blocks: at every level, from acceleration 65537 to
+  level 12. Frames: those of `LZ4F_compressFrame`, and those of `LZ4F_compressBegin`, `LZ4F_compressUpdate`,
+  `LZ4F_flush` and `LZ4F_compressEnd` for the same calls, at every level, block size, block mode, with or
+  without checksums, content size and dictionary, so the ratios are lz4's.
+- Its frame decoder accepts and refuses the frames lz4's `LZ4F_decompress` does, with lz4's error codes,
+  but for the two kinds of blocks [below](#where-it-differs-from-lz4).
+- A warm compressor, encoder or decoder allocates nothing.
+
+ManagedCompressions.Lz4 is an independent implementation of the formats. It is not affiliated with the lz4
+project.
+
+## Requirements
+
+ManagedCompressions.Lz4 targets .NET 10 (`net10.0`) and .NET 11 (`net11.0`). Its one dependency is
+System.IO.Hashing, for the frames' XXH32.
+
+```sh
+dotnet add package ManagedCompressions.Lz4
+```
+
+## Usage
+
+### Blocks
+
+A block holds no size and no checksum: store the content's size beside it.
+
+```csharp
+using ManagedCompressions.Lz4;
+
+var compressor = new Lz4Compressor(level: 1);   // 1 = LZ4_compress_default, below 1 faster, 2-12 high compression
+byte[] block = new byte[Lz4Compressor.GetMaxCompressedLength(data.Length)];
+int blockLength = compressor.Compress(data, block);
+
+byte[] content = new byte[data.Length];
+Lz4Block.Decompress(block.AsSpan(0, blockLength), content);
+```
+
+### Frames, in one call
+
+```csharp
+var compressor = new Lz4FrameCompressor(new Lz4FrameCompressionOptions
+{
+    Level = 0,                              // lz4's default; 2 to 12 high compression
+    ContentChecksum = true,                 // recommended for storage
+    WriteContentSize = true,
+});
+byte[] frame = new byte[compressor.GetMaxCompressedLength(data.Length)];
+int frameLength = compressor.Compress(data, frame);
+
+Lz4Frame.TryGetFrameInfo(frame, out Lz4FrameInfo info);   // info.ContentSize: a claim, checked when decoding
+var decoder = new Lz4FrameDecoder();
+byte[] content = new byte[(int)info.ContentSize!.Value];
+OperationStatus status = decoder.Decompress(frame.AsSpan(0, frameLength), content, out _, out _);
+```
+
+### Streams
+
+```csharp
+using (var lz4 = new Lz4Stream(File.Create("data.lz4"), new Lz4FrameCompressionOptions { BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true }))
+{
+    input.CopyTo(lz4);
+}
+
+using (var lz4 = new Lz4Stream(File.OpenRead("data.lz4"), CompressionMode.Decompress))
+{
+    lz4.CopyTo(output);
+}
+```
+
+`Lz4FrameEncoder` and `Lz4FrameDecoder` are the same codecs as `OperationStatus` calls, shaped as
+ManagedCompressions.Zstd's `ZstdEncoder` and `ZstdDecoder`: a frame cut anywhere across calls, decoded
+into destinations of any size, frames following each other, skippable frames skipped.
+
+## Options
+
+`Lz4FrameCompressionOptions` are lz4frame's preferences, and their defaults are lz4frame's: blocks of
+64 KiB, linked, no checksum, no content size, level 0. The `lz4` program writes blocks of 4 MiB with a
+content checksum by default: `BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true` writes the same
+kind of frame.
+
+| Option | lz4frame | Default |
+|:--|:--|:--|
+| `Level` | `compressionLevel` | 0 |
+| `BlockSize` | `blockSizeID` | 64 KiB |
+| `IndependentBlocks` | `blockMode` | linked |
+| `ContentChecksum` | `contentChecksumFlag` | off |
+| `BlockChecksum` | `blockChecksumFlag` | off |
+| `WriteContentSize` | `contentSize` | off |
+| `DictionaryId`, `Dictionary` | `dictID`, `LZ4F_compressBegin_usingDict` | none |
+| `AutoFlush` | `autoFlush` | off |
+| `FavorDecompressionSpeed` | `favorDecSpeed` | off |
+
+`Lz4Stream`, compressing, passes each write to the encoder in pieces of at most 1 MiB, each an
+`LZ4F_compressUpdate`. `Lz4FrameEncoder` keeps its fast state from frame to frame, as an lz4frame context
+does: the small blocks of independent frames at the fast levels depend on it, in lz4 too.
+
+`Lz4FrameDecompressionOptions` give the dictionary, turn off the verification of the block and content
+checksums, and read legacy frames (`LegacyFrames`, magic number `0x184C2102`), which the `lz4` program
+reads and lz4frame refuses: a legacy frame ends with its stream, before another frame's magic number, or at
+a block size of zero (the Linux kernel's end mark).
+
+## Where it differs from lz4
+
+The block decoder departs from lz4's `LZ4_decompress_safe` on two kinds of blocks, by design, and so does
+the frame decoder:
+
+- **The end-of-block rules.** The format asks encoders to end a block with five literals, and to start
+  its last match twelve bytes before its end. lz4 refuses some blocks that break them, depending on how it
+  was built and on the room it decodes into. This decoder decodes such a block when every literal and match
+  lies within its bounds.
+- **A match at offset zero.** lz4 copies it from whatever its output holds. This decoder refuses it: the
+  content would depend on the destination's previous bytes.
+
+Everything else in a frame (its header, block sizes, checksums, content size, end mark) is judged as
+`LZ4F_decompress` judges it, with the same error (`Lz4FrameDecoder.LastError`).
+
+Not supported: lz4frame's multithreaded compression (`nbWorkers`), random access within a frame
+(`LZ4F_seek`), and writing legacy frames.
+
+## Security
+
+See the repository's [SECURITY.md](https://github.com/Evariops/ManagedCompressions/blob/main/SECURITY.md).
+A frame decoder holds a block, gathered, and a window of a block and 128 KiB: 8.2 MiB at most, whatever
+the frame declares (16.2 MiB for legacy frames, read only on request).
