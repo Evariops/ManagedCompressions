@@ -147,6 +147,39 @@ public sealed class IsolationTests
         }
     }
 
+    /// <summary>
+    /// A block written into a destination that held zeros, ones, or random bytes, as a rented buffer may,
+    /// is the same bytes: nothing of what the destination held reaches the block.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Levels))]
+    public void A_block_is_the_same_whatever_its_destination_held(int level)
+    {
+        var random = new Random(level & 0xFFFF);
+        foreach (int size in Sizes.Where(s => level < 10 || s <= 70_000))
+        {
+            byte[] source = Lz4BlockTests.Shaped(random, size, size % 3);
+            byte[]? first = null;
+            foreach (int fill in (int[])[0x00, 0xFF, -1])
+            {
+                byte[] destination = new byte[Lz4Compressor.GetMaxCompressedLength(size)];
+                if (fill < 0)
+                {
+                    random.NextBytes(destination);
+                }
+                else
+                {
+                    destination.AsSpan().Fill((byte)fill);
+                }
+
+                int written = new Lz4Compressor(level).Compress(source, destination);
+                byte[] block = destination.AsSpan(0, written).ToArray();
+                first ??= block;
+                AssertSame(first, block, $"level {level}, {size} bytes, into a destination of {fill:X}");
+            }
+        }
+    }
+
     private static byte[] Compress(Lz4Compressor compressor, byte[] source)
     {
         byte[] destination = new byte[Lz4Compressor.GetMaxCompressedLength(source.Length)];

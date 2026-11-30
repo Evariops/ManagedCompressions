@@ -179,6 +179,83 @@ public sealed class EncoderIsolationTests
         }
     }
 
+    /// <summary>
+    /// A frame written into a destination that held zeros, ones, or random bytes, as a rented buffer may,
+    /// is the same bytes, from the one-shot compressor and from the streaming encoder.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Levels))]
+    public void A_frame_is_the_same_whatever_its_destination_held(int level)
+    {
+        int seed = 1;
+        foreach (int size in Sizes.Where(s => level < 16 || s <= 70_000))
+        {
+            foreach (string kind in Kinds)
+            {
+                byte[] source = DataKinds.Generate(kind, size, seed++);
+                byte[]? first = null;
+                byte[]? firstStream = null;
+                foreach (int fill in (int[])[0x00, 0xFF, -1])
+                {
+                    byte[] destination = Dirty(ZstdCompressor.GetMaxCompressedLength(source.Length), fill, seed);
+                    Assert.Equal(OperationStatus.Done, new ZstdCompressor(level).Compress(source, destination, out _, out int written));
+                    byte[] frame = destination.AsSpan(0, written).ToArray();
+                    first ??= frame;
+                    AssertSame(first, frame, $"level {level}, {kind} of {size} bytes, into a destination of {fill:X}");
+
+                    byte[] streamed = StreamInto(new ZstdEncoder(level), source, fill, seed);
+                    firstStream ??= streamed;
+                    AssertSame(firstStream, streamed, $"level {level}, {kind} of {size} bytes, streamed into destinations of {fill:X}");
+                }
+            }
+        }
+    }
+
+    /// <summary>A destination of <paramref name="length"/> bytes holding <paramref name="fill"/>, or random bytes for -1.</summary>
+    private static byte[] Dirty(int length, int fill, int seed)
+    {
+        byte[] destination = new byte[length];
+        if (fill < 0)
+        {
+            new Random(seed).NextBytes(destination);
+        }
+        else
+        {
+            destination.AsSpan().Fill((byte)fill);
+        }
+
+        return destination;
+    }
+
+    /// <summary>The source through the encoder in pieces, each call's output written into a dirty buffer first.</summary>
+    private static byte[] StreamInto(ZstdEncoder encoder, byte[] source, int fill, int seed)
+    {
+        var random = new Random(seed);
+        var output = new List<byte>();
+        int at = 0;
+        while (true)
+        {
+            int take = Math.Min(random.Next(1, 30_000), source.Length - at);
+            bool last = at + take == source.Length;
+            ReadOnlySpan<byte> piece = source.AsSpan(at, take);
+            OperationStatus status;
+            do
+            {
+                byte[] destination = Dirty(random.Next(1, 1 << 16), fill, random.Next());
+                status = encoder.Compress(piece, destination, out int consumed, out int written, last);
+                output.AddRange(destination.AsSpan(0, written));
+                piece = piece[consumed..];
+            }
+            while (status == OperationStatus.DestinationTooSmall || !piece.IsEmpty);
+
+            at += take;
+            if (last)
+            {
+                return [.. output];
+            }
+        }
+    }
+
     private static byte[] Compress(ZstdCompressor compressor, byte[] source)
     {
         byte[] destination = new byte[ZstdCompressor.GetMaxCompressedLength(source.Length)];

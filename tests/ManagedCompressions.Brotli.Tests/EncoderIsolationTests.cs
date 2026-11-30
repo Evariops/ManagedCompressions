@@ -114,6 +114,84 @@ public sealed class EncoderIsolationTests
         }
     }
 
+    /// <summary>
+    /// The bit writers OR their bits into the byte at their position, which must hold zeros past it: a
+    /// stream written into a destination that held zeros, ones, or random bytes, as a rented buffer may,
+    /// must be the same bytes, from either encoder.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(QualitiesAndWindows))]
+    public void A_stream_is_the_same_whatever_its_destination_held(int quality, int window)
+    {
+        int seed = quality * 100 + window;
+        foreach (int size in quality >= 10 ? (int[])[1, 100, 5000] : [1, 100, 5000, 70_000])
+        {
+            foreach (string kind in Kinds)
+            {
+                byte[] source = DataKinds.Generate(kind, size, seed++);
+                byte[]? first = null;
+                byte[]? firstStream = null;
+                foreach (int fill in (int[])[0x00, 0xFF, -1])
+                {
+                    byte[] destination = Dirty(BrotliCompressor.GetMaxCompressedLength(source.Length), fill, seed);
+                    Assert.Equal(OperationStatus.Done, new BrotliCompressor(quality, window).Compress(source, destination, out _, out int written));
+                    byte[] stream = destination.AsSpan(0, written).ToArray();
+                    first ??= stream;
+                    AssertSame(first, stream, $"quality {quality}, window {window}, {kind} of {size} bytes, into a destination of {fill:X}");
+
+                    byte[] streamed = StreamInto(new BrotliStreamEncoder(quality, window), source, fill, seed);
+                    firstStream ??= streamed;
+                    AssertSame(firstStream, streamed, $"quality {quality}, window {window}, {kind} of {size} bytes, streamed into destinations of {fill:X}");
+                }
+            }
+        }
+    }
+
+    /// <summary>A destination of <paramref name="length"/> bytes holding <paramref name="fill"/>, or random bytes for -1.</summary>
+    private static byte[] Dirty(int length, int fill, int seed)
+    {
+        byte[] destination = new byte[length];
+        if (fill < 0)
+        {
+            new Random(seed).NextBytes(destination);
+        }
+        else
+        {
+            destination.AsSpan().Fill((byte)fill);
+        }
+
+        return destination;
+    }
+
+    /// <summary>The source through the encoder in pieces, each call's output written into a dirty buffer first.</summary>
+    private static byte[] StreamInto(BrotliStreamEncoder encoder, byte[] source, int fill, int seed)
+    {
+        var random = new Random(seed);
+        var output = new List<byte>();
+        int at = 0;
+        while (true)
+        {
+            int take = Math.Min(random.Next(1, 30_000), source.Length - at);
+            bool last = at + take == source.Length;
+            ReadOnlySpan<byte> piece = source.AsSpan(at, take);
+            OperationStatus status;
+            do
+            {
+                byte[] destination = Dirty(random.Next(1, 1 << 16), fill, random.Next());
+                status = encoder.Compress(piece, destination, out int consumed, out int written, last);
+                output.AddRange(destination.AsSpan(0, written));
+                piece = piece[consumed..];
+            }
+            while (status == OperationStatus.DestinationTooSmall || !piece.IsEmpty);
+
+            at += take;
+            if (last)
+            {
+                return [.. output];
+            }
+        }
+    }
+
     private static byte[] Compress(BrotliCompressor compressor, byte[] source)
     {
         byte[] destination = new byte[BrotliCompressor.GetMaxCompressedLength(source.Length)];
