@@ -167,6 +167,7 @@ internal sealed unsafe class LzmaDecoder
         byte* fastEnd = inputEnd - InputRequired;
         nint switchConsumed = 0;
         bool inTail = false;
+        bool extra;
 
         uint state = _state;
         uint rep0 = _rep0;
@@ -210,14 +211,8 @@ internal sealed unsafe class LzmaDecoder
                     }
                 }
 
-                if (pos == limit)
+                if (pos == limit && finishing)
                 {
-                    if (!finishing)
-                    {
-                        status = LzmaStatus.OutputFull;
-                        break;
-                    }
-
                     // The chunk's end: one more byte when the range is low, then a code of zero.
                     if (range < TopValue)
                     {
@@ -233,6 +228,11 @@ internal sealed unsafe class LzmaDecoder
                     status = code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
                     break;
                 }
+
+                // The output full before the chunk's end, liblzma decodes the next symbol before it
+                // finds no room for it, with every check on the way, and so does this: the symbol
+                // stops where it would write.
+                extra = pos == limit;
 
                 // SAFETY: the dictionary is the output from `dictionary` to `pos`, within the output.
                 uint offset = (uint)(pos - dictionary);
@@ -273,6 +273,12 @@ internal sealed unsafe class LzmaDecoder
                     if (inTail && inp > realEnd)
                     {
                         status = LzmaStatus.InputEnd;
+                        break;
+                    }
+
+                    if (extra)
+                    {
+                        status = LzmaStatus.OutputFull;
                         break;
                     }
 
@@ -380,6 +386,12 @@ internal sealed unsafe class LzmaDecoder
                             if (inTail && inp > realEnd)
                             {
                                 status = LzmaStatus.InputEnd;
+                                break;
+                            }
+
+                            if (extra)
+                            {
+                                status = LzmaStatus.OutputFull;
                                 break;
                             }
 

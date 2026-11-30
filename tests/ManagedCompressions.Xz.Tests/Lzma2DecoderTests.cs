@@ -113,6 +113,52 @@ public sealed class Lzma2DecoderTests
     }
 
     /// <summary>
+    /// Into a destination of any size, the verdict of <c>lzma_raw_buffer_decode</c> given as much:
+    /// liblzma decodes the symbol after a full output, checks included, before it gives up for room.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void ShortDestinationsAsLiblzma(int seed)
+    {
+        var random = new Random(seed * 31337);
+        var decoder = new Lzma2Decoder();
+        for (int trial = 0; trial < 200; trial++)
+        {
+            int length = random.Next(3) == 0 ? random.Next(300) : random.Next(200_000);
+            byte[] data = Shapes.Make(random, length, random.Next(Shapes.Count));
+            LzmaOptions options = Options(random.Next(4), false, 3, 0, 2);
+            byte[] raw = RawEncode(data, options);
+            for (int m = 0; m < 8; m++)
+            {
+                byte[] input = (byte[])raw.Clone();
+                if (m % 2 == 1)
+                {
+                    input[random.Next(input.Length)] ^= (byte)(1 << random.Next(8));
+                }
+
+                if (m >= 4)
+                {
+                    input = input.AsSpan(0, random.Next(input.Length + 1)).ToArray();
+                }
+
+                byte[] output = new byte[random.Next(length + 2)];
+                Ret oracle = RawDecode(input, options.DictSize, output, out _, out _);
+                int position = 0;
+                Lzma2Status status = decoder.Decode(input, out _, output, ref position, Lzma2Decoder.RoundDictionarySize(options.DictSize));
+                bool same = oracle switch
+                {
+                    Ret.Ok => status == Lzma2Status.End,
+                    Ret.BufError => status == Lzma2Status.OutputFull,
+                    Ret.DataError => status is Lzma2Status.Truncated or Lzma2Status.Corrupt,
+                    _ => false,
+                };
+                Assert.True(same, $"trial {trial}, case {m}, {output.Length} bytes of room for {length}: liblzma says {oracle}, the decoder {status}");
+            }
+        }
+    }
+
+    /// <summary>
     /// Read with a dictionary smaller than the encoder's, a distance past it is refused, as liblzma
     /// refuses it: liblzma rounds the size up to a multiple of 16, and to 4 KiB at least.
     /// </summary>

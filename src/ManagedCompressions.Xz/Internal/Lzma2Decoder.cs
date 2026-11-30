@@ -119,8 +119,15 @@ internal sealed unsafe class Lzma2Decoder
 
                 if (needDictionaryReset)
                 {
+                    // liblzma returns to its caller to reset the dictionary, and stops there when
+                    // its output is full.
                     needDictionaryReset = false;
                     dictionary = pos;
+                    if (pos == outputEnd)
+                    {
+                        status = Lzma2Status.OutputFull;
+                        break;
+                    }
                 }
 
                 if (control < 0x80)
