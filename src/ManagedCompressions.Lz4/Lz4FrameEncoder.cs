@@ -1,0 +1,301 @@
+using System;
+using System.Buffers;
+using ManagedCompressions.Internal;
+using ManagedCompressions.Lz4.Internal;
+
+namespace ManagedCompressions.Lz4;
+
+/// <summary>
+/// Compresses LZ4 frames as their content arrives: the bytes lz4 1.11.1's lz4frame writes
+/// (<c>LZ4F_compressBegin</c>, <c>LZ4F_compressUpdate</c>, <c>LZ4F_flush</c>, <c>LZ4F_compressEnd</c>)
+/// for the same calls, each call's source one update. Shaped as ManagedCompressions.Zstd's
+/// <c>ZstdEncoder</c>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Where a call's output does not fit in its destination, it waits in the encoder, and the next calls
+/// hand it out before taking more input: the bytes never depend on the destinations' sizes. A
+/// destination of <see cref="GetMaxCompressedLength"/> for the call's source always holds it.
+/// </para>
+/// <para>
+/// Like an lz4frame context reused from frame to frame, the encoder keeps its compressor's state across
+/// frames, which the blocks of independent frames at the fast levels depend on, as lz4's do.
+/// <see cref="Lz4FrameCompressor"/> writes <c>LZ4F_compressFrame</c>'s one-shot frames.
+/// </para>
+/// <para>An encoder is not thread-safe. Once warm, it allocates nothing.</para>
+/// </remarks>
+public sealed unsafe class Lz4FrameEncoder
+{
+    private const ulong Unknown = ulong.MaxValue;
+
+    private readonly Lz4FrameCompressionOptions _options;
+    private readonly byte[] _dictionary;
+    private readonly Lz4FrameWriter _writer = new();
+
+    private bool _begun;
+    private bool _failed;
+
+    /// <summary>A frame ended with output still waiting: the next final call with no source hands it out, and begins nothing.</summary>
+    private bool _endWaits;
+    private ulong _pledged = Unknown;
+
+    /// <summary>Output that did not fit in a destination, from <see cref="_outStart"/> to <see cref="_outEnd"/>.</summary>
+    private byte[] _out = [];
+    private int _outStart;
+    private int _outEnd;
+
+    /// <summary>Creates an encoder at <paramref name="level"/>, lz4frame's other preferences at their defaults.</summary>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    public Lz4FrameEncoder(int level = 0)
+        : this(new Lz4FrameCompressionOptions { Level = level })
+    {
+    }
+
+    /// <summary>Creates an encoder with <paramref name="options"/>, read once: later changes to them do not reach it.</summary>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    public Lz4FrameEncoder(Lz4FrameCompressionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        LittleEndian.Require();
+        _options = options.Clone();
+        _dictionary = options.Dictionary.ToArray();
+        _options.Dictionary = default;
+    }
+
+    /// <summary>
+    /// Pledges the size of the next frame's content, which the header then carries when
+    /// <see cref="Lz4FrameCompressionOptions.WriteContentSize"/> asks for it: a content of another
+    /// size ends the frame with <see cref="OperationStatus.InvalidData"/>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">A frame has begun.</exception>
+    public void SetSourceLength(long length)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        if (_begun)
+        {
+            throw new InvalidOperationException("The source length is set before a frame begins.");
+        }
+
+        _pledged = (ulong)length;
+    }
+
+    /// <summary>
+    /// The room in which a call with <paramref name="inputLength"/> bytes of source writes all its
+    /// output, the frame's header and end included: lz4frame's <c>LZ4F_compressBound</c>, and a header.
+    /// </summary>
+    public long GetMaxCompressedLength(long inputLength)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(inputLength);
+        long blockSize = 1L << (8 + (2 * (int)_options.BlockSize));
+        long blockCrc = _options.BlockChecksum ? 4 : 0;
+        long blocks = (inputLength / blockSize) + 1;
+        return Lz4FrameWriter.MaxHeader + (blocks * (blockSize + 4 + blockCrc)) + 8 + (_outEnd - _outStart);
+    }
+
+    /// <summary>
+    /// Forgets the frame in progress, its pledged size and any refusal: the next call begins a new frame.
+    /// The compressor's state is kept, as lz4frame keeps it.
+    /// </summary>
+    public void Reset()
+    {
+        _begun = false;
+        _failed = false;
+        _pledged = Unknown;
+        _outStart = 0;
+        _outEnd = 0;
+        _endWaits = false;
+    }
+
+    /// <summary>
+    /// Compresses <paramref name="source"/> into <paramref name="destination"/>, as one
+    /// <c>LZ4F_compressUpdate</c>: whole blocks compressed, the rest gathered until a block fills, or
+    /// <paramref name="isFinalBlock"/> ends the frame.
+    /// </summary>
+    /// <param name="source">The content's next bytes. An empty source that is not final does nothing.</param>
+    /// <param name="destination">Where the frame's next bytes go.</param>
+    /// <param name="bytesConsumed">The bytes of <paramref name="source"/> taken: all of it, or none while earlier output waits.</param>
+    /// <param name="bytesWritten">The bytes written to <paramref name="destination"/>.</param>
+    /// <param name="isFinalBlock">Whether the source ends the frame: the frame is then written to its end.</param>
+    /// <returns>
+    /// <see cref="OperationStatus.Done"/> when the source is taken and no output waits, and with
+    /// <paramref name="isFinalBlock"/> the frame written to its end: the next call begins another.
+    /// <see cref="OperationStatus.DestinationTooSmall"/> when output waits: call again, with the rest
+    /// of the source if it was not taken. <see cref="OperationStatus.InvalidData"/> when the content
+    /// differs from the size pledged (<see cref="SetSourceLength"/>): every call is then refused until
+    /// <see cref="Reset"/>.
+    /// </returns>
+    public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock)
+    {
+        bytesConsumed = 0;
+        bytesWritten = 0;
+        if (_failed)
+        {
+            return OperationStatus.InvalidData;
+        }
+
+        if (source.IsEmpty && !isFinalBlock)
+        {
+            return OperationStatus.Done;
+        }
+
+        if (!Drain(destination, ref bytesWritten))
+        {
+            return OperationStatus.DestinationTooSmall;
+        }
+
+        if (_endWaits)
+        {
+            // The end of the last frame, handed out: a final call with no source asked for it.
+            _endWaits = false;
+            if (source.IsEmpty && isFinalBlock)
+            {
+                return OperationStatus.Done;
+            }
+        }
+
+        Span<byte> rest = destination[bytesWritten..];
+        long need = (_begun ? 0 : Lz4FrameWriter.MaxHeader) + Bound(source.Length);
+        bool direct = rest.Length >= need;
+        if (!direct)
+        {
+            EnsureOut(need);
+        }
+
+        int written;
+        fixed (byte* src = source)
+        fixed (byte* dst0 = rest)
+        fixed (byte* buffer = _out)
+        {
+            byte* dst = direct ? dst0 : buffer;
+            byte* p = dst;
+            if (!_begun)
+            {
+                // A first call that ends the frame knows the content's size.
+                ulong size = _pledged != Unknown ? _pledged : isFinalBlock ? (ulong)source.Length : Unknown;
+                if (_pledged == Unknown && isFinalBlock)
+                {
+                    _pledged = size;
+                }
+
+                p += Begin(p, _options.WriteContentSize && size != Unknown ? size : 0);
+            }
+
+            if (!source.IsEmpty)
+            {
+                p += _writer.Update(p, src, source.Length, stableSrc: false);
+            }
+
+            if (isFinalBlock)
+            {
+                if (_pledged != Unknown && _pledged != _writer.TotalIn)
+                {
+                    _failed = true;
+                    _begun = false;
+                    return OperationStatus.InvalidData;
+                }
+
+                int end = _writer.End(p);
+                p += end;
+                _begun = false;
+                _pledged = Unknown;
+            }
+
+            written = (int)(p - dst);
+        }
+
+        bytesConsumed = source.Length;
+        if (direct)
+        {
+            bytesWritten += written;
+            return OperationStatus.Done;
+        }
+
+        _outStart = 0;
+        _outEnd = written;
+        if (Drain(destination, ref bytesWritten))
+        {
+            return OperationStatus.Done;
+        }
+
+        _endWaits = isFinalBlock;
+        return OperationStatus.DestinationTooSmall;
+    }
+
+    /// <summary>
+    /// Compresses the input gathered so far as a block, without ending the frame: <c>LZ4F_flush</c>.
+    /// </summary>
+    /// <returns>
+    /// <see cref="OperationStatus.Done"/> when nothing waits; <see cref="OperationStatus.DestinationTooSmall"/>
+    /// when the destination filled first: flush again. <see cref="OperationStatus.InvalidData"/> after a refusal.
+    /// </returns>
+    public OperationStatus Flush(Span<byte> destination, out int bytesWritten)
+    {
+        bytesWritten = 0;
+        if (_failed)
+        {
+            return OperationStatus.InvalidData;
+        }
+
+        if (!Drain(destination, ref bytesWritten))
+        {
+            return OperationStatus.DestinationTooSmall;
+        }
+
+        if (!_begun)
+        {
+            return OperationStatus.Done;
+        }
+
+        EnsureOut(_writer.MaxBlockSize + 16);
+        fixed (byte* buffer = _out)
+        {
+            _outStart = 0;
+            _outEnd = _writer.Flush(buffer);
+        }
+
+        return Drain(destination, ref bytesWritten) ? OperationStatus.Done : OperationStatus.DestinationTooSmall;
+    }
+
+    private int Begin(byte* dst, ulong contentSize)
+    {
+        _begun = true;
+        Lz4FrameCompressionOptions o = _options;
+        return _writer.Begin(dst, o.Level, o.BlockSize, o.IndependentBlocks, o.BlockChecksum, o.ContentChecksum, o.AutoFlush, o.FavorDecompressionSpeed, contentSize, o.DictionaryId, _dictionary);
+    }
+
+    /// <summary>The most a call writes for <paramref name="length"/> bytes of source, its end included.</summary>
+    private long Bound(long length)
+    {
+        long blockSize = 1L << (8 + (2 * (int)_options.BlockSize));
+        long blockCrc = _options.BlockChecksum ? 4 : 0;
+        long blocks = (length / blockSize) + 2;
+        return (blocks * (blockSize + 4 + blockCrc)) + 8;
+    }
+
+    private void EnsureOut(long need)
+    {
+        if (need > Array.MaxLength)
+        {
+            throw new NotSupportedException("A call's output larger than an array: give the encoder a destination of GetMaxCompressedLength.");
+        }
+
+        if (_out.Length < need)
+        {
+            _out = GC.AllocateUninitializedArray<byte>((int)need);
+        }
+    }
+
+    /// <summary>Hands out the output that waits; true once none does.</summary>
+    private bool Drain(Span<byte> destination, ref int written)
+    {
+        int length = Math.Min(_outEnd - _outStart, destination.Length - written);
+        if (length > 0)
+        {
+            _out.AsSpan(_outStart, length).CopyTo(destination[written..]);
+            _outStart += length;
+            written += length;
+        }
+
+        return _outStart == _outEnd;
+    }
+}
