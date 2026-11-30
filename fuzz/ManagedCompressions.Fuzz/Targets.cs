@@ -45,6 +45,8 @@ internal static class Targets
         new("lzma-compress", "[preset][options][seed][content]", LzmaTargets.Compress, LzmaTargets.CompressSeeds),
         new("lzma-raw-decompress", "[flags][seed][lc lp pb][dictionary][data]", LzmaRawTargets.Decompress, LzmaRawTargets.DecompressSeeds),
         new("lzma-raw-compress", "[format and preset][end and action][seed][content]", LzmaRawTargets.Compress, LzmaRawTargets.CompressSeeds),
+        new("isolation-decompress", "[codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Decompress, IsolationTargets.DecompressSeeds),
+        new("isolation-compress", "[level][codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Compress, IsolationTargets.CompressSeeds),
     ];
 
     public static Target? Find(string name) => Array.Find(All, t => t.Name == name);
