@@ -46,7 +46,26 @@ internal static unsafe class Lz4Decoder
     private const int MaxOffset = 65535;
 
     /// <summary>Decodes a whole block; the bytes written, or -1 when the block is corrupt or does not fit.</summary>
-    public static nint Decode(byte* source, nint sourceLength, byte* destination, nint capacity)
+    public static nint Decode(byte* source, nint sourceLength, byte* destination, nint capacity) =>
+        Decode<NoHistory>(source, sourceLength, destination, capacity, destination, null, 0);
+
+    /// <summary>
+    /// Decodes a whole block whose matches may reach into the content before it, as
+    /// <c>LZ4_decompress_safe_usingDict</c> does: the bytes from <paramref name="prefixStart"/> to
+    /// <paramref name="destination"/>, contiguous with the output, and before them the
+    /// <paramref name="extLength"/> bytes at <paramref name="ext"/>, elsewhere. The bytes written, or -1
+    /// when the block is corrupt, reaches before that history, or does not fit.
+    /// </summary>
+    public static nint Decode(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, byte* ext, nint extLength)
+    {
+        Debug.Assert(prefixStart <= destination && extLength >= 0, "a history before the output");
+        return extLength == 0
+            ? Decode<NoHistory>(source, sourceLength, destination, capacity, prefixStart, null, 0)
+            : Decode<External>(source, sourceLength, destination, capacity, prefixStart, ext, extLength);
+    }
+
+    private static nint Decode<THistory>(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, byte* ext, nint extLength)
+        where THistory : struct, IHistory
     {
         if (capacity == 0)
         {
@@ -63,24 +82,27 @@ internal static unsafe class Lz4Decoder
         byte* iend = source + sourceLength;
         byte* op = destination;
         byte* oend = destination + capacity;
+        byte* extEnd = ext + extLength;
 
         if (sourceLength > InputMargin && capacity > OutputMargin)
         {
             byte* ipLimit = iend - InputMargin;
             byte* opLimit = oend - OutputMargin;
-            byte* farStart = destination + MaxOffset + 1;
-            if (!FastLoop<NearStart>(ref ip, ref op, ipLimit, farStart < opLimit ? farStart : opLimit, destination, iend, oend))
+
+            // Past 64 KiB after the prefix's start, no offset reaches before it: nor into the external part.
+            byte* farStart = prefixStart + MaxOffset + 1;
+            if (op < farStart && !FastLoop<NearStart, THistory>(ref ip, ref op, ipLimit, farStart < opLimit ? farStart : opLimit, prefixStart, iend, oend, extEnd, extLength))
             {
                 return -1;
             }
 
-            if (op >= farStart && !FastLoop<FarFromStart>(ref ip, ref op, ipLimit, opLimit, destination, iend, oend))
+            if (op >= farStart && !FastLoop<FarFromStart, NoHistory>(ref ip, ref op, ipLimit, opLimit, prefixStart, iend, oend, null, 0))
             {
                 return -1;
             }
         }
 
-        return Careful(ip, iend, op, oend, destination);
+        return Careful<THistory>(ip, iend, op, oend, destination, prefixStart, extEnd, extLength);
     }
 
     private interface IOffsetCheck
@@ -99,15 +121,35 @@ internal static unsafe class Lz4Decoder
         static bool IOffsetCheck.NearStart => false;
     }
 
+    /// <summary>Whether a match may start in a history apart from the output, before its prefix.</summary>
+    private interface IHistory
+    {
+        static abstract bool External { get; }
+    }
+
+    private struct NoHistory : IHistory
+    {
+        static bool IHistory.External => false;
+    }
+
+    private struct External : IHistory
+    {
+        static bool IHistory.External => true;
+    }
+
     /// <summary>
     /// Sequences while the source has more than <see cref="InputMargin"/> bytes and the output reaches
     /// no further than <paramref name="opStop"/>. Leaves <paramref name="ipRef"/> and
     /// <paramref name="opRef"/> at the start of the next sequence; false when the block is corrupt.
+    /// A match may reach back to <paramref name="lowLimit"/>, and, with an external history, into the
+    /// <paramref name="extLength"/> bytes before <paramref name="extEnd"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool FastLoop<TCheck>(ref byte* ipRef, ref byte* opRef, byte* ipLimit, byte* opStop, byte* destination, byte* iend, byte* oend)
+    private static bool FastLoop<TCheck, THistory>(ref byte* ipRef, ref byte* opRef, byte* ipLimit, byte* opStop, byte* lowLimit, byte* iend, byte* oend, byte* extEnd, nint extLength)
         where TCheck : struct, IOffsetCheck
+        where THistory : struct, IHistory
     {
+        byte* destination = lowLimit;
         byte* ip = ipRef;
         byte* op = opRef;
         while (ip <= ipLimit && op <= opStop)
@@ -157,6 +199,14 @@ internal static unsafe class Lz4Decoder
 
             if (TCheck.NearStart ? offset - 1 >= (nuint)(op - destination) : offset == 0)
             {
+                if (THistory.External && offset - 1 < (nuint)(op - destination) + (nuint)extLength)
+                {
+                    // A match from the external history: rare, copied exactly.
+                    Debug.Assert(op + length <= oend, "the short match fits in the output");
+                    op = CopyFromExternal(op, offset, length, destination, extEnd);
+                    continue;
+                }
+
                 return false;
             }
 
@@ -212,6 +262,13 @@ internal static unsafe class Lz4Decoder
 
             if (TCheck.NearStart ? offset - 1 >= (nuint)(op - destination) : offset == 0)
             {
+                if (THistory.External && offset - 1 < (nuint)(op - destination) + (nuint)extLength)
+                {
+                    Debug.Assert(op + length <= oend, "the long match fits in the output");
+                    op = CopyFromExternal(op, offset, length, destination, extEnd);
+                    continue;
+                }
+
                 return false;
             }
 
@@ -233,8 +290,12 @@ internal static unsafe class Lz4Decoder
         return true;
     }
 
-    /// <summary>The careful loop: sequences copied exactly, every length checked against both ends.</summary>
-    private static nint Careful(byte* ip, byte* iend, byte* op, byte* oend, byte* destination)
+    /// <summary>
+    /// The careful loop: sequences copied exactly, every length checked against both ends. A match may
+    /// reach back to <paramref name="lowLimit"/>, and, with an external history, into it.
+    /// </summary>
+    private static nint Careful<THistory>(byte* ip, byte* iend, byte* op, byte* oend, byte* destination, byte* lowLimit, byte* extEnd, nint extLength)
+        where THistory : struct, IHistory
     {
         // SAFETY: every length is checked against both ends before its copy, which the assertions restate.
         while (true)
@@ -292,8 +353,19 @@ internal static unsafe class Lz4Decoder
             }
 
             length += MinMatch;
-            if (offset - 1 >= (nuint)(op - destination) || length > (nuint)(oend - op))
+            if (length > (nuint)(oend - op))
             {
+                return -1;
+            }
+
+            if (offset - 1 >= (nuint)(op - lowLimit))
+            {
+                if (THistory.External && offset - 1 < (nuint)(op - lowLimit) + (nuint)extLength)
+                {
+                    op = CopyFromExternal(op, offset, length, lowLimit, extEnd);
+                    continue;
+                }
+
                 return -1;
             }
 
@@ -302,7 +374,7 @@ internal static unsafe class Lz4Decoder
             if (offset >= 8 && (nuint)(oend - end) >= 8)
             {
                 Bounds.Within(op, (nint)length + 7, destination, oend);
-                Bounds.Within(match, (nint)length + 7, destination, oend);
+                Bounds.Within(match, (nint)length + 7, lowLimit, oend);
                 do
                 {
                     Unsafe.WriteUnaligned(op, Unsafe.ReadUnaligned<ulong>(match));
@@ -314,7 +386,7 @@ internal static unsafe class Lz4Decoder
             else
             {
                 Bounds.Within(op, (nint)length, destination, oend);
-                Bounds.Within(match, (nint)length, destination, oend);
+                Bounds.Within(match, (nint)length, lowLimit, oend);
                 while (op < end)
                 {
                     *op++ = *match++;
@@ -323,6 +395,45 @@ internal static unsafe class Lz4Decoder
 
             op = end;
         }
+    }
+
+    /// <summary>
+    /// A match of <paramref name="length"/> bytes at <paramref name="offset"/> that starts in the external
+    /// history, before <paramref name="lowLimit"/>, and may run on into the prefix and the output:
+    /// <c>LZ4_copyExtDictMatch</c>. Exact, no byte written past the match; the caller checked that the
+    /// match fits and starts within the history.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte* CopyFromExternal(byte* op, nuint offset, nuint length, byte* lowLimit, byte* extEnd)
+    {
+        // The match's distance into the external history, back from its end.
+        nuint inExternal = offset - (nuint)(op - lowLimit);
+        byte* from = extEnd - inExternal;
+        if (length <= inExternal)
+        {
+            Buffer.MemoryCopy(from, op, length, length);
+            return op + length;
+        }
+
+        Buffer.MemoryCopy(from, op, inExternal, inExternal);
+        op += inExternal;
+        length -= inExternal;
+
+        // The rest from the prefix's start, which the copy may overtake: then a byte at a time.
+        byte* match = lowLimit;
+        if (length <= (nuint)(op - match))
+        {
+            Buffer.MemoryCopy(match, op, length, length);
+            return op + length;
+        }
+
+        byte* end = op + length;
+        while (op < end)
+        {
+            *op++ = *match++;
+        }
+
+        return op;
     }
 
     /// <summary>

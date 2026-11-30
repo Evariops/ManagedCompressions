@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -78,6 +79,260 @@ internal static unsafe class NativeLz4
         fixed (byte* dst = destination)
         {
             return DecompressSafeFn(src == null ? &dummy : src, dst == null ? &dummy : dst, block.Length, destination.Length);
+        }
+    }
+
+    /// <summary><c>LZ4F_frameInfo_t</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FrameInfo
+    {
+        public int BlockSizeId;
+        public int BlockMode;
+        public int ContentChecksumFlag;
+        public int FrameType;
+        public ulong ContentSize;
+        public uint DictId;
+        public int BlockChecksumFlag;
+    }
+
+    /// <summary><c>LZ4F_preferences_t</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Preferences
+    {
+        public FrameInfo FrameInfo;
+        public int CompressionLevel;
+        public uint AutoFlush;
+        public uint FavorDecSpeed;
+        public uint NbWorkers;
+        public uint Reserved1;
+        public uint Reserved0;
+    }
+
+    /// <summary><c>LZ4F_compressOptions_t</c>, <c>LZ4F_decompressOptions_t</c>: four words.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Options
+    {
+        public uint Stable;
+        public uint Second;
+        public uint Reserved1;
+        public uint Reserved0;
+    }
+
+    /// <summary><c>LZ4F_VERSION</c>.</summary>
+    private const uint FrameVersion = 100;
+
+    private static readonly delegate* unmanaged<nuint, uint> IsErrorFn = (delegate* unmanaged<nuint, uint>)Export("LZ4F_isError");
+    private static readonly delegate* unmanaged<nuint, int> GetErrorCodeFn = (delegate* unmanaged<nuint, int>)Export("LZ4F_getErrorCode");
+    private static readonly delegate* unmanaged<nuint, Preferences*, nuint> CompressFrameBoundFn = (delegate* unmanaged<nuint, Preferences*, nuint>)Export("LZ4F_compressFrameBound");
+    private static readonly delegate* unmanaged<byte*, nuint, byte*, nuint, Preferences*, nuint> CompressFrameFn =
+        (delegate* unmanaged<byte*, nuint, byte*, nuint, Preferences*, nuint>)Export("LZ4F_compressFrame");
+    private static readonly delegate* unmanaged<nint*, uint, nuint> CreateCompressionContextFn = (delegate* unmanaged<nint*, uint, nuint>)Export("LZ4F_createCompressionContext");
+    private static readonly delegate* unmanaged<nint, nuint> FreeCompressionContextFn = (delegate* unmanaged<nint, nuint>)Export("LZ4F_freeCompressionContext");
+    private static readonly delegate* unmanaged<nint, byte*, nuint, Preferences*, nuint> CompressBeginFn =
+        (delegate* unmanaged<nint, byte*, nuint, Preferences*, nuint>)Export("LZ4F_compressBegin");
+    private static readonly delegate* unmanaged<nint, byte*, nuint, byte*, nuint, Preferences*, nuint> CompressBeginUsingDictFn =
+        (delegate* unmanaged<nint, byte*, nuint, byte*, nuint, Preferences*, nuint>)Export("LZ4F_compressBegin_usingDict");
+    private static readonly delegate* unmanaged<nuint, Preferences*, nuint> CompressBoundFn2 = (delegate* unmanaged<nuint, Preferences*, nuint>)Export("LZ4F_compressBound");
+    private static readonly delegate* unmanaged<nint, byte*, nuint, byte*, nuint, Options*, nuint> CompressUpdateFn =
+        (delegate* unmanaged<nint, byte*, nuint, byte*, nuint, Options*, nuint>)Export("LZ4F_compressUpdate");
+    private static readonly delegate* unmanaged<nint, byte*, nuint, Options*, nuint> FlushFn =
+        (delegate* unmanaged<nint, byte*, nuint, Options*, nuint>)Export("LZ4F_flush");
+    private static readonly delegate* unmanaged<nint, byte*, nuint, Options*, nuint> CompressEndFn =
+        (delegate* unmanaged<nint, byte*, nuint, Options*, nuint>)Export("LZ4F_compressEnd");
+    private static readonly delegate* unmanaged<nint*, uint, nuint> CreateDecompressionContextFn = (delegate* unmanaged<nint*, uint, nuint>)Export("LZ4F_createDecompressionContext");
+    private static readonly delegate* unmanaged<nint, nuint> FreeDecompressionContextFn = (delegate* unmanaged<nint, nuint>)Export("LZ4F_freeDecompressionContext");
+    private static readonly delegate* unmanaged<nint, byte*, nuint*, byte*, nuint*, byte*, nuint, Options*, nuint> DecompressUsingDictFn =
+        (delegate* unmanaged<nint, byte*, nuint*, byte*, nuint*, byte*, nuint, Options*, nuint>)Export("LZ4F_decompress_usingDict");
+
+    /// <summary>The <c>LZ4F_errorCodes</c> of a result, or 0 when it is not an error.</summary>
+    public static int FrameError(nuint result) => IsErrorFn(result) != 0 ? GetErrorCodeFn(result) : 0;
+
+    /// <summary><c>LZ4F_compressFrameBound</c>.</summary>
+    public static long CompressFrameBound(long length, Preferences preferences) => (long)CompressFrameBoundFn((nuint)length, &preferences);
+
+    /// <summary><c>LZ4F_compressBound</c>.</summary>
+    public static long FrameCompressBound(long length, Preferences preferences) => (long)CompressBoundFn2((nuint)length, &preferences);
+
+    /// <summary><c>LZ4F_compressFrame</c>: the frame, or an exception when lz4 refuses.</summary>
+    public static byte[] CompressFrame(ReadOnlySpan<byte> data, Preferences preferences)
+    {
+        byte[] frame = new byte[CompressFrameBound(data.Length, preferences)];
+        byte[] source = data.ToArray();
+        nuint size;
+        fixed (byte* src = &MemoryMarshal.GetArrayDataReference(source))
+        fixed (byte* dst = frame)
+        {
+            size = CompressFrameFn(dst, (nuint)frame.Length, src, (nuint)source.Length, &preferences);
+        }
+
+        return FrameError(size) != 0
+            ? throw new InvalidOperationException($"LZ4F_compressFrame: error {FrameError(size)}")
+            : frame.AsSpan(0, (int)size).ToArray();
+    }
+
+    /// <summary>What a frame encoder is asked, call after call.</summary>
+    public enum FrameStep
+    {
+        Update,
+        Flush,
+    }
+
+    /// <summary>
+    /// <c>LZ4F_compressBegin</c> (or <c>_usingDict</c>), then for each step an
+    /// <c>LZ4F_compressUpdate</c> of that many bytes or an <c>LZ4F_flush</c>, then <c>LZ4F_compressEnd</c>:
+    /// the frame, each call given the room its bound asks for.
+    /// </summary>
+    public static byte[] CompressStream(ReadOnlySpan<byte> data, Preferences preferences, (FrameStep Step, int Length)[] steps, byte[]? dictionary = null)
+    {
+        nint context;
+        if (FrameError(CreateCompressionContextFn(&context, FrameVersion)) != 0)
+        {
+            throw new InvalidOperationException("LZ4F_createCompressionContext");
+        }
+
+        try
+        {
+            var frame = new List<byte>();
+            Preferences begin = preferences;
+
+            // A content size asked for is the data's, which lz4 checks at the end.
+            if (begin.FrameInfo.ContentSize != 0)
+            {
+                begin.FrameInfo.ContentSize = (ulong)data.Length;
+            }
+            byte[] buffer = new byte[1 << 16];
+            byte[] source = data.ToArray();
+
+            void Append(nuint result, string call)
+            {
+                if (FrameError(result) != 0)
+                {
+                    throw new InvalidOperationException($"{call}: error {FrameError(result)}");
+                }
+
+                frame.AddRange(buffer.AsSpan(0, (int)result));
+            }
+
+            void Room(long length)
+            {
+                long bound = FrameCompressBound(length, preferences) + 32;
+                if (buffer.Length < bound)
+                {
+                    buffer = new byte[bound];
+                }
+            }
+
+            Room(0);
+            fixed (byte* dst = buffer)
+            fixed (byte* dict = dictionary)
+            {
+                Append(
+                    dictionary is null
+                        ? CompressBeginFn(context, dst, (nuint)buffer.Length, &begin)
+                        : CompressBeginUsingDictFn(context, dst, (nuint)buffer.Length, dict, (nuint)dictionary.Length, &begin),
+                    "LZ4F_compressBegin");
+            }
+
+            int position = 0;
+            Options options = default;
+            foreach ((FrameStep step, int length) in steps)
+            {
+                if (step == FrameStep.Flush)
+                {
+                    Room(0);
+                    fixed (byte* dst = buffer)
+                    {
+                        Append(FlushFn(context, dst, (nuint)buffer.Length, &options), "LZ4F_flush");
+                    }
+
+                    continue;
+                }
+
+                int take = Math.Min(length, source.Length - position);
+                Room(take);
+                fixed (byte* dst = buffer)
+                fixed (byte* src = &MemoryMarshal.GetArrayDataReference(source))
+                {
+                    Append(CompressUpdateFn(context, dst, (nuint)buffer.Length, src + position, (nuint)take, &options), "LZ4F_compressUpdate");
+                }
+
+                position += take;
+            }
+
+            if (position != source.Length)
+            {
+                throw new ArgumentException("the steps do not cover the data");
+            }
+
+            Room(0);
+            fixed (byte* dst = buffer)
+            {
+                Append(CompressEndFn(context, dst, (nuint)buffer.Length, &options), "LZ4F_compressEnd");
+            }
+
+            return [.. frame];
+        }
+        finally
+        {
+            FreeCompressionContextFn(context);
+        }
+    }
+
+    /// <summary>What <c>LZ4F_decompress</c> made of a stream.</summary>
+    public readonly record struct FrameResult(int Error, byte[] Content, int Consumed, bool Ended);
+
+    /// <summary>
+    /// <c>LZ4F_decompress_usingDict</c> on <paramref name="stream"/>, fed <paramref name="chunk"/> bytes
+    /// at a time into outputs of <paramref name="room"/> bytes, until the first frame ends, an error,
+    /// or the input runs out: lz4's verdict on the frame.
+    /// </summary>
+    public static FrameResult DecompressFrame(ReadOnlySpan<byte> stream, byte[]? dictionary = null, int chunk = int.MaxValue, int room = 1 << 23, bool skipChecksums = false)
+    {
+        nint context;
+        if (FrameError(CreateDecompressionContextFn(&context, FrameVersion)) != 0)
+        {
+            throw new InvalidOperationException("LZ4F_createDecompressionContext");
+        }
+
+        try
+        {
+            var content = new List<byte>();
+            byte[] input = stream.ToArray();
+            byte[] output = new byte[room];
+            Options options = new() { Second = skipChecksums ? 1u : 0u };
+            int position = 0;
+            fixed (byte* src = &MemoryMarshal.GetArrayDataReference(input))
+            fixed (byte* dst = output)
+            fixed (byte* dict = dictionary)
+            {
+                while (true)
+                {
+                    nuint srcSize = (nuint)Math.Min(chunk, input.Length - position);
+                    nuint dstSize = (nuint)output.Length;
+                    nuint result = DecompressUsingDictFn(context, dst, &dstSize, src + position, &srcSize, dict, dictionary is null ? 0 : (nuint)dictionary.Length, &options);
+                    position += (int)srcSize;
+                    content.AddRange(output.AsSpan(0, (int)dstSize));
+                    int error = FrameError(result);
+                    if (error != 0)
+                    {
+                        return new FrameResult(error, [.. content], position, false);
+                    }
+
+                    if (result == 0)
+                    {
+                        return new FrameResult(0, [.. content], position, true);
+                    }
+
+                    if (srcSize == 0 && dstSize == 0 && position == input.Length)
+                    {
+                        return new FrameResult(0, [.. content], position, false);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            FreeDecompressionContextFn(context);
         }
     }
 

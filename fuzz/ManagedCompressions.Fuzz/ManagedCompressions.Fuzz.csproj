@@ -27,6 +27,7 @@
     <Compile Include="../../tests/ManagedCompressions.Zstd.Tests/Support/DataKinds.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Brotli.Tests/Support/NativeBrotli.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Lz4.Tests/Support/NativeLz4.cs" LinkBase="Shared" />
+    <Compile Include="../../tests/ManagedCompressions.Lz4.Tests/Support/Lz4Scan.cs" LinkBase="Shared" />
   </ItemGroup>
 
 </Project>
