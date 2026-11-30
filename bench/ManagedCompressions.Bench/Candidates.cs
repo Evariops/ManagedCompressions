@@ -144,7 +144,7 @@ internal static unsafe class Candidates
     }
 
     /// <summary>
-    /// lz4 1.10.0 as NativeCompressions ships it, the block format, its state allocated once: level 1
+    /// lz4 1.11.1 as NativeCompressions ships it, the block format, its state allocated once: level 1
     /// is <c>LZ4_compress_fast</c> at acceleration 1 (<c>LZ4_compress_default</c>), a level below 1
     /// <c>LZ4_compress_fast</c> at acceleration 1 - level (lz4frame's convention), levels 2 to 12
     /// <c>LZ4_compress_HC</c>.
