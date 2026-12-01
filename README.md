@@ -257,35 +257,39 @@ has a smaller fixed cost per frame.
 | Decompression | | 1 | 2 | 3 | 6 | 9 | 12 |
 |:--|:--|--:|--:|--:|--:|--:|--:|
 | silesia.tar, one block | arm64 | 1.03× | 1.04× | 1.03× | 1.04× | 1.04× | 1.03× |
-|  | x64 | 1.02× | 1.02× | 1.02× | 1.02× | 1.02× | 1.01× |
+|  | x64 | 0.98× | 0.98× | 0.97× | 0.96× | 0.96× | 0.96× |
 | silesia.tar, 64 KiB pages | arm64 | 1.04× | 1.03× | 1.02× | 1.02× | 1.02× | 1.02× |
-|  | x64 | 0.90× | 0.89× | 0.88× | 0.86× | 0.87× | 0.88× |
+|  | x64 | 0.98× | 0.98× | 0.96× | 0.96× | 0.95× | 0.95× |
 | JSON records | arm64 | **1.10×** | **1.11×** | **1.10×** | **1.10×** | **1.10×** | 1.08× |
-|  | x64 | 1.07× | 1.05× | 1.04× | 1.04× | 1.04× | 1.05× |
+|  | x64 | 1.02× | 1.05× | 1.04× | 1.00× | 0.99× | 1.05× |
 
 | Compression | | 1 | 2 | 3 | 6 | 9 | 12 |
 |:--|:--|--:|--:|--:|--:|--:|--:|
 | silesia.tar, one block | arm64 | 0.96× | 0.92× | 1.00× | 0.93× | 0.88× | 1.00× |
-|  | x64 | 0.97× | 0.99× | 0.96× | 0.96× | 0.95× | 0.93× |
+|  | x64 | 0.91× | 0.91× | 0.99× | 0.97× | 0.98× | 0.97× |
 | silesia.tar, 64 KiB pages | arm64 | 0.95× | 0.92× | 0.95× | 0.92× | 0.87× | 0.86× |
-|  | x64 | 0.94× | 1.02× | 0.97× | 0.96× | 0.92× | 0.93× |
+|  | x64 | 0.94× | 0.93× | 0.99× | 0.98× | 0.95× | 0.96× |
 | JSON records | arm64 | **1.24×** | **5.66×** | **3.87×** | **3.88×** | **3.38×** | **1.51×** |
-|  | x64 | **1.16×** | **3.42×** | **2.20×** | **2.20×** | **1.73×** | 1.05× |
+|  | x64 | **1.17×** | 0.93× | 0.94× | 0.98× | 0.89× | 0.89× |
 
-lz4 clears its whole state before every block: 16 KiB for levels 1 and below, 256 KiB for levels 2 to 12.
-The managed compressor keeps its state from one block to the next, and numbers each block's positions
-past the last block's, so that whatever earlier blocks left reads exactly as a cleared entry. The bytes
-are unchanged, and small blocks skip that cost. At levels 1 and below it still clears its table for
-blocks of 1 KiB and more: there, a table just cleared, all in the cache, saves more than its clearing
-costs. The gain is smaller on x64, where native lz4 compresses these records up to 1.7× as fast as on
-arm64, and the managed code at 0.72 to 1.05 times its arm64 speed.
-On large blocks the high-compression levels are slower, by up to 14 % on arm64 and 8 % on x64: their
-search through the hash chains is bound by memory latency.
+The x64 rows are against lz4 1.11.1 (NativeCompressions.LZ4 1.3.4), the version the compressors write
+the bytes of, its high-compression levels on a state kept from block to block (`LZ4_resetStreamHC_fast`,
+then `LZ4_compress_HC_continue`), as the managed compressor keeps its tables. The arm64 rows are earlier
+measurements against lz4 1.10.0 through `LZ4_compress_HC_extStateHC`, which clears 256 KiB of tables
+before every block: on the JSON records at levels 2 to 12, that clearing is most of what they show, and
+they await a new run.
 
-On x64, the decompression of the 64 KiB pages depends on the process. A process that decodes only the
-pages, or that ran levels 1, 3 and 9 alone before them, runs at the native speed (0.98× to 1.01×); three
-of the four that ran every level of silesia.tar whole first, as the table does, ran 10 to 14 % slower,
-and the table shows one of those
+The fast levels clear 16 KiB before every block in lz4 (`LZ4_compress_default`). The managed compressor
+keeps that table from one block to the next for blocks under 1 KiB, and numbers each block's positions past
+the last block's, so that whatever earlier blocks left reads exactly as a cleared entry: the bytes are
+unchanged, and small blocks skip that cost (level 1 on the JSON records). From 1 KiB on it clears the table
+too: a table just cleared, all in the cache, then saves more than its clearing costs.
+
+On large blocks the compressors run at 0.91× to 0.99× of lz4 1.11.1 on x64, levels 1 and 2 the furthest
+behind. Level 9 on the JSON records depends on the process on x64: 0.88× to 0.92× in the processes the
+table takes the median of, 0.59× to 0.73× in others, the JIT compiling the hash chains differently from one
+process to the next. Earlier runs also saw the decompression of the 64 KiB pages depend on the process
+(0.86× to 1.01×); this one decoded them at 0.95× to 0.98×
 ([`bench/results/x64/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/levels.md)).
 
 ### Brotli
@@ -414,7 +418,8 @@ What checks them, on every pull request:
   The arm64 machine has yet to measure it.
 - **Native side:** NativeCompressions.Zstandard 1.3.0 and NativeCompressions.LZ4 1.2.0, which ship zstd
   1.5.7 and lz4 1.10.0 built at `-O3`: the same libraries as NativeCompressions 1.1.0, which the arm64
-  figures were measured with. On
+  figures were measured with. LZ4's x64 figures were measured again against NativeCompressions.LZ4 1.3.4,
+  which ships lz4 1.11.1. On
   arm64, its libzstd decompresses at the speed of the one .NET ships. A libzstd built from source with
   Apple clang 21 decompresses some 20 % faster: against that one, Zstandard decompression is 1.11–1.21×
   as fast, as [`src/ManagedCompressions.Zstd/README.md`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Zstd/README.md#performance)
