@@ -409,7 +409,9 @@ public sealed unsafe class LzmaDecoder
 
     /// <summary>
     /// Makes room in the window past the decoding position, once all the content has gone out: grows it
-    /// up to its limit, then moves the dictionary to its start.
+    /// up to its limit, then moves the dictionary to its start. While the dictionary to keep is a quarter
+    /// of the window at most, it is moved rather than the window grown, the room then three quarters of
+    /// the window at least: a small file never needs more than the first window.
     /// </summary>
     private void EnsureRoom()
     {
@@ -421,7 +423,8 @@ public sealed unsafe class LzmaDecoder
 
         int keep = (int)Math.Min(Math.Min(_sinceReset, _dictionarySize), _pos);
         long required = keep + wanted;
-        if (_window.Length < required || (_pos + wanted > _window.Length && _window.Length < _windowLimit))
+        bool moveOnly = _window.Length >= Room && keep <= _window.Length / 4;
+        if (!moveOnly && (_window.Length < required || (_pos + wanted > _window.Length && _window.Length < _windowLimit)))
         {
             long size = Math.Max(required, Math.Min(_windowLimit, Math.Max((long)_window.Length * 2, 1 << 16)));
             byte[] window = GC.AllocateUninitializedArray<byte>((int)size, pinned: true);

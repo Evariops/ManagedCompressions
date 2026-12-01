@@ -44,6 +44,9 @@ public sealed class XzStream : Stream
     /// <summary>The output handed to the underlying stream at a time.</summary>
     private const int OutputSize = 64 * 1024;
 
+    /// <summary>The content <see cref="CopyTo(Stream, int)"/> decodes at a time: half an LZMA2 chunk's most.</summary>
+    private const int CopySize = 1 << 20;
+
     private readonly XzDecoder? _decoder;
     private readonly XzEncoder? _encoder;
     private readonly bool _leaveOpen;
@@ -259,6 +262,89 @@ public sealed class XzStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <exception cref="InvalidDataException">The data is not valid <c>.xz</c>, or ends inside a stream.</exception>
+    public override int ReadByte()
+    {
+        Span<byte> one = stackalloc byte[1];
+        return Read(one) == 0 ? -1 : one[0];
+    }
+
+    /// <summary>Decompresses the rest of the data into <paramref name="destination"/>, a megabyte of content at a time.</summary>
+    /// <exception cref="InvalidDataException">The data is not valid <c>.xz</c>, or ends inside a stream.</exception>
+    public override void CopyTo(Stream destination, int bufferSize)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        EnsureNoAsync();
+        Stream stream = EnsureOpen();
+        XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        try
+        {
+            while (true)
+            {
+                if (_inputStart == _inputEnd && !_ended)
+                {
+                    _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                    Filled(stream.Read(_buffer, 0, InputSize));
+                }
+
+                if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
+                {
+                    if (written == 0)
+                    {
+                        return;
+                    }
+
+                    destination.Write(content, 0, written);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(content);
+        }
+    }
+
+    /// <inheritdoc cref="CopyTo(Stream, int)"/>
+    public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        Stream stream = EnsureOpen();
+        XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        BeginAsync();
+        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        try
+        {
+            while (true)
+            {
+                if (_inputStart == _inputEnd && !_ended)
+                {
+                    _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                    Filled(await stream.ReadAsync(_buffer.AsMemory(0, InputSize), cancellationToken).ConfigureAwait(false));
+                }
+
+                if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
+                {
+                    if (written == 0)
+                    {
+                        return;
+                    }
+
+                    await destination.WriteAsync(content.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(content);
+            Volatile.Write(ref _asyncOperation, 0);
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void WriteByte(byte value) => Write([value]);
+
+    /// <inheritdoc/>
     public override void Write(byte[] buffer, int offset, int count)
     {
         ValidateBufferArguments(buffer, offset, count);
@@ -276,7 +362,10 @@ public sealed class XzStream : Stream
         {
             encoder.Compress(buffer, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
             buffer = buffer[consumed..];
-            stream.Write(_buffer, 0, written);
+            if (written > 0)
+            {
+                stream.Write(_buffer, 0, written);
+            }
         }
     }
 
@@ -300,7 +389,10 @@ public sealed class XzStream : Stream
             {
                 encoder.Compress(buffer.Span, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
                 buffer = buffer[consumed..];
-                await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                if (written > 0)
+                {
+                    await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                }
             }
         }
         finally
@@ -323,7 +415,10 @@ public sealed class XzStream : Stream
         do
         {
             status = _encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
-            _stream.Write(_buffer, 0, written);
+            if (written > 0)
+            {
+                _stream.Write(_buffer, 0, written);
+            }
         }
         while (status == OperationStatus.DestinationTooSmall);
 
@@ -346,7 +441,10 @@ public sealed class XzStream : Stream
             do
             {
                 status = _encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
-                await _stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                if (written > 0)
+                {
+                    await _stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                }
             }
             while (status == OperationStatus.DestinationTooSmall);
 
@@ -373,7 +471,10 @@ public sealed class XzStream : Stream
                     do
                     {
                         status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
-                        _stream.Write(_buffer, 0, written);
+                        if (written > 0)
+                        {
+                            _stream.Write(_buffer, 0, written);
+                        }
                     }
                     while (status == OperationStatus.DestinationTooSmall);
                 }
@@ -409,7 +510,10 @@ public sealed class XzStream : Stream
                 do
                 {
                     status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
-                    await _stream.WriteAsync(_buffer.AsMemory(0, written)).ConfigureAwait(false);
+                    if (written > 0)
+                    {
+                        await _stream.WriteAsync(_buffer.AsMemory(0, written)).ConfigureAwait(false);
+                    }
                 }
                 while (status == OperationStatus.DestinationTooSmall);
             }

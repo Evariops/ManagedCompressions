@@ -548,13 +548,14 @@ internal sealed class FilterPipeline
     /// <summary>Room past a piece for the bytes a branch filter holds back: IA-64's bundles are 16 bytes.</summary>
     private const int Room = PieceSize + 64;
 
-    private readonly byte[][] _buffers = [new byte[Room], new byte[Room], new byte[Room]];
+    /// <summary>Each stage's buffer, allocated the first time a block has that many filters.</summary>
+    private readonly byte[]?[] _buffers = new byte[3][];
     private readonly int[] _carry = new int[3];
     private readonly int[] _done = new int[3];
     private readonly int[] _total = new int[3];
     private readonly BranchFilter[] _branch = new BranchFilter[3];
     private readonly ulong[] _ids = new ulong[3];
-    private readonly DeltaState[] _delta = [new(), new(), new()];
+    private readonly DeltaState?[] _delta = new DeltaState[3];
     private int _count;
 
     /// <summary>The output not taken yet, in the last stage's buffer.</summary>
@@ -571,9 +572,10 @@ internal sealed class FilterPipeline
             int i = block.FilterCount - 2 - s;
             _ids[s] = block.Ids[i];
             _carry[s] = 0;
+            _buffers[s] ??= new byte[Room];
             if (block.Ids[i] == FilterId.Delta)
             {
-                _delta[s].Start((int)block.Values[i]);
+                (_delta[s] ??= new DeltaState()).Start((int)block.Values[i]);
             }
             else
             {
@@ -594,9 +596,10 @@ internal sealed class FilterPipeline
         {
             _ids[s] = filters[s].Id;
             _carry[s] = 0;
+            _buffers[s] ??= new byte[Room];
             if (filters[s].Id == FilterId.Delta)
             {
-                _delta[s].Start((int)filters[s].Value);
+                (_delta[s] ??= new DeltaState()).Start((int)filters[s].Value);
             }
             else
             {
@@ -628,7 +631,7 @@ internal sealed class FilterPipeline
         ReadOnlySpan<byte> input = piece;
         for (int s = 0; s < _count; s++)
         {
-            byte[] buffer = _buffers[s];
+            byte[] buffer = _buffers[s]!;
             int carry = _carry[s];
             input.CopyTo(buffer.AsSpan(carry));
             int total = carry + input.Length;
@@ -637,11 +640,11 @@ internal sealed class FilterPipeline
             {
                 if (_encode)
                 {
-                    _delta[s].Encode(buffer.AsSpan(carry, input.Length));
+                    _delta[s]!.Encode(buffer.AsSpan(carry, input.Length));
                 }
                 else
                 {
-                    _delta[s].Decode(buffer.AsSpan(carry, input.Length));
+                    _delta[s]!.Decode(buffer.AsSpan(carry, input.Length));
                 }
 
                 done = total;
@@ -665,12 +668,12 @@ internal sealed class FilterPipeline
         for (int s = 0; s < _count - 1; s++)
         {
             int held = _total[s] - _done[s];
-            _buffers[s].AsSpan(_done[s], held).CopyTo(_buffers[s]);
+            _buffers[s]!.AsSpan(_done[s], held).CopyTo(_buffers[s]!);
             _carry[s] = held;
         }
 
         int last = _count - 1;
-        _out = _buffers[last];
+        _out = _buffers[last]!;
         _outStart = 0;
         _outEnd = _done[last];
         _carry[last] = 0;
@@ -691,7 +694,7 @@ internal sealed class FilterPipeline
         int last = _count - 1;
         if (_heldLast > 0)
         {
-            _buffers[last].AsSpan(_outEnd, _heldLast).CopyTo(_buffers[last]);
+            _buffers[last]!.AsSpan(_outEnd, _heldLast).CopyTo(_buffers[last]!);
         }
 
         _carry[last] = _heldLast;
