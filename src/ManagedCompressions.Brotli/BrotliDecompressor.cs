@@ -32,10 +32,10 @@ namespace ManagedCompressions.Brotli;
 public sealed unsafe partial class BrotliDecompressor
 {
     /// <summary>Creates a decoder.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public BrotliDecompressor()
     {
-        LittleEndian.Require();
+        Platform.Require();
         AllocateHeaderTables();
     }
 

@@ -57,11 +57,11 @@ public sealed class LzmaRawEncoder
     /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException">The options set <c>lc + lp</c> over 4.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="format"/> is not a format.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public LzmaRawEncoder(LzmaRawFormat format, LzmaOptions options, bool endMarker = true)
     {
         ArgumentNullException.ThrowIfNull(options);
-        LittleEndian.Require();
+        Platform.Require();
         _options = options.ToEncoderOptions();
         _format = format;
         _endMarker = endMarker;
@@ -198,7 +198,7 @@ public sealed class LzmaRawDecoder
     /// <param name="options">The largest dictionary allowed, <see cref="XzDecompressionOptions.MaxDictionarySize"/>; the rest is not read.</param>
     /// <exception cref="ArgumentException">The properties are not those of the format, or LZMA2 is given a size.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="format"/> is not a format, or <paramref name="uncompressedSize"/> is under -1.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public LzmaRawDecoder(LzmaRawFormat format, ReadOnlySpan<byte> properties, long uncompressedSize = -1, XzDecompressionOptions? options = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(uncompressedSize, -1);

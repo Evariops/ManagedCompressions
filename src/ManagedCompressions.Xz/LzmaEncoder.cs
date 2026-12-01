@@ -33,7 +33,7 @@ public sealed class LzmaEncoder : IPooledCodec
 
     /// <summary>Creates an encoder at <paramref name="preset"/>, 0 to 9.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="preset"/> is not 0 to 9.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public LzmaEncoder(int preset = 6)
         : this(LzmaOptions.FromPreset(preset))
     {
@@ -42,11 +42,11 @@ public sealed class LzmaEncoder : IPooledCodec
     /// <summary>Creates an encoder with <paramref name="options"/>, which are read once, here.</summary>
     /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException">The options set <c>lc + lp</c> over 4.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public LzmaEncoder(LzmaOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        LittleEndian.Require();
+        Platform.Require();
         _options = options.ToEncoderOptions();
         WriteHeader(_header, _options);
         Reset();

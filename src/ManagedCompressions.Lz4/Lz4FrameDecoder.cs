@@ -120,18 +120,18 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     private ulong _delivered;
 
     /// <summary>Creates a decoder without a dictionary, which checks every checksum and refuses legacy frames.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public Lz4FrameDecoder()
         : this(new Lz4FrameDecompressionOptions())
     {
     }
 
     /// <summary>Creates a decoder with <paramref name="options"/>, read once: later changes to them do not reach it.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public Lz4FrameDecoder(Lz4FrameDecompressionOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        LittleEndian.Require();
+        Platform.Require();
         _verifyBlockChecksums = options.VerifyBlockChecksums;
         _verifyContentChecksum = options.VerifyContentChecksum;
         _legacyFrames = options.LegacyFrames;

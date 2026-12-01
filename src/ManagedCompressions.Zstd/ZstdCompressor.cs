@@ -60,10 +60,10 @@ public sealed unsafe partial class ZstdCompressor
     /// <summary>Creates a compressor at <paramref name="level"/>.</summary>
     /// <param name="level">From <see cref="MinLevel"/> to <see cref="MaxLevel"/>; 0 is the <see cref="DefaultLevel"/>.</param>
     /// <exception cref="ArgumentOutOfRangeException">The level is out of range.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public ZstdCompressor(int level)
     {
-        LittleEndian.Require();
+        Platform.Require();
         ArgumentOutOfRangeException.ThrowIfLessThan(level, MinLevel);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(level, MaxLevel);
         Level = level == 0 ? DefaultLevel : level;
@@ -129,7 +129,7 @@ public sealed unsafe partial class ZstdCompressor
     /// <exception cref="ArgumentException">Experimental features asked for with a dictionary.</exception>
     /// <exception cref="ArgumentOutOfRangeException">An experimental feature is unknown.</exception>
     /// <exception cref="System.IO.InvalidDataException">A zstd-format dictionary whose tables are invalid.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public ZstdCompressor(ZstdCompressionOptions options)
         : this((options ?? throw new ArgumentNullException(nameof(options))).PreparedDictionary?.Level ?? options.Level, options.Experimental)
     {

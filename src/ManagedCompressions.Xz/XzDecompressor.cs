@@ -39,14 +39,14 @@ public sealed partial class XzDecompressor
     private readonly bool _rejectUnsupportedChecks;
 
     /// <summary>Creates a decompressor that verifies every check it knows.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public XzDecompressor()
         : this(null)
     {
     }
 
     /// <summary>Creates a decompressor with <paramref name="options"/>, which are read once, here.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public XzDecompressor(XzDecompressionOptions? options)
         : this(options?.IgnoreChecks ?? false, options?.RejectUnsupportedChecks ?? false)
     {
@@ -54,7 +54,7 @@ public sealed partial class XzDecompressor
 
     internal XzDecompressor(bool ignoreChecks, bool rejectUnsupportedChecks)
     {
-        LittleEndian.Require();
+        Platform.Require();
         _indexDecoder = new IndexDecoder(_index);
         _ignoreChecks = ignoreChecks;
         _rejectUnsupportedChecks = rejectUnsupportedChecks;

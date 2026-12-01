@@ -121,7 +121,7 @@ public sealed unsafe class ZstdEncoder
     /// <exception cref="ArgumentException">Experimental features asked for with a dictionary.</exception>
     /// <exception cref="ArgumentOutOfRangeException">An experimental feature is unknown.</exception>
     /// <exception cref="System.IO.InvalidDataException">A zstd-format dictionary whose tables are invalid.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public ZstdEncoder(ZstdCompressionOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);

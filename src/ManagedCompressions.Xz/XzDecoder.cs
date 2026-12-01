@@ -227,17 +227,17 @@ public sealed unsafe class XzDecoder : IPooledCodec
     private bool HasJobs => _jobs.Count > 0 || _handing is not null || _replay is not null || _gathering is not null;
 
     /// <summary>Creates a decoder for dictionaries of up to <see cref="XzDecompressionOptions.DefaultMaxDictionarySize"/>.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public XzDecoder()
         : this(null)
     {
     }
 
     /// <summary>Creates a decoder with <paramref name="options"/>, which are read once, here.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public XzDecoder(XzDecompressionOptions? options)
     {
-        LittleEndian.Require();
+        Platform.Require();
         _indexDecoder = new IndexDecoder(_index);
         _maxDictionarySize = options?.MaxDictionarySize ?? XzDecompressionOptions.DefaultMaxDictionarySize;
         _ignoreChecks = options?.IgnoreChecks ?? false;

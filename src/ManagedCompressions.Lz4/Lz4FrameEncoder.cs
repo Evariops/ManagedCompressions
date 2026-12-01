@@ -47,18 +47,18 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     private int _outEnd;
 
     /// <summary>Creates an encoder at <paramref name="level"/>, lz4frame's other preferences at their defaults.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public Lz4FrameEncoder(int level = 0)
         : this(new Lz4FrameCompressionOptions { Level = level })
     {
     }
 
     /// <summary>Creates an encoder with <paramref name="options"/>, read once: later changes to them do not reach it.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public Lz4FrameEncoder(Lz4FrameCompressionOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        LittleEndian.Require();
+        Platform.Require();
         _options = options.Clone();
         _dictionary = options.Dictionary.ToArray();
         _options.Dictionary = default;
