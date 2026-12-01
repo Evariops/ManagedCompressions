@@ -133,6 +133,34 @@ internal static unsafe class NativeLzma
         public uint StartOffset;
     }
 
+    /// <summary><c>lzma_mt</c>: the multithreaded encoder's options.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Mt
+    {
+        public uint Flags;
+        public uint Threads;
+        public ulong BlockSize;
+        public uint Timeout;
+        public uint Preset;
+        public Filter* Filters;
+        public Check Check;
+        private int _reservedEnum1;
+        private int _reservedEnum2;
+        private int _reservedEnum3;
+        private uint _reservedInt1;
+        private uint _reservedInt2;
+        private uint _reservedInt3;
+        private uint _reservedInt4;
+        public ulong MemlimitThreading;
+        public ulong MemlimitStop;
+        private ulong _reservedInt7;
+        private ulong _reservedInt8;
+        private nint _reservedPtr1;
+        private nint _reservedPtr2;
+        private nint _reservedPtr3;
+        private nint _reservedPtr4;
+    }
+
     /// <summary><c>lzma_stream</c>; <c>LZMA_STREAM_INIT</c> is all zeros.</summary>
     [StructLayout(LayoutKind.Sequential)]
     public struct Stream
@@ -180,6 +208,7 @@ internal static unsafe class NativeLzma
     private static readonly delegate* unmanaged<Stream*, ulong, uint, Ret> StreamDecoderFn = (delegate* unmanaged<Stream*, ulong, uint, Ret>)Export("lzma_stream_decoder");
     private static readonly delegate* unmanaged<Stream*, Filter*, Ret> RawDecoderFn = (delegate* unmanaged<Stream*, Filter*, Ret>)Export("lzma_raw_decoder");
     private static readonly delegate* unmanaged<Stream*, Filter*, Check, Ret> StreamEncoderFn = (delegate* unmanaged<Stream*, Filter*, Check, Ret>)Export("lzma_stream_encoder");
+    private static readonly delegate* unmanaged<Stream*, Mt*, Ret> StreamEncoderMtFn = (delegate* unmanaged<Stream*, Mt*, Ret>)Export("lzma_stream_encoder_mt");
     private static readonly delegate* unmanaged<Stream*, Action, Ret> CodeFn = (delegate* unmanaged<Stream*, Action, Ret>)Export("lzma_code");
     private static readonly delegate* unmanaged<Stream*, void> EndFn = (delegate* unmanaged<Stream*, void>)Export("lzma_end");
 
@@ -329,7 +358,22 @@ internal static unsafe class NativeLzma
     /// lengths <paramref name="steps"/> lists (the rest at once after them), each followed by
     /// <paramref name="between"/>, then <see cref="Action.Finish"/>.
     /// </summary>
-    public static byte[] StreamEncodeInSteps(ReadOnlySpan<byte> data, OptionsLzma options, Check check, ReadOnlySpan<int> steps, Action between = Action.Run, ReadOnlySpan<Filter> before = default)
+    public static byte[] StreamEncodeInSteps(ReadOnlySpan<byte> data, OptionsLzma options, Check check, ReadOnlySpan<int> steps, Action between = Action.Run, ReadOnlySpan<Filter> before = default) =>
+        EncodeInSteps(data, options, check, steps, between, before, threads: 0, blockSize: 0);
+
+    /// <summary>
+    /// A <c>.xz</c> stream as <c>lzma_stream_encoder_mt</c> writes it with <paramref name="threads"/> and
+    /// blocks of <paramref name="blockSize"/> (0 for <c>lzma_mt_block_size</c>), the input given as
+    /// <see cref="StreamEncodeInSteps"/> gives it (<paramref name="between"/> is <see cref="Action.Run"/>
+    /// or <see cref="Action.FullFlush"/>).
+    /// </summary>
+    public static byte[] StreamEncodeMt(
+        ReadOnlySpan<byte> data, OptionsLzma options, Check check, uint threads, ulong blockSize, ReadOnlySpan<int> steps = default, Action between = Action.Run,
+        ReadOnlySpan<Filter> before = default) =>
+        EncodeInSteps(data, options, check, steps, between, before, threads, blockSize);
+
+    private static byte[] EncodeInSteps(
+        ReadOnlySpan<byte> data, OptionsLzma options, Check check, ReadOnlySpan<int> steps, Action between, ReadOnlySpan<Filter> before, uint threads, ulong blockSize)
     {
         Filter* chain = stackalloc Filter[before.Length + 2];
         for (int i = 0; i < before.Length; i++)
@@ -340,10 +384,11 @@ internal static unsafe class NativeLzma
         chain[before.Length] = new Filter { Id = FilterId.Lzma2, Options = &options };
         chain[before.Length + 1] = new Filter { Id = FilterId.End };
         Stream stream = default;
-        Ret ret = StreamEncoderFn(&stream, chain, check);
+        Mt mt = new() { Threads = threads, BlockSize = blockSize, Filters = chain, Check = check };
+        Ret ret = threads == 0 ? StreamEncoderFn(&stream, chain, check) : StreamEncoderMtFn(&stream, &mt);
         if (ret != Ret.Ok)
         {
-            throw new InvalidOperationException($"lzma_stream_encoder: {ret}");
+            throw new InvalidOperationException($"lzma_stream_encoder{(threads == 0 ? string.Empty : "_mt")}: {ret}");
         }
 
         try

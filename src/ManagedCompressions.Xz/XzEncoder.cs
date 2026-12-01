@@ -1,8 +1,7 @@
 using System;
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.IO.Hashing;
+using System.Runtime.InteropServices;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
 
@@ -21,6 +20,14 @@ namespace ManagedCompressions.Xz;
 /// writes them. Once a stream ends, the next call begins another.
 /// </para>
 /// <para>
+/// With a <see cref="XzCompressionOptions.BlockSize"/>, the encoder writes instead the bytes of
+/// liblzma's multithreaded encoder, <c>lzma_stream_encoder_mt</c>, on the calling thread: blocks of
+/// that size, each with both sizes in its header, which decoders can share out among threads. A
+/// block is gathered whole, then compressed and handed out: the encoder holds a block's content and
+/// its output. <see cref="Flush"/> ends the block then, as <see cref="FlushBlock"/>: that encoder has
+/// no <c>LZMA_SYNC_FLUSH</c>.
+/// </para>
+/// <para>
 /// An encoder keeps its window, hash tables and buffers from one stream to the next: once warm, it
 /// allocates nothing. It is not thread-safe.
 /// </para>
@@ -35,6 +42,12 @@ public sealed class XzEncoder
         BlockEncode,
         BlockEnd,
         Trailer,
+
+        /// <summary>In blocks: the content gathered into the next block.</summary>
+        Gather,
+
+        /// <summary>In blocks: a block handed out.</summary>
+        BlockOut,
     }
 
     private const int ActionRun = LzWindow.ActionRun;
@@ -48,7 +61,16 @@ public sealed class XzEncoder
     private readonly LzmaEncoderOptions _options;
     private readonly int _check;
     private readonly XzFilter[] _filterList;
-    private readonly List<(ulong Unpadded, ulong Uncompressed)> _records = [];
+    private readonly List<BlockRecord> _records = [];
+
+    /// <summary>In blocks (<see cref="XzCompressionOptions.BlockSize"/>): the compressor of each block; null otherwise.</summary>
+    private readonly XzCompressor? _blockCompressor;
+    private readonly long _blockSize;
+
+    /// <summary>In blocks: the content of the block gathered so far, then the block once compressed.</summary>
+    private byte[] _blockInput = [];
+    private int _gathered;
+    private byte[] _blockOutput = [];
 
     /// <summary>Bytes to hand out before going on: a header, padding and check, the index and footer.</summary>
     private byte[] _pending = new byte[1024];
@@ -82,20 +104,25 @@ public sealed class XzEncoder
         LittleEndian.Require();
         _options = options.EncoderOptions();
         _check = (int)options.Check;
-        _filterList = [.. options.Filters];
-        if (_filterList.Length > 3 || Array.IndexOf(_filterList, null) >= 0)
+        _filterList = options.FilterChain();
+        if (options.BlockSize is long blockSize)
         {
-            throw new ArgumentException("At most three filters, none of them null, come before LZMA2.", nameof(options));
+            _blockCompressor = new XzCompressor(options);
+            _blockSize = blockSize;
         }
 
         Reset();
     }
 
-    /// <summary>Whether a branch filter comes before LZMA2: liblzma refuses <c>LZMA_SYNC_FLUSH</c> then.</summary>
-    internal bool HasBranchFilter => Array.Exists(_filterList, f => f.Id != FilterId.Delta);
+    /// <summary>
+    /// Whether <see cref="Flush"/> ends the block: liblzma refuses <c>LZMA_SYNC_FLUSH</c> with a branch
+    /// filter, and its multithreaded encoder has none.
+    /// </summary>
+    internal bool FlushEndsBlock => _blockCompressor is not null || Array.Exists(_filterList, f => f.Id != FilterId.Delta);
 
     /// <summary>The memory the encoder holds on to, roughly.</summary>
-    internal long RetainedBytes => _lzma2.RetainedBytes + _pending.Length;
+    internal long RetainedBytes =>
+        _lzma2.RetainedBytes + _pending.Length + (_blockCompressor?.RetainedBytes ?? 0) + _blockInput.Length + _blockOutput.Length;
 
     /// <summary>Forgets the stream in progress: the next call begins a new one.</summary>
     public void Reset()
@@ -103,7 +130,10 @@ public sealed class XzEncoder
         _stage = Stage.StreamHeader;
         _action = ActionRun;
         _records.Clear();
-        WriteStreamHeader();
+        _gathered = 0;
+        XzWriter.WriteStreamHeader(_pending, _check);
+        _pendingPos = 0;
+        _pendingLength = XzFormat.StreamHeaderSize;
     }
 
     /// <summary>
@@ -128,8 +158,8 @@ public sealed class XzEncoder
 
     /// <summary>
     /// Writes out what the encoder holds, ending an LZMA2 chunk, the block going on:
-    /// <c>LZMA_SYNC_FLUSH</c>. With a branch filter, which liblzma refuses this flush for, it ends the
-    /// block, as <see cref="FlushBlock"/> does.
+    /// <c>LZMA_SYNC_FLUSH</c>. With a branch filter, which liblzma refuses this flush for, or in blocks
+    /// of <see cref="XzCompressionOptions.BlockSize"/>, it ends the block, as <see cref="FlushBlock"/> does.
     /// </summary>
     /// <returns>
     /// <see cref="OperationStatus.Done"/> once all of it is written; <see cref="OperationStatus.DestinationTooSmall"/>
@@ -137,7 +167,7 @@ public sealed class XzEncoder
     /// </returns>
     /// <exception cref="InvalidOperationException">Another action is in progress, which must end first.</exception>
     public OperationStatus Flush(Span<byte> destination, out int bytesWritten) =>
-        Code([], destination, out _, out bytesWritten, HasBranchFilter ? ActionFullFlush : ActionSyncFlush);
+        Code([], destination, out _, out bytesWritten, FlushEndsBlock ? ActionFullFlush : ActionSyncFlush);
 
     /// <summary>Ends the block: <c>LZMA_FULL_FLUSH</c>. The next content goes into a new block, which a decoder can start from.</summary>
     /// <returns>As <see cref="Flush"/>.</returns>
@@ -188,9 +218,10 @@ public sealed class XzEncoder
                 case Stage.BlockHeader:
                 case Stage.BlockEnd:
                 case Stage.Trailer:
+                case Stage.BlockOut:
                 {
                     int count = Math.Min(_pendingLength - _pendingPos, destination.Length - outPos);
-                    _pending.AsSpan(_pendingPos, count).CopyTo(destination[outPos..]);
+                    (_stage == Stage.BlockOut ? _blockOutput : _pending).AsSpan(_pendingPos, count).CopyTo(destination[outPos..]);
                     _pendingPos += count;
                     outPos += count;
                     if (_pendingPos < _pendingLength)
@@ -205,11 +236,45 @@ public sealed class XzEncoder
 
                     _stage = _stage switch
                     {
-                        Stage.StreamHeader => Stage.BlockInit,
+                        Stage.StreamHeader => _blockCompressor is null ? Stage.BlockInit : Stage.Gather,
                         Stage.BlockHeader => Stage.BlockEncode,
+                        Stage.BlockOut => Stage.Gather,
                         _ => Stage.BlockInit,
                     };
                     break;
+                }
+
+                case Stage.Gather:
+                {
+                    // stream_encode_in: the content into the block until it is whole, or the action ends it.
+                    int take = (int)Math.Min(source.Length - inPos, _blockSize - _gathered);
+                    if (take > 0)
+                    {
+                        if (_blockInput.Length - _gathered < take)
+                        {
+                            Array.Resize(ref _blockInput, (int)Math.Min(_blockSize, Math.Max((long)_gathered + take, 2L * _blockInput.Length)));
+                        }
+
+                        source.Slice(inPos, take).CopyTo(_blockInput.AsSpan(_gathered));
+                        inPos += take;
+                        _gathered += take;
+                    }
+
+                    if (_gathered == _blockSize || (_gathered > 0 && action != ActionRun && inPos == source.Length))
+                    {
+                        CompressGatheredBlock();
+                        _stage = Stage.BlockOut;
+                        break;
+                    }
+
+                    if (action == ActionFinish)
+                    {
+                        WriteTrailer();
+                        _stage = Stage.Trailer;
+                        break;
+                    }
+
+                    return action != ActionRun;
                 }
 
                 case Stage.BlockInit:
@@ -271,38 +336,8 @@ public sealed class XzEncoder
         _uncompressedSize = 0;
 
         // The header, no sizes in it: lzma_block_header_size and lzma_block_header_encode.
-        int size = 1 + 1 + 4 + 3;
-        foreach (XzFilter filter in _filterList)
-        {
-            size += XzFormat.VliSize(filter.Id) + XzFormat.VliSize((ulong)filter.PropertiesSize) + filter.PropertiesSize;
-        }
-
-        _headerSize = (size + 3) & ~3;
-        Span<byte> header = _pending.AsSpan(0, _headerSize);
-        int fields = _headerSize - 4;
-        header[0] = (byte)(fields / 4);
-        header[1] = (byte)_filterList.Length;
-        int pos = 2;
-        foreach (XzFilter filter in _filterList)
-        {
-            pos += WriteVli(header[pos..], filter.Id);
-            pos += WriteVli(header[pos..], (ulong)filter.PropertiesSize);
-            if (filter.Id == FilterId.Delta)
-            {
-                header[pos++] = (byte)(filter.Value - 1);
-            }
-            else if (filter.Value != 0)
-            {
-                BinaryPrimitives.WriteUInt32LittleEndian(header[pos..], filter.Value);
-                pos += 4;
-            }
-        }
-
-        header[pos++] = (byte)FilterId.Lzma2;
-        header[pos++] = 1;
-        header[pos++] = Lzma2Encoder.PropertiesByte(_options.DictSize);
-        header[pos..fields].Clear();
-        BinaryPrimitives.WriteUInt32LittleEndian(header[fields..], Crc32.HashToUInt32(header[..fields]));
+        _headerSize = XzWriter.BlockHeaderSize(ulong.MaxValue, ulong.MaxValue, _filterList);
+        XzWriter.WriteBlockHeader(_pending.AsSpan(0, _headerSize), ulong.MaxValue, ulong.MaxValue, _filterList, Lzma2Encoder.PropertiesByte(_options.DictSize));
         _pendingPos = 0;
         _pendingLength = _headerSize;
     }
@@ -386,69 +421,45 @@ public sealed class XzEncoder
 
         _pendingPos = 0;
         _pendingLength = padding + checkSize;
-        _records.Add(((ulong)_headerSize + _compressedSize + (ulong)checkSize, _uncompressedSize));
+        _records.Add(new BlockRecord((ulong)_headerSize + _compressedSize + (ulong)checkSize, _uncompressedSize));
     }
 
-    private void WriteStreamHeader()
+    /// <summary>
+    /// In blocks: the block gathered, compressed as a thread of <c>lzma_stream_encoder_mt</c> does, into
+    /// the output handed out next.
+    /// </summary>
+    private void CompressGatheredBlock()
     {
-        Span<byte> header = _pending.AsSpan(0, XzFormat.StreamHeaderSize);
-        XzFormat.HeaderMagic.CopyTo(header);
-        header[6] = 0;
-        header[7] = (byte)_check;
-        BinaryPrimitives.WriteUInt32LittleEndian(header[8..], Crc32.HashToUInt32(header.Slice(6, 2)));
+        ReadOnlySpan<byte> content = _blockInput.AsSpan(0, _gathered);
+        int capacity = (int)XzCompressor.BlockCapacity(_gathered, _blockSize);
+        if (_blockOutput.Length < capacity)
+        {
+            _blockOutput = GC.AllocateUninitializedArray<byte>(capacity);
+        }
+
+        int size = _blockCompressor!.EncodeBlockInBlocks(content, _blockOutput.AsSpan(0, capacity), _blockSize, out ulong unpadded);
+        if (size < 0)
+        {
+            throw new InvalidOperationException("A block exceeded its bound.");
+        }
+
+        _records.Add(new BlockRecord(unpadded, (ulong)_gathered));
+        _gathered = 0;
         _pendingPos = 0;
-        _pendingLength = XzFormat.StreamHeaderSize;
+        _pendingLength = size;
     }
 
     /// <summary>The index of the blocks written, then the stream footer: <c>lzma_index_encoder</c>, <c>lzma_stream_footer_encode</c>.</summary>
     private void WriteTrailer()
     {
-        int listSize = 0;
-        foreach ((ulong unpadded, ulong uncompressed) in _records)
-        {
-            listSize += XzFormat.VliSize(unpadded) + XzFormat.VliSize(uncompressed);
-        }
-
-        int indexSize = (int)XzFormat.IndexSize((ulong)_records.Count, (ulong)listSize);
-        int total = indexSize + XzFormat.StreamHeaderSize;
+        ReadOnlySpan<BlockRecord> records = CollectionsMarshal.AsSpan(_records);
+        int total = XzWriter.TrailerSize(records);
         if (_pending.Length < total)
         {
             _pending = new byte[Math.Max(total, _pending.Length * 2)];
         }
 
-        Span<byte> index = _pending.AsSpan(0, indexSize);
-        int pos = 0;
-        index[pos++] = 0;
-        pos += WriteVli(index[pos..], (ulong)_records.Count);
-        foreach ((ulong unpadded, ulong uncompressed) in _records)
-        {
-            pos += WriteVli(index[pos..], unpadded);
-            pos += WriteVli(index[pos..], uncompressed);
-        }
-
-        index[pos..(indexSize - 4)].Clear();
-        BinaryPrimitives.WriteUInt32LittleEndian(index[(indexSize - 4)..], Crc32.HashToUInt32(index[..(indexSize - 4)]));
-        Span<byte> footer = _pending.AsSpan(indexSize, XzFormat.StreamHeaderSize);
-        BinaryPrimitives.WriteUInt32LittleEndian(footer[4..], (uint)((indexSize / 4) - 1));
-        footer[8] = 0;
-        footer[9] = (byte)_check;
-        BinaryPrimitives.WriteUInt32LittleEndian(footer, Crc32.HashToUInt32(footer.Slice(4, 6)));
-        footer[10] = 0x59;
-        footer[11] = 0x5A;
         _pendingPos = 0;
-        _pendingLength = total;
-    }
-
-    private static int WriteVli(Span<byte> output, ulong value)
-    {
-        int i = 0;
-        while (value >= 0x80)
-        {
-            output[i++] = (byte)(value | 0x80);
-            value >>= 7;
-        }
-
-        output[i++] = (byte)value;
-        return i;
+        _pendingLength = XzWriter.WriteTrailer(_pending, records, _check);
     }
 }

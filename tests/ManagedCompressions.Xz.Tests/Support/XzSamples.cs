@@ -29,6 +29,12 @@ internal static unsafe class XzSamples
         /// each piece; with a branch filter, which refuses that flush, the pieces given in turn.
         /// </summary>
         Flushed,
+
+        /// <summary>
+        /// <c>lzma_stream_encoder_mt</c> with two threads: blocks of 8 to 70 KB, both sizes in their
+        /// headers, as <c>xz -T</c> writes them.
+        /// </summary>
+        Threads,
     }
 
     /// <summary>
@@ -48,6 +54,7 @@ internal static unsafe class XzSamples
         {
             Layout.OneShot => StreamEncode(data, options, check, before),
             Layout.Blocks => StreamEncodeInSteps(data, options, check, Steps(random, data.Length), NativeLzma.Action.FullFlush, before),
+            Layout.Threads => StreamEncodeMt(data, options, check, 2, (ulong)random.Next(8_000, 70_000), before: before),
             // liblzma refuses LZMA_SYNC_FLUSH with a branch filter: their pieces go without a flush.
             _ => StreamEncodeInSteps(data, options, check, Steps(random, data.Length), filter is 0 or FilterId.Delta ? NativeLzma.Action.SyncFlush : NativeLzma.Action.Run, before),
         };

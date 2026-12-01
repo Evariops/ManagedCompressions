@@ -60,7 +60,7 @@ public sealed class XzDecompressorTests
         var rows = new TheoryData<int, int, int, int, int>();
         for (int f = 0; f < XzSamples.Filters.Length; f++)
         {
-            for (int layout = 0; layout < 3; layout++)
+            for (int layout = 0; layout < 4; layout++)
             {
                 // Filter, layout, check, preset, shape.
                 rows.Add(f, layout, (f + layout) % 4, (f * 3 + layout) % 10, f == 0 ? layout : 8 - (layout % 2));
@@ -118,7 +118,7 @@ public sealed class XzDecompressorTests
             ulong filter = XzSamples.Filters[filterIndex];
             int length = random.Next(3) == 0 ? random.Next(300) : random.Next(150_000);
             byte[] data = Shapes.Make(random, length, filter == 0 ? random.Next(Shapes.Count) : 8);
-            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(3), random);
+            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(4), random);
             if (random.Next(3) == 0)
             {
                 file = XzSamples.Concatenate(random, file, XzSamples.Encode(data, 0, Check.Crc64, 0, 0, XzSamples.Layout.OneShot, random));
@@ -161,7 +161,7 @@ public sealed class XzDecompressorTests
         {
             int length = random.Next(3) == 0 ? random.Next(300) : random.Next(150_000);
             byte[] data = Shapes.Make(random, length, random.Next(Shapes.Count));
-            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], 0, 0, (XzSamples.Layout)random.Next(3), random);
+            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], 0, 0, (XzSamples.Layout)random.Next(4), random);
             for (int m = 0; m < 6; m++)
             {
                 byte[] input = (byte[])file.Clone();

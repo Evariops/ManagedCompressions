@@ -227,5 +227,42 @@ public sealed class XzCompressionOptions
     /// <summary>The filters before LZMA2, at most three, applied in this order at compression: none by default.</summary>
     public System.Collections.Generic.IList<XzFilter> Filters { get; } = new System.Collections.Generic.List<XzFilter>();
 
+    /// <summary>The largest <see cref="BlockSize"/>: 1 GiB.</summary>
+    public const long MaxBlockSize = 1L << 30;
+
+    private long? _blockSize;
+
+    /// <summary>
+    /// The content of each block, but the last, of the files written in blocks (liblzma's
+    /// <c>lzma_mt.block_size</c>), 1 byte to <see cref="MaxBlockSize"/>; null by default.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="XzCompressor.CompressAsync"/> writes blocks of this size, or of liblzma's own when
+    /// null (<c>lzma_mt_block_size</c>: three times the dictionary, at least 1 MiB). <see cref="XzEncoder"/>
+    /// and <see cref="XzStream"/> write them when it is set, the bytes of <c>lzma_stream_encoder_mt</c>,
+    /// which decoders can share out among threads; otherwise one block, as <c>lzma_stream_encoder</c>.
+    /// <see cref="XzCompressor.Compress"/> always writes one.
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException">The value is not 1 to <see cref="MaxBlockSize"/>.</exception>
+    public long? BlockSize
+    {
+        get => _blockSize;
+        set => _blockSize = value is null or (>= 1 and <= MaxBlockSize)
+            ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), value, $"A block is 1 to {MaxBlockSize} bytes.");
+    }
+
+    /// <summary>liblzma's block size for LZMA2 (<c>lzma_lzma2_block_size</c>): three times the dictionary, at least 1 MiB.</summary>
+    internal static long DefaultBlockSize(uint dictSize) => Math.Max(3L * dictSize, 1L << 20);
+
     internal Internal.LzmaEncoderOptions EncoderOptions() => (Lzma2 ?? LzmaOptions.FromPreset(_preset, Extreme)).ToEncoderOptions();
+
+    /// <summary>A copy of <see cref="Filters"/>, checked.</summary>
+    internal XzFilter[] FilterChain()
+    {
+        XzFilter[] filters = [.. Filters];
+        return filters.Length <= 3 && Array.IndexOf(filters, null) < 0
+            ? filters
+            : throw new ArgumentException("At most three filters, none of them null, come before LZMA2.", "options");
+    }
 }

@@ -45,6 +45,7 @@ internal static class Program
         ["xz p1"] = "7a2a7267c68f05fc",
         ["xz p6"] = "64e909b3ff169578",
         ["xz stream p1"] = "f2150e7e6a8031f8",
+        ["xz p1 threads"] = "aa2eab50c1636ab6",
     };
 
     private static int Main(string[] args)
@@ -236,6 +237,17 @@ internal static class Program
             xzReader.CopyTo(xzRead);
             Expect(failures, "xz stream p1", text, xzRead.ToArray());
         }
+
+        // An .xz file in blocks, compressed on several threads as lzma_stream_encoder_mt does, and decoded
+        // on several threads.
+        var xzBlocks = new XzCompressor(new XzCompressionOptions { Preset = 1, BlockSize = 1 << 20 });
+        byte[] xzThreaded = new byte[XzCompressor.GetMaxCompressedLength(large.Length, xzBlocks.BlockSize)];
+        int xzThreadedLength = Task.Run(async () => await xzBlocks.CompressAsync(large, xzThreaded, 4)).GetAwaiter().GetResult();
+        Check("xz p1 threads", xzThreaded.AsSpan(0, xzThreadedLength).ToArray());
+        byte[] xzThreadedBack = new byte[large.Length];
+        int xzThreadedWritten = Task.Run(async () => await new XzDecompressor().DecompressAsync(xzThreaded.AsMemory(0, xzThreadedLength), xzThreadedBack, 4))
+            .GetAwaiter().GetResult();
+        Expect(failures, "xz p1 threads", large, xzThreadedWritten == large.Length ? xzThreadedBack : []);
 
         using (var xzStream = new XzStream(new MemoryStream(xz), CompressionMode.Decompress))
         {

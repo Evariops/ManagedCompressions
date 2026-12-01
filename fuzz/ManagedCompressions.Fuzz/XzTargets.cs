@@ -17,8 +17,10 @@ internal static class XzTargets
 
     private static readonly GuardedBuffer Source = new(1 << 22);
     private static readonly GuardedBuffer Destination = new(MaxContent + 64);
-    private static readonly XzDecompressor Decompressor = new();
-    private static readonly XzDecompressor Unchecked = new(new XzDecompressionOptions { IgnoreChecks = true });
+    private static readonly XzDecompressor Decompressor = new() { InlineJobs = true };
+    private static readonly XzDecompressor Unchecked = new(new XzDecompressionOptions { IgnoreChecks = true }) { InlineJobs = true };
+    private static readonly byte[] AsyncSource = new byte[1 << 22];
+    private static readonly byte[] AsyncDestination = new byte[MaxContent + 64];
 
     /// <summary>
     /// <c>[flags][file]</c>. Flags: bits 0 and 1, the destination: room to spare for the content
@@ -74,6 +76,9 @@ internal static class XzTargets
             throw new FuzzFailure($"{status} ({error}): consumed {consumed} of {file.Length}, wrote {written} into {room}");
         }
 
+        bool branchFilter = decompressor.LastBlockHasBranchFilter;
+        CheckAsync(decompressor, file, room, status, written, dst);
+
         if (room >= content.Length + 64)
         {
             if (XzVerdict.Kind(error) != oracle)
@@ -91,9 +96,34 @@ internal static class XzTargets
 
         NativeLzma.Ret buffer = NativeLzma.StreamBufferDecode(file, new byte[room], oracleFlags, out _, out _);
         if (!XzVerdict.SameAsBuffer(buffer, error)
-            && !(error == XzError.DestinationTooSmall && buffer == NativeLzma.Ret.DataError && decompressor.LastBlockHasBranchFilter))
+            && !(error == XzError.DestinationTooSmall && buffer == NativeLzma.Ret.DataError && branchFilter))
         {
             throw new FuzzFailure($"into {room} bytes of room, liblzma says {buffer}; the decompressor {status} ({error})");
+        }
+    }
+
+    /// <summary>
+    /// <see cref="XzDecompressor.DecompressAsync"/>, the blocks it leaves to workers decoded inline:
+    /// <see cref="XzDecompressor.Decompress"/>'s verdict, and its content.
+    /// </summary>
+    private static void CheckAsync(XzDecompressor decompressor, ReadOnlySpan<byte> file, int room, OperationStatus status, int written, ReadOnlySpan<byte> content)
+    {
+        XzError error = decompressor.LastError;
+        file.CopyTo(AsyncSource);
+        int result;
+        try
+        {
+            result = decompressor.DecompressAsync(AsyncSource.AsMemory(0, file.Length), AsyncDestination.AsMemory(0, room), 4).AsTask().GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is System.IO.InvalidDataException or ArgumentException)
+        {
+            result = -1;
+        }
+
+        if (decompressor.LastError != error || (result >= 0) != (status == OperationStatus.Done)
+            || (result >= 0 && (result != written || !AsyncDestination.AsSpan(0, written).SequenceEqual(content[..written]))))
+        {
+            throw new FuzzFailure($"DecompressAsync: {result} ({decompressor.LastError}); Decompress: {status} ({error}), {written} bytes");
         }
     }
 
@@ -103,7 +133,7 @@ internal static class XzTargets
         for (int f = 0; f < XzSamples.Filters.Length; f++)
         {
             ulong filter = XzSamples.Filters[f];
-            for (int layout = 0; layout < 3; layout++)
+            for (int layout = 0; layout < 4; layout++)
             {
                 byte[] data = Shapes.Make(random, random.Next(30_000), filter == 0 ? random.Next(Shapes.Count) : 8);
                 byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)layout, random);
@@ -430,6 +460,142 @@ internal static class XzStreamCompressTargets
         {
             byte[] content = Shapes.Make(random, random.Next(1, 30_000), random.Next(Shapes.Count));
             yield return [(byte)random.Next(10), (byte)(random.Next(4) | (random.Next(3) << 2)), (byte)random.Next(256), .. content];
+        }
+    }
+}
+
+/// <summary>ManagedCompressions.Xz's files in blocks against liblzma 5.8.4's multithreaded encoder.</summary>
+internal static class XzBlocksCompressTargets
+{
+    private static readonly XzDecompressor Decompressor = new() { InlineJobs = true };
+    private static readonly byte[] Content = new byte[1 << 16];
+    private static readonly byte[] Buffer = new byte[1 << 17];
+    private static readonly byte[] Output = new byte[1 << 18];
+
+    /// <summary>
+    /// <c>[preset][check and action][block][seed][content]</c>. Preset: 0 to 9, the dictionary at most
+    /// 256 KiB. Check: bits 0 and 1; the action between pieces, bits 2 and 3: none, a flush, a block
+    /// flush. Block: the block size, its square (32 blocks at most), or liblzma's when 0. The seed draws
+    /// the pieces and the destinations, from a byte to 128 KiB.
+    /// </summary>
+    /// <remarks>
+    /// <see cref="XzCompressor.CompressAsync"/>, on the calling thread, writes the bytes of
+    /// <c>lzma_stream_encoder_mt</c> given the content at once; <see cref="XzEncoder"/> with the block
+    /// size, given the pieces, each followed by the action (a flush ends the block, as a block flush:
+    /// that encoder has no sync flush), then the end, the bytes of <c>lzma_stream_encoder_mt</c> given
+    /// the same. They decode back, in parallel as in order.
+    /// </remarks>
+    public static void Compress(ReadOnlySpan<byte> input)
+    {
+        if (input.Length < 4 || (input[0] & 0x0F) > 9 || ((input[1] >> 2) & 3) == 3)
+        {
+            return;
+        }
+
+        int preset = input[0] & 0x0F;
+        var check = XzSamples.Checks[input[1] & 3];
+        int between = (input[1] >> 2) & 3;
+        int block = input[2];
+        var random = new Random(input[3]);
+        byte[] content = input[4..].ToArray();
+        if (content.Length > Content.Length)
+        {
+            return;
+        }
+
+        // A block's start clears the encoder's hash tables: 32 blocks at most.
+        long blockSize = block == 0 ? 0 : Math.Max(block * block, (content.Length + 31) / 32);
+        NativeLzma.OptionsLzma native = NativeLzma.Preset((uint)preset);
+        native.DictSize = Math.Min(native.DictSize, 1u << 18);
+        var options = new XzCompressionOptions { Check = (XzCheck)check, Lzma2 = LzmaOptions.FromPreset(preset) };
+        options.Lzma2.DictionarySize = (int)native.DictSize;
+        options.BlockSize = blockSize == 0 ? null : blockSize;
+
+        // At once, on the calling thread.
+        byte[] whole = NativeLzma.StreamEncodeMt(content, native, check, 2, (ulong)blockSize);
+        var compressor = new XzCompressor(options);
+        int written = compressor.CompressAsync(content, Output, 1).AsTask().GetAwaiter().GetResult();
+        Compare(Output.AsSpan(0, written), whole, "CompressAsync");
+        Decode(Output.AsSpan(0, written), content);
+
+        // In pieces, as they come.
+        int[] steps = XzSamples.Steps(random, content.Length);
+        byte[] expected = between == 0
+            ? whole
+            : NativeLzma.StreamEncodeMt(content, native, check, 2, (ulong)blockSize, steps, NativeLzma.Action.FullFlush);
+        options.BlockSize = compressor.BlockSize;
+        var encoder = new XzEncoder(options);
+        var output = new System.IO.MemoryStream();
+        int pos = 0;
+        foreach (int step in steps)
+        {
+            int end = pos + step;
+            while (pos < end)
+            {
+                encoder.Compress(content.AsSpan(pos, end - pos), Buffer.AsSpan(0, Room(random)), out int consumed, out int piece, isFinalBlock: false);
+                pos += consumed;
+                output.Write(Buffer, 0, piece);
+            }
+
+            if (between != 0)
+            {
+                OperationStatus status;
+                do
+                {
+                    status = between == 1 ? encoder.Flush(Buffer.AsSpan(0, Room(random)), out int piece) : encoder.FlushBlock(Buffer.AsSpan(0, Room(random)), out piece);
+                    output.Write(Buffer, 0, piece);
+                }
+                while (status == OperationStatus.DestinationTooSmall);
+            }
+        }
+
+        while (true)
+        {
+            OperationStatus status = encoder.Compress(content.AsSpan(pos), Buffer.AsSpan(0, Room(random)), out int consumed, out int piece, isFinalBlock: true);
+            pos += consumed;
+            output.Write(Buffer, 0, piece);
+            if (status == OperationStatus.Done)
+            {
+                break;
+            }
+        }
+
+        Compare(output.ToArray(), expected, "XzEncoder");
+        Decode(output.ToArray(), content);
+    }
+
+    private static void Compare(ReadOnlySpan<byte> actual, byte[] expected, string what)
+    {
+        if (!actual.SequenceEqual(expected))
+        {
+            int first = actual[..Math.Min(actual.Length, expected.Length)].CommonPrefixLength(expected);
+            throw new FuzzFailure($"{what}: {actual.Length} bytes, liblzma's {expected.Length}; first difference at {first}");
+        }
+    }
+
+    private static void Decode(ReadOnlySpan<byte> file, byte[] content)
+    {
+        if (Decompressor.Decompress(file, Content, out _, out int decoded) != OperationStatus.Done || !Content.AsSpan(0, decoded).SequenceEqual(content))
+        {
+            throw new FuzzFailure($"it does not decode back: {Decompressor.LastError}");
+        }
+
+        byte[] source = file.ToArray();
+        if (Decompressor.DecompressAsync(source, Content, 4).AsTask().GetAwaiter().GetResult() != content.Length || !Content.AsSpan(0, content.Length).SequenceEqual(content))
+        {
+            throw new FuzzFailure("it does not decode back in parallel");
+        }
+    }
+
+    private static int Room(Random random) => random.Next(4) switch { 0 => 1, 1 => random.Next(1, 100), 2 => random.Next(1, 70_000), _ => Buffer.Length };
+
+    public static IEnumerable<byte[]> CompressSeeds()
+    {
+        var random = new Random(46);
+        for (int i = 0; i < 24; i++)
+        {
+            byte[] content = Shapes.Make(random, random.Next(1, 40_000), random.Next(Shapes.Count));
+            yield return [(byte)random.Next(10), (byte)(random.Next(4) | (random.Next(3) << 2)), (byte)random.Next(256), (byte)random.Next(256), .. content];
         }
     }
 }

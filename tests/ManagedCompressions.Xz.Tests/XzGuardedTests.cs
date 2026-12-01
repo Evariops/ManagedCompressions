@@ -25,7 +25,7 @@ public sealed class XzGuardedTests
             ulong filter = XzSamples.Filters[random.Next(XzSamples.Filters.Length)];
             int length = random.Next(4) == 0 ? random.Next(200) : random.Next(400_000);
             byte[] data = Shapes.Make(random, length, filter == 0 ? random.Next(Shapes.Count) : 8);
-            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(3), random);
+            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(4), random);
             for (int e = random.Next(0, 4); e > 0; e--)
             {
                 file[random.Next(file.Length)] ^= (byte)(1 << random.Next(8));

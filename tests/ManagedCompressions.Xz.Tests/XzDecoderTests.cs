@@ -58,7 +58,7 @@ public sealed class XzDecoderTests
             ulong filter = XzSamples.Filters[random.Next(XzSamples.Filters.Length)];
             int length = random.Next(3) == 0 ? random.Next(300) : random.Next(200_000);
             byte[] data = Shapes.Make(random, length, filter == 0 ? random.Next(Shapes.Count) : 8);
-            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(3), random);
+            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(4), random);
             if (random.Next(3) == 0)
             {
                 file = XzSamples.Concatenate(random, file, XzSamples.Encode(data, 0, Check.Crc64, 0, 0, XzSamples.Layout.OneShot, random));
@@ -252,7 +252,7 @@ public sealed class XzDecoderTests
             ulong filter = XzSamples.Filters[random.Next(XzSamples.Filters.Length)];
             int length = random.Next(4) == 0 ? random.Next(200) : random.Next(300_000);
             byte[] data = Shapes.Make(random, length, filter == 0 ? random.Next(Shapes.Count) : 8);
-            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(3), random);
+            byte[] file = XzSamples.Encode(data, random.Next(4), XzSamples.Checks[random.Next(4)], filter, XzSamples.Option(filter, random), (XzSamples.Layout)random.Next(4), random);
             for (int e = random.Next(0, 3); e > 0; e--)
             {
                 file[random.Next(file.Length)] ^= (byte)(1 << random.Next(8));
