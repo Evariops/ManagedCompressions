@@ -362,7 +362,7 @@ internal sealed unsafe class LzmaSymbolDecoder
                         state = state <= 3 ? 0 : state - 3;
                         do
                         {
-                            symbol = (symbol << 1) | DecodeBit(literal + symbol, ref range, ref code, ref inp);
+                            symbol = (symbol << 1) | DecodeBitFlat(literal + symbol, ref range, ref code, ref inp);
                         }
                         while (symbol < 0x100);
                     }
@@ -376,7 +376,7 @@ internal sealed unsafe class LzmaSymbolDecoder
                         {
                             matchByte <<= 1;
                             uint matchBit = matchByte & bitOffset;
-                            uint bit = DecodeBit(literal + bitOffset + matchBit + symbol, ref range, ref code, ref inp);
+                            uint bit = DecodeBitFlat(literal + bitOffset + matchBit + symbol, ref range, ref code, ref inp);
                             symbol = (symbol << 1) | bit;
                             bitOffset &= bit == 0 ? ~matchBit : matchBit;
                         }
@@ -638,6 +638,31 @@ internal sealed unsafe class LzmaSymbolDecoder
         return 1;
     }
 
+
+    /// <summary>
+    /// One bit, as <see cref="DecodeBit"/>, without a branch on its value: for the literals' bits, which
+    /// come out either way about as often, where a mispredicted branch costs more than both sides.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint DecodeBitFlat(ushort* prob, ref uint range, ref uint code, ref byte* inp)
+    {
+        if (range < TopValue)
+        {
+            range <<= 8;
+            code = (code << 8) | *inp++;
+        }
+
+        uint p = *prob;
+        uint bound = (range >> BitModelTotalBits) * p;
+        uint bit = code >= bound ? 1u : 0u;
+        uint mask = 0u - bit;
+        range = (bound & ~mask) | ((range - bound) & mask);
+        code -= bound & mask;
+        uint p0 = p + ((BitModelTotal - p) >> MoveBits);
+        uint p1 = p - (p >> MoveBits);
+        *prob = (ushort)((p0 & ~mask) | (p1 & mask));
+        return bit;
+    }
     /// <summary>A tree of <paramref name="bits"/> bits, most significant first: the symbol, less 2^bits.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint DecodeTree(ushort* probs, int bits, ref uint range, ref uint code, ref byte* inp)
