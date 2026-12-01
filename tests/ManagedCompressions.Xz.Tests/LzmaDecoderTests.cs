@@ -155,7 +155,7 @@ public sealed class LzmaDecoderTests
             Assert.True(idle < 100, $"no progress: {status} at {pos} of {file.Length}, {content.Length} bytes out");
             switch (status)
             {
-                case OperationStatus.Done:
+                case OperationStatus.Done when pos == file.Length:
                 case OperationStatus.InvalidData:
                     return (status, content.ToArray());
                 case OperationStatus.NeedMoreData when pos == file.Length:
