@@ -305,7 +305,8 @@ internal sealed unsafe class LzmaSymbolDecoder
         {
             while (true)
             {
-                if (TMode.Plain && inp < fastEnd && pos < fastLimit && pos != firstByte)
+                // Not in the tail's copy, whose zeros after the last bytes only the checks below catch.
+                if (TMode.Plain && !inTail && inp < fastEnd && pos < fastLimit && pos != firstByte)
                 {
                     // Through a copy: the locals passed by reference would live in memory in this loop too.
                     FastState fast = new()

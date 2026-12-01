@@ -150,6 +150,36 @@ public sealed class XzDecompressorTests
         }
     }
 
+    /// <summary>
+    /// Files cut inside an LZMA2 chunk, a bit flipped in their last bytes or not, decoded with room to
+    /// spare: the decoder reads the input's last bytes from a copy followed by zeros, which only the
+    /// careful loop may read (the fast loop once decoded those zeros, and refused as corrupt what
+    /// liblzma finds cut short: fuzz/regressions/xz-decompress/fast-loop-in-the-input-tail).
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void CutInsideAChunkWithRoomToSpareAsLiblzma(int seed)
+    {
+        var random = new Random(seed * 104729);
+        for (int trial = 0; trial < 12; trial++)
+        {
+            byte[] data = Shapes.Make(random, random.Next(20_000, 120_000), random.Next(Shapes.Count));
+            byte[] file = XzSamples.Encode(data, random.Next(4), Check.Crc64, 0, 0, XzSamples.Layout.OneShot, random);
+            for (int m = 0; m < 25; m++)
+            {
+                // Past the headers, short of the index.
+                byte[] input = file.AsSpan(0, random.Next(64, Math.Max(65, file.Length - 64))).ToArray();
+                if (m % 5 != 0)
+                {
+                    input[input.Length - 1 - random.Next(Math.Min(input.Length - 32, 24))] ^= (byte)(1 << random.Next(8));
+                }
+
+                AssertAsOracle(input, $"seed {seed}, trial {trial}, case {m}, {input.Length} of {file.Length} bytes", roomToSpare: data.Length + 4096);
+            }
+        }
+    }
+
     /// <summary>Into a destination of any size, the verdict of <c>lzma_stream_buffer_decode</c> given as much.</summary>
     [Theory]
     [InlineData(1)]
@@ -351,10 +381,10 @@ public sealed class XzDecompressorTests
         }
     }
 
-    internal static XzError AssertAsOracle(byte[] file, string because)
+    internal static XzError AssertAsOracle(byte[] file, string because, int roomToSpare = 64)
     {
         Ret oracle = StreamDecode(file, Concatenated, out byte[] content);
-        byte[] output = new byte[content.Length + 64];
+        byte[] output = new byte[content.Length + roomToSpare];
         var decompressor = new XzDecompressor();
         OperationStatus status = decompressor.Decompress(file, output, out int consumed, out int written);
         Ret ours = XzVerdict.Kind(decompressor.LastError);
