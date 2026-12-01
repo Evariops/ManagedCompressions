@@ -57,6 +57,9 @@ internal sealed unsafe class Lz4FastStream
     private readonly uint[] _tableArray = GC.AllocateArray<uint>(HashSizeU32, pinned: true);
     private readonly uint* _hashTable;
 
+    /// <summary>The one-shot loop's cold state, for <see cref="CompressFastReset"/>'s large blocks.</summary>
+    private readonly Lz4FastEncoder.Cold[] _cold = GC.AllocateArray<Lz4FastEncoder.Cold>(1, pinned: true);
+
     // LZ4_stream_t_internal.
     private uint _currentOffset;
     private TableKind _tableType;
@@ -222,17 +225,36 @@ internal sealed unsafe class Lz4FastStream
     public int CompressFastReset(byte* src, int srcSize, byte* dst, int dstCapacity, int acceleration)
     {
         acceleration = ClampAcceleration(acceleration);
-        bool notLimited = dstCapacity >= CompressBound(srcSize);
+        int capacity = dstCapacity >= CompressBound(srcSize) ? CompressBound(srcSize) : dstCapacity;
         if (srcSize < Limit64K)
         {
+            // The 16-bit table: lz4's loop, which runs faster here than the one-shot one (0.998x of
+            // native against 0.963x on 64 KiB blocks).
             PrepareTable(srcSize, TableKind.ByU16);
             return _currentOffset != 0
-                ? Generic<ByU16, NoDict, DictSmall>(src, dst, srcSize, notLimited ? CompressBound(srcSize) : dstCapacity, acceleration)
-                : Generic<ByU16, NoDict, NoIssue>(src, dst, srcSize, notLimited ? CompressBound(srcSize) : dstCapacity, acceleration);
+                ? Generic<ByU16, NoDict, DictSmall>(src, dst, srcSize, capacity, acceleration)
+                : Generic<ByU16, NoDict, NoIssue>(src, dst, srcSize, capacity, acceleration);
         }
 
         PrepareTable(srcSize, TableKind.ByU32);
-        return Generic<ByU32, NoDict, NoIssue>(src, dst, srcSize, notLimited ? CompressBound(srcSize) : dstCapacity, acceleration);
+        if ((uint)srcSize > MaxInputSize)
+        {
+            return 0;
+        }
+
+        // The 32-bit table, cleared and numbered from zero by an input this large: lz4 compresses the
+        // block as a single one, so the one-shot compressor's tuned loop serves, on this table. The state
+        // after it is Validated's.
+        Debug.Assert(_currentOffset == 0 && _dictSize == 0, "a cleared table");
+        _dictSize = (uint)srcSize;
+        _currentOffset = (uint)srcSize;
+        _tableType = TableKind.ByU32;
+        fixed (Lz4FastEncoder.Cold* cold = _cold)
+        {
+            int result = Lz4FastEncoder.CompressLarge(cold, _hashTable, src, srcSize, dst, capacity, acceleration);
+            GC.KeepAlive(this);
+            return result;
+        }
     }
 
     /// <summary><c>LZ4_compress_fast_continue</c>.</summary>
@@ -282,7 +304,7 @@ internal sealed unsafe class Lz4FastStream
         {
             return IsDictSmall()
                 ? Generic<ByU32, Prefix, DictSmall>(source, dest, inputSize, maxOutputSize, acceleration)
-                : Generic<ByU32, Prefix, NoIssue>(source, dest, inputSize, maxOutputSize, acceleration);
+                : PrefixNoIssue(source, dest, inputSize, maxOutputSize, acceleration);
         }
 
         int result;
@@ -336,6 +358,42 @@ internal sealed unsafe class Lz4FastStream
         }
 
         return Generic<ByU32, Prefix, NoIssue>(source, dest, inputSize, maxOutputSize, acceleration, null, &state);
+    }
+
+    /// <summary>
+    /// <c>LZ4_compress_generic</c> in prefix mode with no <c>dictIssue</c>: every entry within 64 KiB lies
+    /// in the history or the block, so the one-shot compressor's tuned loop serves, on this table, the
+    /// history as its low limit. The state after it is <see cref="Validated"/>'s.
+    /// </summary>
+    private int PrefixNoIssue(byte* source, byte* dest, int inputSize, int maxOutputSize, int acceleration)
+    {
+        if ((uint)inputSize > MaxInputSize)
+        {
+            return 0;
+        }
+
+        if (inputSize == 0)
+        {
+            if (maxOutputSize <= 0)
+            {
+                return 0;
+            }
+
+            *dest = 0;
+            return 1;
+        }
+
+        uint startIndex = _currentOffset;
+        uint prefix = _dictSize;
+        _dictSize += (uint)inputSize;
+        _currentOffset += (uint)inputSize;
+        _tableType = TableKind.ByU32;
+        fixed (Lz4FastEncoder.Cold* cold = _cold)
+        {
+            int result = Lz4FastEncoder.CompressPrefix(cold, _hashTable, startIndex, prefix, source, inputSize, dest, maxOutputSize, acceleration);
+            GC.KeepAlive(this);
+            return result;
+        }
     }
 
     private bool IsDictSmall() => _dictSize < Kb64 && _dictSize < _currentOffset;
