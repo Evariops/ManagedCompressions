@@ -145,8 +145,8 @@ public sealed class Lz4StreamTests
 
     /// <summary>
     /// A stream that creates its own codec takes it from a pool and puts it back when disposed of: a reused
-    /// encoder writes the bytes a new one writes, small independent blocks included (whose bytes depend on
-    /// the state a context keeps from frame to frame), after a large content or a small one, and a reused
+    /// encoder writes the bytes a new one writes, small independent blocks included (which go through the
+    /// table a context keeps from frame to frame), after a large content or a small one, and a reused
     /// decoder reads them back. One stream disposed of twice puts its codec back once, so that two
     /// streams open at once never share one.
     /// </summary>
