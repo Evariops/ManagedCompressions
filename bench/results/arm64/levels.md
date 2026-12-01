@@ -8,6 +8,12 @@ data. × is the managed speed over the native speed.
 dotnet run -c Release --project bench/ManagedCompressions.Bench -- --codecs zstd,lz4 --seconds 3
 ```
 
+LZ4's levels 2 to 12 were measured here against `LZ4_compress_HC_extStateHC`, which clears 256 KiB of
+tables before every block: on the JSON records, that clearing is most of what the table shows. The bench
+now runs them on a state kept from block to block, as the managed compressor keeps its tables, and against
+lz4 1.11.1 (NativeCompressions.LZ4 1.3.4): see the x64 results, measured again that way. These await a new
+run.
+
 ### zstd, silesia
 
 | level | ratio native | ratio managed | compression native | compression managed | × | decompression native | decompression managed | × |

@@ -1,7 +1,7 @@
 # Level by level, AMD Ryzen 9 7950X (x64), JIT
 
 `bench/ManagedCompressions.Bench`: NativeCompressions.Zstandard 1.3.0 (zstd 1.5.7) and NativeCompressions.LZ4
-1.2.0 (lz4 1.10.0) against the managed codecs, timed in alternating rounds on one thread, in MB/s of
+1.3.4 (lz4 1.11.1; LZ4's tables measured again on 2026-12-01, see below) against the managed codecs, timed in alternating rounds on one thread, in MB/s of
 uncompressed data, each figure the median of its rounds. × is the managed speedup over the native one,
 taken round by round, with its 95% interval; an interval covers its own process only (see below).
 
@@ -19,19 +19,36 @@ cache, as for the previous results. The native speeds came out at 0.97 to 1.12 t
 run, 1.001 on average.
 
 The code is compiled anew in each process, and where it lands moves a few cases by several percent from
-process to process. Three cases of that run came out unlike every other process that measured them: zstd's
+process to process. Two cases of that run came out unlike every other process that measured them: zstd's
 compression of the JSON records at levels 1 and 3 (1.22× and 1.02×, against 1.28× to 1.32× and 1.15× to
 1.23× in three more processes of the JSON records, and no change at all in an A/B of six pairs of processes
-against the previous results' commit), and LZ4's compression of the JSON records at level 3 (1.42×, where
-level 6 ran at 2.17×, against 2.19× to 2.34× in three more processes of LZ4's three workloads). The rows of
-the JSON records, zstd's with and without the dictionary and LZ4's, are the median of those three
-processes.
+against the previous results' commit). The rows of zstd's JSON records, with and without the dictionary,
+are the median of those three processes.
 
-LZ4's decompression of the 64 KiB pages depends on the process too, and the slower outcome is not an
-exception: 0.86× to 0.90× in that run and in two of the three LZ4 processes, 1.00× in the third. Three
-processes that decoded the pages alone, without silesia.tar whole first, ran at 0.98× to 1.01×, as did the
-runs of levels 1, 3 and 9 in [`dotnet10`](dotnet10/README.md). The rows are that run's; the previous
-results showed one of the faster processes.
+### LZ4, measured again on 2026-12-01
+
+LZ4's tables were measured again at `main`'s d9fe30a, against NativeCompressions.LZ4 1.3.4, which ships
+lz4 1.11.1, the version the compressors write the bytes of:
+
+```sh
+dotnet run -c Release -f net11.0 --project bench/ManagedCompressions.Bench -- --codecs lz4 --seconds 3 --core 2
+```
+
+lz4's high-compression levels now run on a state kept from block to block, `LZ4_resetStreamHC_fast` then
+`LZ4_compress_HC_continue` (what `LZ4_compress_HC_extStateHC_fastReset` does, which NativeCompressions'
+library does not export), as the managed compressor keeps its tables. The earlier tables compared them with
+`LZ4_compress_HC_extStateHC`, which clears 256 KiB of tables before every block: on the JSON records, that
+clearing was most of what they measured (3.42× at level 2, 1.73× at level 9). The fast levels still go
+through `LZ4_compress_fast_extState`, which clears 16 KiB as `LZ4_compress_default` does: lz4's fast-reset
+variant writes other bytes on small blocks.
+
+No other benchmark ran meanwhile, but a few threads of other programs did, about four logical processors
+of thirty-two. silesia.tar whole and its 64 KiB pages come from one process, the JSON records from three
+more, each row the median of the three. Level 9 of the JSON records depends on the process: 0.88× to 0.92×
+in those three, 0.59× to 0.73× in three others, the code the JIT makes of the hash chains differing from
+one process to the next (it is compiled with a synthesized profile); compiled at once, without tiers, it
+ran at 0.64× in five processes out of five. The pages decoded at 0.95× to 0.98× in this run, where earlier
+runs saw 0.86× to 1.01× depending on the process.
 
 ### zstd, silesia
 
@@ -89,33 +106,33 @@ results showed one of the faster processes.
 
 | level | ratio native | ratio managed | compression native | compression managed | × | decompression native | decompression managed | × |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 1 | 2.101 | 2.101 | 1022 | 987 | 0.97× (0.96–0.97) | 6404 | 6524 | 1.02× (1.02–1.02) |
-| 2 | 2.378 | 2.378 | 463 | 460 | 0.99× (0.99–1.00) | 5570 | 5683 | 1.02× (1.02–1.02) |
-| 3 | 2.606 | 2.606 | 167 | 161 | 0.96× (0.94–0.97) | 5844 | 5948 | 1.02× (1.02–1.02) |
-| 6 | 2.704 | 2.704 | 94.3 | 90.1 | 0.96× (0.95–0.96) | 6061 | 6167 | 1.02× (1.02–1.02) |
-| 9 | 2.721 | 2.721 | 56.8 | 54.0 | 0.95× (0.95–0.95) | 6114 | 6218 | 1.02× (1.02–1.02) |
-| 12 | 2.743 | 2.743 | 18.8 | 17.5 | 0.93× (0.93–0.93) | 6288 | 6362 | 1.01× (1.01–1.01) |
+| 1 | 2.113 | 2.113 | 1035 | 938 | 0.91× (0.91–0.91) | 6517 | 6360 | 0.98× (0.98–0.98) |
+| 2 | 2.399 | 2.399 | 458 | 420 | 0.91× (0.90–0.92) | 5633 | 5521 | 0.98× (0.98–0.98) |
+| 3 | 2.606 | 2.606 | 151 | 149 | 0.99× (0.99–0.99) | 5916 | 5725 | 0.97× (0.97–0.97) |
+| 6 | 2.704 | 2.704 | 86.3 | 84.1 | 0.97× (0.96–0.98) | 6165 | 5930 | 0.96× (0.96–0.97) |
+| 9 | 2.721 | 2.721 | 52.6 | 51.4 | 0.98× (0.98–0.98) | 6233 | 6007 | 0.96× (0.96–0.96) |
+| 12 | 2.743 | 2.743 | 19.3 | 18.8 | 0.97× (0.97–0.98) | 6568 | 6303 | 0.96× (0.96–0.96) |
 
 ### lz4, silesia-64k
 
 | level | ratio native | ratio managed | compression native | compression managed | × | decompression native | decompression managed | × |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 1 | 2.069 | 2.069 | 966 | 909 | 0.94× (0.94–0.94) | 5198 | 4655 | 0.90× (0.89–0.90) |
-| 2 | 2.251 | 2.251 | 378 | 386 | 1.02× (1.02–1.02) | 5626 | 4999 | 0.89× (0.89–0.89) |
-| 3 | 2.409 | 2.409 | 186 | 179 | 0.97× (0.97–0.97) | 5900 | 5179 | 0.88× (0.88–0.88) |
-| 6 | 2.467 | 2.467 | 119 | 114 | 0.96× (0.96–0.96) | 6081 | 5258 | 0.86× (0.86–0.87) |
-| 9 | 2.476 | 2.476 | 81.7 | 75.1 | 0.92× (0.92–0.92) | 6142 | 5338 | 0.87× (0.87–0.87) |
-| 12 | 2.490 | 2.490 | 26.7 | 24.7 | 0.93× (0.92–0.93) | 6243 | 5496 | 0.88× (0.88–0.88) |
+| 1 | 2.084 | 2.084 | 936 | 881 | 0.94× (0.94–0.94) | 5284 | 5178 | 0.98× (0.98–0.98) |
+| 2 | 2.266 | 2.266 | 370 | 343 | 0.93× (0.92–0.93) | 5754 | 5643 | 0.98× (0.98–0.98) |
+| 3 | 2.409 | 2.409 | 168 | 166 | 0.99× (0.99–1.00) | 5969 | 5718 | 0.96× (0.95–0.96) |
+| 6 | 2.467 | 2.467 | 108 | 106 | 0.98× (0.96–0.98) | 6148 | 5931 | 0.96× (0.96–0.97) |
+| 9 | 2.476 | 2.476 | 74.7 | 71.0 | 0.95× (0.94–0.95) | 6220 | 5900 | 0.95× (0.95–0.95) |
+| 12 | 2.490 | 2.490 | 27.7 | 26.6 | 0.96× (0.96–0.96) | 6460 | 6118 | 0.95× (0.95–0.95) |
 
 ### lz4, github
 
 | level | ratio native | ratio managed | compression native | compression managed | × | decompression native | decompression managed | × |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 1 | 2.289 | 2.289 | 1851 | 2146 | 1.16× (1.16–1.16) | 10199 | 10879 | 1.07× (1.07–1.07) |
-| 2 | 2.345 | 2.345 | 370 | 1265 | 3.42× (3.41–3.42) | 10461 | 10967 | 1.05× (1.05–1.05) |
-| 3 | 2.364 | 2.364 | 295 | 651 | 2.20× (2.20–2.21) | 10652 | 11116 | 1.04× (1.04–1.04) |
-| 6 | 2.364 | 2.364 | 294 | 646 | 2.20× (2.19–2.20) | 10596 | 11056 | 1.04× (1.04–1.04) |
-| 9 | 2.364 | 2.364 | 294 | 510 | 1.73× (1.73–1.74) | 10652 | 11086 | 1.04× (1.04–1.04) |
-| 12 | 2.364 | 2.364 | 109 | 115 | 1.05× (1.05–1.06) | 9807 | 10250 | 1.05× (1.05–1.05) |
+| 1 | 2.296 | 2.296 | 1740 | 2039 | 1.17× (1.17–1.17) | 10098 | 10328 | 1.02× (1.02–1.02) |
+| 2 | 2.345 | 2.345 | 1226 | 1138 | 0.93× (0.93–0.93) | 10024 | 10461 | 1.05× (1.04–1.05) |
+| 3 | 2.364 | 2.364 | 560 | 530 | 0.94× (0.94–0.95) | 10123 | 10569 | 1.04× (1.04–1.04) |
+| 6 | 2.364 | 2.364 | 550 | 537 | 0.98× (0.97–0.98) | 10515 | 10487 | 1.00× (1.00–1.00) |
+| 9 | 2.364 | 2.364 | 552 | 488 | 0.89× (0.88–0.89) | 10487 | 10461 | 0.99× (0.99–0.99) |
+| 12 | 2.364 | 2.364 | 153 | 136 | 0.89× (0.89–0.89) | 10123 | 10596 | 1.05× (1.05–1.05) |
 
 Throughputs in MB/s of uncompressed data (10^6 bytes a second), median of the rounds; a crowd's (a set named `x N`) are N threads' together. × is the managed speedup over the native one, paired round by round, with its 95% interval where measured. Decompression decodes the native side's output at each level. ≠ marks an output that differs from the native one where it should not, or that does not read back.
