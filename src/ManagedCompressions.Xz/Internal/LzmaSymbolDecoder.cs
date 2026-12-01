@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Xz.Internal;
@@ -198,13 +199,39 @@ internal sealed unsafe class LzmaSymbolDecoder
     /// <param name="flags">LZMA1 and streaming: how the range decoder starts, where the decoding pauses, how the data ends.</param>
     public LzmaStatus DecodeChunk(
         byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd,
-        LzmaFlags flags = LzmaFlags.None)
+        LzmaFlags flags = LzmaFlags.None) =>
+        flags == LzmaFlags.None
+            ? Decode<Chunk>(input, inputEnd, out consumed, sinceReset, dictionarySize, ref position, chunkEnd, outputEnd, LzmaFlags.None)
+            : Decode<Flagged>(input, inputEnd, out consumed, sinceReset, dictionarySize, ref position, chunkEnd, outputEnd, flags);
+
+    /// <summary>How <see cref="Decode"/> is compiled: for LZMA2's chunks, without flags, or for any flags.</summary>
+    private interface IMode
+    {
+        /// <summary>No flag: what the JIT then leaves out of the loop, the pauses and the end of payload marker.</summary>
+        static abstract bool Plain { get; }
+    }
+
+    private struct Chunk : IMode
+    {
+        public static bool Plain => true;
+    }
+
+    private struct Flagged : IMode
+    {
+        public static bool Plain => false;
+    }
+
+    /// <inheritdoc cref="DecodeChunk"/>
+    private LzmaStatus Decode<TMode>(
+        byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd,
+        LzmaFlags flags)
+        where TMode : struct, IMode
     {
         consumed = 0;
         uint range;
         uint code;
         byte* inp;
-        if ((flags & LzmaFlags.Resume) != 0)
+        if (!TMode.Plain && (flags & LzmaFlags.Resume) != 0)
         {
             range = _range;
             code = _code;
@@ -239,12 +266,12 @@ internal sealed unsafe class LzmaSymbolDecoder
         byte* pos = position;
 
         // Streaming: the decoding pauses between symbols short of input or of room for the longest match.
-        bool moreInput = (flags & LzmaFlags.MoreInput) != 0;
-        byte* roomEnd = (flags & LzmaFlags.KeepRoom) != 0 ? outputEnd - LzmaSymbolEncoder.MatchLenMax : null;
+        bool moreInput = !TMode.Plain && (flags & LzmaFlags.MoreInput) != 0;
+        byte* roomEnd = !TMode.Plain && (flags & LzmaFlags.KeepRoom) != 0 ? outputEnd - LzmaSymbolEncoder.MatchLenMax : null;
 
         // LZMA1: the end of payload marker, a match at the distance 2^32 - 1, ends data of an unknown
         // size, or may come once a known size is decoded; once it is, any symbol but the marker is corrupt.
-        bool endMarkerValid = (flags & LzmaFlags.EndMarkerRequired) != 0;
+        bool endMarkerValid = !TMode.Plain && (flags & LzmaFlags.EndMarkerRequired) != 0;
         bool sizeEnded = false;
 
         // The input runs without checks up to fastEnd; past it, from the tail's copy of the last bytes.
@@ -323,7 +350,7 @@ internal sealed unsafe class LzmaSymbolDecoder
                         code = (code << 8) | *inp++;
                     }
 
-                    if (code == 0 || (flags & LzmaFlags.EndMarkerAllowed) == 0)
+                    if (code == 0 || TMode.Plain || (flags & LzmaFlags.EndMarkerAllowed) == 0)
                     {
                         status = code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
                         break;
@@ -575,7 +602,16 @@ internal sealed unsafe class LzmaSymbolDecoder
                 byte* from = pos - rep0 - 1;
                 Bounds.Within(from, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
                 Bounds.Within(pos, count, pos, limit);
-                if (rep0 + 1 >= (nuint)count)
+                if (room - count >= 16)
+                {
+                    // A match is a few bytes: copied in wide steps, each read after the step before it is
+                    // written, up to 15 bytes past its end, which the output has room for below its limit
+                    // and which the next symbols write over.
+                    Bounds.Within(pos, count + 15, pos, limit);
+                    Bounds.Within(from, count + 15, HistoryStart(position, sinceReset, dictionarySize), limit);
+                    CopyMatch(pos, from, count, rep0);
+                }
+                else if (rep0 + 1 >= (nuint)count)
                 {
                     Buffer.MemoryCopy(from, pos, count, count);
                 }
@@ -607,6 +643,50 @@ internal sealed unsafe class LzmaSymbolDecoder
         _code = code;
         position = pos;
         return status;
+    }
+
+    /// <summary>
+    /// A match of <paramref name="count"/> bytes from <paramref name="from"/>, <paramref name="distance"/> + 1
+    /// bytes back: 16 bytes a step from a distance of 16, 8 from 8, one byte repeated at the distance of 1,
+    /// a byte at a time below. Each step reads what the steps before it wrote, as the format means; the
+    /// steps write up to 15 bytes past the match, which the caller has room for.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopyMatch(byte* pos, byte* from, nint count, uint distance)
+    {
+        byte* end = pos + count;
+        if (distance >= 15)
+        {
+            do
+            {
+                Vector128.Store(Vector128.Load(from), pos);
+                pos += 16;
+                from += 16;
+            }
+            while (pos < end);
+        }
+        else if (distance >= 7)
+        {
+            do
+            {
+                Unsafe.WriteUnaligned(pos, Unsafe.ReadUnaligned<ulong>(from));
+                pos += 8;
+                from += 8;
+            }
+            while (pos < end);
+        }
+        else if (distance == 0)
+        {
+            Unsafe.InitBlockUnaligned(pos, *from, (uint)count);
+        }
+        else
+        {
+            do
+            {
+                *pos++ = *from++;
+            }
+            while (pos < end);
+        }
     }
 
     /// <summary>The first byte a distance may reach, for the assertions: the dictionary before the chunk.</summary>
