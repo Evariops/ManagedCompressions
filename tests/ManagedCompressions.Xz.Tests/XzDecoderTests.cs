@@ -179,6 +179,25 @@ public sealed class XzDecoderTests
     }
 
     [Fact]
+    public void TheStreamReadsByteByByte()
+    {
+        var random = new Random(23);
+        byte[] data = Shapes.Make(random, 20_000, 2);
+        byte[] file = XzSamples.Encode(data, 1, Check.Crc32, 0, 0, XzSamples.Layout.OneShot, random);
+        using var xz = new XzStream(new MemoryStream(file), CompressionMode.Decompress);
+        byte[] content = new byte[data.Length];
+        for (int i = 0; i < content.Length; i++)
+        {
+            int value = xz.ReadByte();
+            Assert.InRange(value, 0, 255);
+            content[i] = (byte)value;
+        }
+
+        Assert.True(data.AsSpan().SequenceEqual(content));
+        Assert.Equal(-1, xz.ReadByte());
+    }
+
+    [Fact]
     public async Task TheStreamReadsAsynchronously()
     {
         var random = new Random(17);
