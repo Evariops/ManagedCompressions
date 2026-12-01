@@ -275,8 +275,10 @@ has a smaller fixed cost per frame.
 lz4 clears its whole state before every block: 16 KiB for levels 1 and below, 256 KiB for levels 2 to 12.
 The managed compressor keeps its state from one block to the next, and numbers each block's positions
 past the last block's, so that whatever earlier blocks left reads exactly as a cleared entry. The bytes
-are unchanged, and small blocks skip that cost. The gain is smaller on x64, where native lz4 compresses
-these records up to 1.7× as fast as on arm64, and the managed code at 0.72 to 1.05 times its arm64 speed.
+are unchanged, and small blocks skip that cost. At levels 1 and below it still clears its table for
+blocks of 1 KiB and more: there, a table just cleared, all in the cache, saves more than its clearing
+costs. The gain is smaller on x64, where native lz4 compresses these records up to 1.7× as fast as on
+arm64, and the managed code at 0.72 to 1.05 times its arm64 speed.
 On large blocks the high-compression levels are slower, by up to 14 % on arm64 and 8 % on x64: their
 search through the hash chains is bound by memory latency.
 

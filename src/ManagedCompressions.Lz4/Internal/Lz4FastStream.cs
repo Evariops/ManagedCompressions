@@ -40,6 +40,15 @@ internal sealed unsafe class Lz4FastStream
 
     private const int AccelerationMax = 65537;
 
+    /// <summary>
+    /// Below this, <see cref="CompressFromCleared"/> leaves its table tagged rather than clearing it. A
+    /// larger block probes enough of the table for a cleared one, all in the cache once cleared, to pay
+    /// for its clearing: silesia in blocks of 2 KiB ran at 0.77x of lz4 tagged, 0.93x cleared. Below it,
+    /// the clearing costs more than it saves: 1.20x tagged against 0.95x cleared in blocks of 256 bytes,
+    /// and JSON records of 816 bytes on average run as fast either way.
+    /// </summary>
+    private const int TagBelow = 1024;
+
     internal enum TableKind : uint
     {
         Cleared = 0,
@@ -192,22 +201,25 @@ internal sealed unsafe class Lz4FastStream
 
     /// <summary>
     /// A block under 64 KiB plus 11 bytes, as lz4 compresses it from a cleared state
-    /// (<c>LZ4_initStream</c>, then <c>LZ4_compress_fast_extState_fastReset</c>), without clearing the
-    /// table: positions are numbered on from the block before, and an entry below the block's first
-    /// position reads as that position, which is what a cleared entry reads as. The table is cleared
-    /// only when the numbering would pass 16 bits. The state left is not lz4's: anything else clears
-    /// the table before using it.
+    /// (<c>LZ4_initStream</c>, then <c>LZ4_compress_fast_extState_fastReset</c>). From
+    /// <see cref="TagBelow"/> on, the table is cleared first. Below, it is not: positions are numbered on
+    /// from the block before, and an entry below the block's first position reads as that position,
+    /// which is what a cleared entry reads as; the table is cleared only when the numbering would pass
+    /// 16 bits. The state a tagged block leaves is not lz4's: anything else clears the table before
+    /// using it.
     /// </summary>
     public int CompressFromCleared(byte* src, int srcSize, byte* dst, int dstCapacity, int acceleration)
     {
         Debug.Assert((uint)srcSize < Limit64K, "a block for the 16-bit table");
         acceleration = ClampAcceleration(acceleration);
         int capacity = dstCapacity >= CompressBound(srcSize) ? CompressBound(srcSize) : dstCapacity;
-        if (_tableType != TableKind.Tagged || _currentOffset + (uint)srcSize >= 0xFFFF)
+        bool tagged = srcSize < TagBelow;
+        if (!tagged || _tableType != TableKind.Tagged || _currentOffset + (uint)srcSize >= 0xFFFF)
         {
             if (_tableType != TableKind.Cleared)
             {
                 Array.Clear(_tableArray);
+                _tableType = TableKind.Cleared;
             }
 
             _currentOffset = 0;
@@ -216,6 +228,11 @@ internal sealed unsafe class Lz4FastStream
         _dictCtx = null;
         _dictionary = null;
         _dictSize = 0;
+        if (!tagged)
+        {
+            return Generic<ByU16, NoDict, NoIssue>(src, dst, srcSize, capacity, acceleration);
+        }
+
         int result = Generic<ByU16, NoDict, TaggedTable>(src, dst, srcSize, capacity, acceleration);
         _tableType = TableKind.Tagged;
         return result;

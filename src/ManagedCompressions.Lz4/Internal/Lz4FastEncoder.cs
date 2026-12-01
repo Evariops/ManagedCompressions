@@ -13,10 +13,11 @@ namespace ManagedCompressions.Lz4.Internal;
 /// </summary>
 /// <remarks>
 /// <para>
-/// lz4 clears its 16 KiB table before every block. This one keeps its table from block to block and
-/// numbers positions on from where the last block ended: an entry left by an earlier block lies
-/// below the current block's first position, and reads as that first position, which is what a
-/// cleared entry reads as in lz4. Only when the numbering passes 1 GiB is the table cleared.
+/// lz4 clears its 16 KiB table before every block. This one does so from 1 KiB on
+/// (<see cref="ClearAbove"/>); below, it keeps its table from block to block and numbers positions on
+/// from where the last block ended: an entry left by an earlier block lies below the current block's
+/// first position, and reads as that first position, which is what a cleared entry reads as in lz4.
+/// Only when the numbering passes 1 GiB is that table cleared.
 /// </para>
 /// <para>
 /// Inputs under 64 KiB plus 11 bytes hash four bytes to 13 bits, as lz4's 16-bit table does; larger
@@ -41,9 +42,11 @@ internal sealed unsafe class Lz4FastEncoder
 
     /// <summary>
     /// Below this, a block keeps the tagged table rather than clearing one: 16 KiB cleared costs more
-    /// than such a block takes to compress, where for a larger one the clamp of every entry costs more.
+    /// than such a block saves. A larger block probes enough of the table for a cleared one, all in the
+    /// cache once cleared, to pay for its clearing: silesia in blocks of 2 KiB ran at 0.77x of lz4
+    /// tagged, 0.93x cleared; in blocks of 256 bytes, 1.25x tagged and 0.94x cleared.
     /// </summary>
-    private const int ClearAbove = 4096;
+    private const int ClearAbove = 1024;
 
     /// <summary>The table blocks of every size share, its entries tagged by the numbering.</summary>
     private readonly uint[] _table = GC.AllocateArray<uint>(TableSize, pinned: true);

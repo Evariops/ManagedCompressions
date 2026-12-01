@@ -43,7 +43,8 @@ internal sealed unsafe class Lz4FrameWriter
 
     /// <summary>
     /// The next frame is one small block from a fresh context (<see cref="Fresh"/>): compressed by
-    /// <see cref="Lz4FastStream.CompressFromCleared"/>, with no table to clear.
+    /// <see cref="Lz4FastStream.CompressFromCleared"/>, which reads its table as cleared, and clears it
+    /// only from 1 KiB on.
     /// </summary>
     private bool _freshSmall;
 
@@ -123,9 +124,8 @@ internal sealed unsafe class Lz4FrameWriter
         _freshSmall = false;
         if (_fromCleared)
         {
-            // A fresh context's one block, whose cleared table CompressFromCleared reads without
-            // clearing it. Not held as lz4's state: the next frame that is not such a block starts
-            // from a cleared table.
+            // A fresh context's one block, whose cleared table CompressFromCleared reads as such. Not
+            // held as lz4's state: the next frame that is not such a block starts from a cleared table.
             _fast ??= new Lz4FastStream();
             _holdsHigh = false;
         }
@@ -614,7 +614,8 @@ internal sealed unsafe class Lz4FrameWriter
     /// <summary>
     /// Forgets the compressor's state, as a fresh context: what <c>LZ4F_compressFrame</c> starts from,
     /// with a context of its own each time. <paramref name="smallBlock"/>: the frame's content is one
-    /// block under 64 KiB plus 11 bytes, which needs no cleared table at the fast levels.
+    /// block under 64 KiB plus 11 bytes, which <see cref="Lz4FastStream.CompressFromCleared"/> compresses
+    /// as from a cleared table at the fast levels.
     /// </summary>
     public void Fresh(bool smallBlock = false)
     {
