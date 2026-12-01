@@ -140,18 +140,15 @@ internal sealed unsafe class LzWindow
     }
 
     /// <summary>
-    /// Starts a stream: an empty window, empty hashes, as <c>lz_encoder_init</c> does. The buffers are
-    /// allocated the first time, then kept for the same sizes; <paramref name="windowSize"/> may hold
-    /// the window to less than <see cref="Size"/> when the input is known to be smaller.
+    /// Starts a stream: an empty window, empty hashes, as <c>lz_encoder_init</c> does. The hash tables
+    /// are allocated the first time, then kept; the window and the trees grow with the input
+    /// (<see cref="Fill"/>), and are kept too. <paramref name="windowSize"/> may hold the window to less
+    /// than <see cref="Size"/> when the input is known to be smaller.
     /// </summary>
     public void Init(uint windowSize)
     {
         // Held to the input, the window keeps the room after it that liblzma's keeps, so that it never moves.
         uint size = (uint)Math.Min(Size, (long)windowSize + KeepSizeAfter);
-        if (_buffer.Length < size + CompareExtra)
-        {
-            _buffer = GC.AllocateUninitializedArray<byte>((int)(size + CompareExtra), pinned: true);
-        }
 
         // The hash tables keep the last stream's positions. Rather than clear them, the positions start
         // past them by the cyclic size: every old one is then as far as an empty one, a zero, is from
@@ -176,18 +173,68 @@ internal sealed unsafe class LzWindow
         ReadLimit = 0;
         WritePos = 0;
         Pending = 0;
-
-        if (_son.Length < SonsCount)
-        {
-            _son = GC.AllocateUninitializedArray<uint>((int)SonsCount, pinned: true);
-        }
-
+        _filled = 0;
         CyclicPos = 0;
         Action = ActionRun;
     }
 
     /// <summary>The memory the buffers hold.</summary>
     public long RetainedBytes => _buffer.Length + (4L * _hash.Length) + (4L * _son.Length);
+
+    /// <summary>
+    /// Between streams, lets go of the window and the trees when they hold more than
+    /// <paramref name="limit"/>: they grow again with the next input. The hash tables, whose size the
+    /// options fix and which a new encoder would clear, are kept.
+    /// </summary>
+    public void Trim(long limit)
+    {
+        if (_buffer.Length + (4L * _son.Length) > limit)
+        {
+            _buffer = [];
+            _son = [];
+        }
+    }
+
+    /// <summary>The input taken since the stream started: no more positions than that are hashed.</summary>
+    private ulong _filled;
+
+    /// <summary>The least the window or the trees grow to from empty, in bytes.</summary>
+    private const int GrowthMin = 1 << 16;
+
+    /// <summary>
+    /// Grows the window to hold <paramref name="count"/> more bytes and the trees to hold their
+    /// positions: liblzma allocates both whole, a dictionary's worth (at preset 6, 12 MiB of window and
+    /// 64 MiB of trees, for an input of any size). A position's entry in the trees is its number since
+    /// the stream started, modulo the cyclic size: an input of n bytes uses the first n + 1 of them.
+    /// Both grow by doubling, up to their whole size, the entries in use copied.
+    /// </summary>
+    private void Grow(uint count)
+    {
+        long needed = (long)WritePos + count + CompareExtra;
+        if (_buffer.Length < needed)
+        {
+            long length = Math.Min((long)Size + CompareExtra, Math.Max(needed, Math.Max(2L * _buffer.Length, GrowthMin)));
+            byte[] buffer = GC.AllocateUninitializedArray<byte>((int)length, pinned: true);
+            _buffer.AsSpan(0, (int)WritePos).CopyTo(buffer);
+            _buffer = buffer;
+        }
+
+        uint perPosition = SonsCount / CyclicSize;
+        long positions = (long)Math.Min(_filled + count + 1, CyclicSize);
+        long entries = positions * perPosition;
+        if (_son.Length < entries)
+        {
+            long length = Math.Min(SonsCount, Math.Max(entries, Math.Max(2L * _son.Length, GrowthMin / sizeof(uint))));
+            uint[] son = GC.AllocateUninitializedArray<uint>((int)length, pinned: true);
+
+            // The entries of the positions so far: the first ones, or all of them once they wrapped around.
+            long used = (long)Math.Min(_filled + 1, CyclicSize) * perPosition;
+            _son.AsSpan(0, (int)Math.Min(used, _son.Length)).CopyTo(son);
+            _son = son;
+        }
+
+        _filled += count;
+    }
 
     /// <summary>
     /// Copies input into the window, as <c>fill_window</c> does for the first filter: moves the
@@ -202,6 +249,7 @@ internal sealed unsafe class LzWindow
         }
 
         int copy = (int)Math.Min((uint)(input.Length - inPos), Size - WritePos);
+        Grow((uint)copy);
         input.Slice(inPos, copy).CopyTo(_buffer.AsSpan((int)WritePos));
         inPos += copy;
         WritePos += (uint)copy;
@@ -333,7 +381,8 @@ internal sealed unsafe class LzWindow
             _hash[i] = _hash[i] <= subvalue ? 0 : _hash[i] - subvalue;
         }
 
-        for (int i = 0; i < SonsCount; i++)
+        // The trees as far as they have grown: the entries past them are a former stream's, never read.
+        for (int i = 0; i < Math.Min(SonsCount, _son.Length); i++)
         {
             _son[i] = _son[i] <= subvalue ? 0 : _son[i] - subvalue;
         }
