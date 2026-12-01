@@ -26,13 +26,17 @@ internal static class Lz4FrameTargets
     /// <c>[flags][stream]</c>. Flags: bits 0 and 1, the stream fed whole, a byte, 7 bytes or 4099 bytes
     /// at a time; bits 2 and 3, the destination: 8 MiB, a byte, 1000 bytes or 70 000 bytes, given again
     /// once full; bit 4, the checksums not verified (by both); bit 5, legacy frames read (checksums
-    /// verified).
+    /// verified); bit 6, every frame of the stream decoded, one after the other, by the same decoder
+    /// (not with legacy frames); bit 7, the destination against the lower guard page rather than the
+    /// upper one, so that a read before it faults.
     /// </summary>
     /// <remarks>
-    /// The decoder must return a status, never consume or write past what it is given, and read the
-    /// first frame as lz4's <c>LZ4F_decompress</c> does, given the whole stream: the same content, or
-    /// the same refusal with the same error; or, where they differ by design, refuse a match at offset
-    /// zero, or decode a block lz4 refuses for its end-of-block rules (see <see cref="Lz4FrameDecoder"/>).
+    /// The decoder must return a status, never consume or write past what it is given, and read each
+    /// frame it reads as lz4's <c>LZ4F_decompress</c> does, given the rest of the stream: the same
+    /// content, or the same refusal with the same error; or, where they differ by design, refuse a match
+    /// at offset zero, or decode a block lz4 refuses for its end-of-block rules (see
+    /// <see cref="Lz4FrameDecoder"/>). Frame after frame, a decoder that kept anything of the frame
+    /// before (its history, its count of content given out) reads the next one otherwise.
     /// </remarks>
     public static void Decompress(ReadOnlySpan<byte> input)
     {
@@ -52,16 +56,49 @@ internal static class Lz4FrameTargets
         int room = ((flags >> 2) & 3) switch { 0 => MaxContent, 1 => 1, 2 => 1000, _ => 70_000 };
         bool legacy = (flags & 0x20) != 0;
         bool skipChecksums = (flags & 0x10) != 0 && !legacy;
+        bool everyFrame = (flags & 0x40) != 0 && !legacy;
         Lz4FrameDecoder decoder = legacy ? Legacy : skipChecksums ? Unchecked : Decoder;
 
         Span<byte> src = Source.AtEnd(stream.Length);
         stream.CopyTo(src);
-        Span<byte> dst = Destination.AtEnd(room);
+        Span<byte> dst = (flags & 0x80) != 0 ? Destination.AtStart(room) : Destination.AtEnd(room);
 
         decoder.Reset();
-        Content.Clear();
         int position = 0;
-        OperationStatus status;
+        for (int frame = 0; frame < 32; frame++)
+        {
+            int start = position;
+            if (!DecodeFrame(src, dst, chunk, decoder, ref position, out OperationStatus status))
+            {
+                return;
+            }
+
+            if (legacy && stream.Length >= 4 && BitConverter.ToUInt32(stream) == 0x184C2102)
+            {
+                // lz4frame does not read legacy frames: nothing to compare with.
+                return;
+            }
+
+            NativeLz4.FrameResult expected = Compare(stream[start..], status, decoder, skipChecksums);
+            if (!everyFrame || status != OperationStatus.Done || position == src.Length)
+            {
+                return;
+            }
+
+            if (expected.Error == 0 && expected.Ended && expected.Consumed != position - start)
+            {
+                throw new FuzzFailure($"frame {frame} ends after {position - start} bytes, where lz4 ends it after {expected.Consumed}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// One frame from <paramref name="position"/>, fed <paramref name="chunk"/> bytes at a time, its
+    /// content gathered into <see cref="Content"/>; false when it grows past what the target keeps.
+    /// </summary>
+    private static bool DecodeFrame(Span<byte> src, Span<byte> dst, int chunk, Lz4FrameDecoder decoder, ref int position, out OperationStatus status)
+    {
+        Content.Clear();
         while (true)
         {
             int take = Math.Min(chunk, src.Length - position);
@@ -75,7 +112,7 @@ internal static class Lz4FrameTargets
             Content.AddRange(dst[..written]);
             if (Content.Count > MaxContent)
             {
-                return;
+                return false;
             }
 
             if (status == OperationStatus.NeedMoreData)
@@ -87,7 +124,7 @@ internal static class Lz4FrameTargets
 
                 if (position == src.Length)
                 {
-                    break;
+                    return true;
                 }
             }
             else if (status == OperationStatus.DestinationTooSmall)
@@ -99,21 +136,19 @@ internal static class Lz4FrameTargets
             }
             else
             {
-                break;
+                return true;
             }
         }
+    }
 
-        if (legacy && stream.Length >= 4 && BitConverter.ToUInt32(stream) == 0x184C2102)
-        {
-            // lz4frame does not read legacy frames: nothing to compare with.
-            return;
-        }
-
+    /// <summary>The frame <see cref="Content"/> holds against lz4's reading of <paramref name="stream"/>'s first frame; lz4's reading.</summary>
+    private static NativeLz4.FrameResult Compare(ReadOnlySpan<byte> stream, OperationStatus status, Lz4FrameDecoder decoder, bool skipChecksums)
+    {
         NativeLz4.FrameResult expected = NativeLz4.DecompressFrame(stream, skipChecksums: skipChecksums);
         Lz4Error error = decoder.LastError;
         if (status == OperationStatus.InvalidData && error == Lz4Error.DecompressionFailed && Lz4Scan.FrameHasZeroOffset(stream))
         {
-            return;
+            return expected;
         }
 
         if (expected.Error != 0)
@@ -126,7 +161,7 @@ internal static class Lz4FrameTargets
                     throw new FuzzFailure($"lz4 refuses a block after {expected.Content.Length} bytes; the decoder, which may decode it, stopped at {Content.Count}");
                 }
 
-                return;
+                return expected;
             }
 
             if (status != OperationStatus.InvalidData || error != lz4)
@@ -134,7 +169,7 @@ internal static class Lz4FrameTargets
                 throw new FuzzFailure($"lz4 refuses the frame ({lz4}); the decoder: {status} {error}");
             }
 
-            return;
+            return expected;
         }
 
         if (expected.Ended)
@@ -149,13 +184,15 @@ internal static class Lz4FrameTargets
                 throw new FuzzFailure($"decoded {Content.Count} bytes, where lz4 gives {expected.Content.Length}, or other ones");
             }
 
-            return;
+            return expected;
         }
 
         if (status != OperationStatus.NeedMoreData)
         {
             throw new FuzzFailure($"lz4 needs more of the frame; the decoder: {status} {error}");
         }
+
+        return expected;
     }
 
     private static readonly Dictionary<int, Lz4FrameCompressor> Compressors = [];
@@ -352,6 +389,24 @@ internal static class Lz4FrameTargets
                 byte[] frame = NativeLz4.CompressFrame(data.AsSpan(0, random.Next(data.Length)), prefs);
                 yield return [(byte)random.Next(64), .. frame];
             }
+        }
+
+        // Frames of linked blocks one after the other, for one decoder, into destinations smaller than a
+        // block placed against the lower guard page: each frame's history must be its own.
+        for (int variant = 0; variant < 4; variant++)
+        {
+            var frames = new List<byte>();
+            for (int f = 0; f < 3; f++)
+            {
+                byte[] data = DataKinds.Generate(DataKinds.All[(variant + f) % DataKinds.All.Length], 40_000 + (f * 50_000), 20 + f);
+                frames.AddRange(NativeLz4.CompressFrame(data, new NativeLz4.Preferences
+                {
+                    FrameInfo = new NativeLz4.FrameInfo { BlockSizeId = 4, ContentChecksumFlag = f & 1 },
+                    CompressionLevel = variant * 3,
+                }));
+            }
+
+            yield return [(byte)(0xC0 | ((2 + (variant & 1)) << 2) | ((variant >> 1) * 3)), .. frames];
         }
 
         yield return [0, 0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
