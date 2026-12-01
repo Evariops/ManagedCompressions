@@ -362,8 +362,12 @@ public sealed partial class ZstdDecompressor
     /// and of its length, which they are checked against: when both are those of the dictionary they
     /// were built from, they are taken as they are.
     /// </para>
+    /// <para>
+    /// The history is the content alone, past the header of a zstd-format dictionary, as libzstd's
+    /// <c>ZSTD_decompress_usingDict</c> makes it (see <see cref="DecoderDictionary"/>).
+    /// </para>
     /// </remarks>
-    /// <returns>The history: the dictionary, or its copy.</returns>
+    /// <returns>The history: the dictionary's content, or its copy.</returns>
     private ReadOnlySpan<byte> UseDictionary(ReadOnlySpan<byte> dictionary, out DictionaryEntropy? entropy, out uint id)
     {
         entropy = null;
@@ -378,6 +382,9 @@ public sealed partial class ZstdDecompressor
         {
             entropy = LoadCallEntropy(dictionary);
             id = entropy.Id;
+
+            // The content alone: _callEntropyLength is the header's length, cached tables or not.
+            dictionary = dictionary.Slice(_callEntropyLength);
         }
 
         if (dictionary.Length <= CopiedDictionaryMax)

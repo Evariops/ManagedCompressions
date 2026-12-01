@@ -82,7 +82,27 @@ internal sealed unsafe class GuardedBuffer : IDisposable
     public Span<byte> AtStart(int length) =>
         _fallback is not null ? _fallback.AsSpan(0, length) : new Span<byte>(_usable, length);
 
+    /// <summary><see cref="AtEnd"/> as a <see cref="Memory{T}"/>, for the asynchronous APIs.</summary>
+    public Memory<byte> MemoryAtEnd(int length) =>
+        _fallback is not null ? _fallback.AsMemory(_fallback.Length - length) : new Unmanaged(_usable + _usableLength - length, length).Memory;
+
     public int Capacity => _fallback?.Length ?? _usableLength;
+
+    /// <summary>Memory outside the managed heap, which needs no pinning.</summary>
+    private sealed class Unmanaged(byte* pointer, int length) : System.Buffers.MemoryManager<byte>
+    {
+        public override Span<byte> GetSpan() => new(pointer, length);
+
+        public override System.Buffers.MemoryHandle Pin(int elementIndex = 0) => new(pointer + elementIndex);
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+        }
+    }
 
     public void Dispose()
     {

@@ -39,6 +39,8 @@ an access may use, which the pages around the buffer cannot tell apart.
 | `lzma-compress` | `[preset][options][seed][content]` | `LzmaEncoder` given the pieces the seed draws, then the end, into destinations of a byte to 128 KiB: the bytes of `lzma_alone_encoder` given the same, presets 0 to 9 and extreme, LZMA options drawn from a byte; they decode back |
 | `lzma-raw-decompress` | `[flags][seed][lc lp pb][dictionary][data]` | `LzmaRawDecoder`, LZMA1 of a known or unknown size or LZMA2, handed the data in pieces of a byte to all of it into destinations of a byte to 128 KiB, which the seed draws: every call within its spans, the verdict and content of `lzma_raw_decoder` given the whole data, nothing taken past its end |
 | `lzma-raw-compress` | `[format and preset][end and action][seed][content]` | `LzmaRawEncoder` given the pieces the seed draws, each followed by nothing or (LZMA2) a sync flush, then the end, into destinations of a byte to 128 KiB: the bytes of `lzma_raw_encoder` given the same, LZMA1 with or without the end of payload marker, LZMA2; they decode back |
+| `isolation-decompress` | `[codec][earlier length, 2 bytes][earlier][probe]` | the probe through a new Zstd or Brotli decoder (one-shot or streaming), with the shared array pool filled with one byte, then with another, and through a decoder kept from input to input that decoded the earlier input first: the same verdict, the same bytes taken and written, and the same whole destination, past the content too (`regressions/isolation-decompress/window-reach-after-restart`, GHSA-99cf-26f8-vjpp) |
+| `isolation-compress` | `[level][codec][earlier length, 2 bytes][earlier][probe]` | the probe through a new Zstd, Brotli or LZ4 compressor (one-shot or streaming), into a destination of zeros, then of ones, and through a compressor that compressed the earlier input first: the same bytes, so the same size |
 
 The flags and the exact rules are in [`Targets.cs`](ManagedCompressions.Fuzz/Targets.cs). The LZ4 decoder
 departs from lz4 on three kinds of blocks, all by design. It decodes blocks that break the format's
@@ -52,6 +54,9 @@ decompressor, which stops at the destination's end, reports no room. The target 
 The Zstandard decoder refuses the formats before v0.8, whose magic numbers RFC 8878 does not define. The
 libzstd NativeCompressions ships decodes them, and libFuzzer found one at once:
 `regressions/zstd-decompress/legacy-v05-magic`.
+It also refuses an offset into the header of a zstd-format dictionary (its tables and repeat offsets),
+which libzstd 1.5.7's prepared dictionaries let a frame reach and 1.6.0 refuses (zstd's commit
+56b0b168): `zstd-decompress` excuses it only where libzstd 1.6.0's one-shot decoder refuses the frame too.
 
 In pieces, the streaming decoder refuses a few more frames that libzstd's streaming decoder goes past.
 libzstd decodes a frame whose window is over the limit in one pass when it holds the whole frame and room
@@ -65,7 +70,8 @@ a content overflow its declared size (`regressions/zstd-stream-decompress/conten
 Last, libzstd 1.5.7's streaming decoder lets an offset reach past the window: back into what its buffer
 held before it restarted (`regressions/zstd-stream-decompress/offset-past-the-window`), or into the
 dictionary once a window is decoded. libzstd 1.6.0 refuses such an offset (zstd's commit 0c9d2975), and
-so does `ZstdDecoder`.
+so does `ZstdDecoder`: the target excuses it only where libzstd 1.6.0's decoder, which
+`tools/native-ref/build.sh dec` builds, refuses the frame too.
 
 ## In CI
 

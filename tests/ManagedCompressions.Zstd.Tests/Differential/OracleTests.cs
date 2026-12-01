@@ -15,6 +15,24 @@ public sealed class OracleTests
     [Fact]
     public void The_oracle_is_libzstd_1_5_7() => Assert.Equal(10507u, NativeZstd.VersionNumber);
 
+    /// <summary>
+    /// The decoders' second oracle, libzstd 1.6.0's decoder (tools/native-ref/build.sh dec): skipped where it
+    /// has not been built, and failed in CI, which builds it.
+    /// </summary>
+    [Fact]
+    public void The_decoders_oracle_is_libzstd_1_6_0()
+    {
+        if (LibzstdDecoder.Instance is not { } decoder)
+        {
+            const string Message = "libzstd 1.6.0's decoder is not built: tools/native-ref/build.sh dec";
+            Assert.SkipWhen(Environment.GetEnvironmentVariable("CI") != "true", Message);
+            Assert.Fail(Message);
+            return;
+        }
+
+        Assert.Equal(10600u, decoder.VersionNumber);
+    }
+
 #if NET11_0_OR_GREATER
     public static TheoryData<string, int, bool> Frames()
     {

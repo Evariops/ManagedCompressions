@@ -8,9 +8,11 @@ namespace ManagedCompressions.Zstd.Internal;
 /// offsets, which every frame decoded with it starts from.
 /// </summary>
 /// <remarks>
-/// As libzstd's <c>ZSTD_DDict</c>, the history a frame can reach back into is the whole buffer given,
-/// header and tables included: the content proper is its tail, so a valid offset lands on the same
-/// bytes either way.
+/// The history a frame can reach back into is the content alone, after the header of a zstd-format
+/// dictionary (magic number, identifier, tables, repeat offsets): an offset into the header is corrupt,
+/// as libzstd 1.6.0 rules for its <c>ZSTD_DDict</c> (zstd's commit 56b0b168) and as its one-shot decoder
+/// given the dictionary's bytes always did. libzstd 1.5.7's <c>ZSTD_DDict</c> let frames reach the whole
+/// buffer.
 /// </remarks>
 internal sealed class DecoderDictionary
 {
@@ -27,14 +29,17 @@ internal sealed class DecoderDictionary
         Length = content.Length;
     }
 
-    /// <summary>The content, then <see cref="Margin"/> bytes nothing reads as content.</summary>
+    /// <summary>The dictionary as given, then <see cref="Margin"/> bytes nothing reads as content.</summary>
     public byte[] Buffer { get; }
 
-    /// <summary>The length of the content.</summary>
+    /// <summary>The length of the dictionary as given.</summary>
     public int Length { get; }
 
+    /// <summary>Where the content starts in <see cref="Buffer"/>: past the header of a zstd-format dictionary, 0 for raw content.</summary>
+    public int ContentStart { get; private set; }
+
     /// <summary>The bytes before the first byte of every frame, <see cref="Margin"/> readable bytes after them.</summary>
-    public ReadOnlySpan<byte> Content => Buffer.AsSpan(0, Length);
+    public ReadOnlySpan<byte> Content => Buffer.AsSpan(ContentStart, Length - ContentStart);
 
     /// <summary>The identifier a frame names it by; 0 for raw content.</summary>
     public uint Id { get; private set; }
@@ -64,7 +69,7 @@ internal sealed class DecoderDictionary
         var entropy = new DictionaryEntropy();
         try
         {
-            entropy.Load(buffer);
+            dictionary.ContentStart = entropy.Load(buffer);
         }
         catch (ZstdException)
         {

@@ -45,6 +45,8 @@ internal static class Targets
         new("lzma-compress", "[preset][options][seed][content]", LzmaTargets.Compress, LzmaTargets.CompressSeeds),
         new("lzma-raw-decompress", "[flags][seed][lc lp pb][dictionary][data]", LzmaRawTargets.Decompress, LzmaRawTargets.DecompressSeeds),
         new("lzma-raw-compress", "[format and preset][end and action][seed][content]", LzmaRawTargets.Compress, LzmaRawTargets.CompressSeeds),
+        new("isolation-decompress", "[codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Decompress, IsolationTargets.DecompressSeeds),
+        new("isolation-compress", "[level][codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Compress, IsolationTargets.CompressSeeds),
     ];
 
     public static Target? Find(string name) => Array.Find(All, t => t.Name == name);
@@ -149,6 +151,7 @@ internal static unsafe class ZstdTargets
             int expected = Native.ZstdDecompress(frame, Expected, native, out _);
             if (expected >= 0 && expected <= capacity && status != OperationStatus.NeedMoreData
                 && decoder.LastError is not (ZstdError.HuffmanStream or ZstdError.BlockTooLarge)
+                && !(decoder.LastError == ZstdError.OffsetTooLarge && dictionary && RefusedOneShotByLibzstd160(frame, capacity))
                 && !IsLegacy(frame))
             {
                 throw new FuzzFailure($"refused ({decoder.LastError}) a frame libzstd decodes to {expected} bytes");
@@ -369,10 +372,28 @@ internal static unsafe class ZstdTargets
     {
         ZSTD_DDict_s* native = dictionary ? NativeDictionary : null;
         return IsLegacy(frame)
-            || error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge or ZstdError.OffsetTooLarge
+            || error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge
+            || (error == ZstdError.OffsetTooLarge && RefusedByLibzstd160(frame, dictionary, windowLogMax))
             || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, native, windowLogMax))
             || (error is ZstdError.LiteralsHeader or ZstdError.ContentSizeMismatch && Native.ZstdDecompress(frame, OneShot, native, out _) < 0);
     }
+
+    /// <summary>
+    /// Whether libzstd 1.6.0's streaming decoder refuses the frame too, where tools/native-ref built it
+    /// (CI's fuzzing does): it refuses the offsets past the window 1.5.7 lets through. Without it, the
+    /// refusal is taken on trust.
+    /// </summary>
+    /// <summary>
+    /// Whether libzstd 1.6.0's one-shot decoder refuses the frame with the dictionary, where tools/native-ref
+    /// built it: 1.5.7's prepared dictionaries let an offset reach their header, which 1.6.0 refuses
+    /// (zstd's commit 56b0b168) as the decoder does. Without it, the refusal is taken on trust.
+    /// </summary>
+    private static bool RefusedOneShotByLibzstd160(ReadOnlySpan<byte> frame, int capacity) =>
+        LibzstdDecoder.Instance is not { } decoder || decoder.Decompress(frame, Expected.AsSpan(0, capacity), Dictionary) < 0;
+
+    private static bool RefusedByLibzstd160(ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
+        LibzstdDecoder.Instance is not { } decoder
+        || !decoder.DecompressStream(frame, MaxContent, dictionary ? Dictionary : default, windowLogMax, out _);
 
     /// <summary>
     /// A piece's size, or a destination's: <paramref name="mode"/> 0, all there is; 1, a byte; 2, up to

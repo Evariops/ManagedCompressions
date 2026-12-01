@@ -7,7 +7,9 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
 - `ZstdDecompressor.Decompress` returns `OperationStatus.InvalidData` for a frame libzstd refuses, and
   for a block over RFC 8878's size limit, which libzstd only partly enforces.
 - `ZstdDecoder.Decompress` returns `OperationStatus.InvalidData` for a stream libzstd's streaming
-  decoder refuses, a frame whose window exceeds the decoder's `MaxWindowLog` among them.
+  decoder refuses: an offset past the frame's window among them, as libzstd 1.6.0 refuses it, and a
+  frame whose window exceeds the decoder's `MaxWindowLog`, unless one call holds the whole frame and
+  room for its declared content, which it then decodes in one pass into that room, as libzstd does.
 - `BrotliDecompressor.Decompress` returns `OperationStatus.InvalidData` for a stream brotli 1.1.1
   refuses, and `OperationStatus.DestinationTooSmall` for one whose meta-blocks declare more content
   than the destination holds, before decoding them.
@@ -40,6 +42,35 @@ by default), and a chunk of input, 64 KiB: a block that declares more is refused
 decoders with each buffer placed against an inaccessible memory page, so that a single byte read or
 written out of bounds faults.
 
+### Isolation
+
+What a codec did before has no bearing on what it does next. A decoder or an encoder kept from call to
+call, one that `ZstdStream` takes from the pool every stream of the process shares, and the compressor
+`Lz4Block.Compress` keeps for each thread, produce what a new one would: a decoder the same content and
+the same verdict, an encoder the same bytes, so the same size. Nothing they produce comes from memory
+they did not write in the same call: arrays rented from the shared array pool, arrays allocated without
+clearing, the stack (the libraries skip the clearing of their locals), or what the caller's destination
+held before. Past `bytesWritten`, a decoder that writes into the caller's destination may leave bytes
+there: they come from the input and the content alone. The history a dictionary gives the frames is its
+content: an offset into the header of a zstd-format dictionary is corrupt.
+
+The codecs are not thread-safe: one per thread, or per operation. What the libraries share, the pool of
+`ZstdStream` and the prepared `ZstdDictionary`, serves many threads at once. A `ZstdStream` disposed of
+on one thread while a synchronous call on another still runs may return its codec to the pool while that
+call uses it: dispose of a stream once its calls are done, as any stream asks.
+
+The tests check each of these properties for every public API, and check that they fail on code changed
+to break them; the fuzzers check them too (`isolation-decompress`, `isolation-compress`).
+
+### The formats' rules
+
+The decoders refuse what RFC 8878, RFC 7932 and the LZ4 block format refuse, but for two inputs the
+references accept too: Zstandard Huffman codes of 12 bits, which RFC 8878 caps at 11 and libzstd decodes,
+and LZ4 blocks that break the format's end-of-block rules, which lz4 refuses and these decoders decode
+within their bounds. Elsewhere they are at least as strict as the references, and stricter in places:
+the tests compare them with libzstd 1.5.7 and 1.6.0, with zstd's educational decoder, which follows
+RFC 8878 rather than libzstd, with brotli 1.1.1 and with lz4 1.11.1.
+
 ## What is not
 
 - **A frame's declared content size is a claim.** `ZstdDecompressor.TryGetFrameContentSize` and
@@ -53,8 +84,10 @@ written out of bounds faults.
   block format nor Brotli has a checksum at all: a Brotli stream's corruption that stays valid decodes
   to wrong content too. No format authenticates anything: protection against tampering
   needs a MAC or a signature around the compressed data.
-- **Confidentiality.** Compressing a secret together with data an attacker controls can reveal the
-  secret through the compressed size (CRIME, BREACH). Nothing here runs in constant time.
+- **Confidentiality within an input.** Compressing a secret together with data an attacker controls,
+  in the same input or the same stream, can reveal the secret through the compressed size (CRIME,
+  BREACH): only what separate calls and streams compress is kept apart (see Isolation). Nothing here
+  runs in constant time.
 - **Bounded compression costs.** A compressor's memory and time grow with its level and its input;
   a service that lets an untrusted party choose either has to bound them. An `XzCompressor` takes at
   most the memory liblzma's encoder takes for the same options, about 94 MiB at presets 5 and 6 and
@@ -67,5 +100,10 @@ opens a private advisory visible only to you and the maintainers. A public issue
 and cannot be taken back.
 
 Include the frame or block that reproduces it, and the call that reads or writes it. A crash, a hang
-or an out-of-bounds access on a corrupt input is a bug within the scope of the guarantee above, and is
-treated as one.
+or an out-of-bounds access on a corrupt input, and anything an earlier call or another stream leaves in
+what a codec produces, are bugs within the scope of the guarantees above, and are treated as such.
+
+The advisories of the vulnerabilities fixed are published in the repository's Security tab:
+[GHSA-99cf-26f8-vjpp](https://github.com/Evariops/ManagedCompressions/security/advisories/GHSA-99cf-26f8-vjpp),
+`ZstdDecoder`, fixed in 0.4.1. Fixes in libzstd, brotli and lz4 are watched with
+`tools/upstream-watch.sh`, which lists the commits of a release that touch the code these libraries port.

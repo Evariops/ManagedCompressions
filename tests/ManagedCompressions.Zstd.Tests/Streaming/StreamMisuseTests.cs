@@ -1,0 +1,128 @@
+using System;
+using System.Buffers;
+using System.IO;
+using System.IO.Compression;
+using Xunit;
+
+namespace ManagedCompressions.Zstd.Tests.Streaming;
+
+/// <summary>
+/// What a <see cref="ZstdStream"/> does with input that ends early, input past its frames, arguments out
+/// of range, and calls after it is disposed of: other wrappers looped forever on the first two (dpkg,
+/// CVE-2026-2219), and on a negative length (zstd-jni, CVE-2026-89045), or wrote through a codec they had
+/// let go of (zstd-jni, CVE-2026-87877). A stream disposed of returns its codec to a pool every stream of
+/// the process shares: none of its calls may reach that codec again.
+/// </summary>
+public sealed class StreamMisuseTests
+{
+    private static readonly byte[] Content = MakeContent();
+    private static readonly byte[] Frame = Compress(Content);
+
+    [Fact]
+    public void A_stream_that_ends_inside_a_frame_is_refused()
+    {
+        foreach (int length in new[] { 1, 4, 6, Frame.Length / 2, Frame.Length - 1 })
+        {
+            using var zstd = new ZstdStream(new MemoryStream(Frame[..length]), CompressionMode.Decompress);
+            Assert.Throws<InvalidDataException>(() => zstd.CopyTo(Stream.Null));
+        }
+    }
+
+    [Fact]
+    public void Bytes_past_the_frames_are_refused_rather_than_read_again()
+    {
+        using var zstd = new ZstdStream(new MemoryStream([.. Frame, 1, 2, 3, 4, 5, 6, 7, 8, 9]), CompressionMode.Decompress);
+        Assert.Throws<InvalidDataException>(() => zstd.CopyTo(Stream.Null));
+    }
+
+    [Fact]
+    public void Skippable_frames_by_the_hundred_thousand_are_read_in_a_loop()
+    {
+        byte[] skippable = new byte[8 * 200_000];
+        for (int i = 0; i < 200_000; i++)
+        {
+            BitConverter.TryWriteBytes(skippable.AsSpan(i * 8), 0x184D2A50u);
+        }
+
+        using var zstd = new ZstdStream(new MemoryStream([.. skippable, .. Frame]), CompressionMode.Decompress);
+        var read = new MemoryStream();
+        zstd.CopyTo(read);
+        Assert.True(Content.AsSpan().SequenceEqual(read.ToArray()));
+    }
+
+    [Fact]
+    public void Arguments_out_of_range_are_refused()
+    {
+        using var zstd = new ZstdStream(new MemoryStream(Frame), CompressionMode.Decompress);
+        byte[] buffer = new byte[16];
+        Assert.ThrowsAny<ArgumentException>(() => zstd.Read(buffer, 0, -1));
+        Assert.ThrowsAny<ArgumentException>(() => zstd.Read(buffer, -1, 4));
+        Assert.ThrowsAny<ArgumentException>(() => zstd.Read(buffer, 8, 9));
+        Assert.ThrowsAny<ArgumentException>(() => zstd.Read(null!, 0, 1));
+        using var compress = new ZstdStream(Stream.Null, CompressionMode.Compress);
+        Assert.ThrowsAny<ArgumentException>(() => compress.Write(buffer, 0, -1));
+        Assert.ThrowsAny<ArgumentException>(() => compress.Write(buffer, 12, 5));
+    }
+
+    [Fact]
+    public void A_stream_disposed_of_reaches_its_codec_no_more_while_another_stream_holds_it()
+    {
+        // Two decompressions in turn on a thread: the second takes from the pool the codec the first returned.
+        var first = new ZstdStream(new MemoryStream(Frame), CompressionMode.Decompress);
+        first.CopyTo(Stream.Null);
+        first.Dispose();
+        using var second = new ZstdStream(new MemoryStream(Frame), CompressionMode.Decompress);
+        byte[] half = new byte[Content.Length / 2];
+        second.ReadExactly(half);
+
+        byte[] buffer = new byte[64];
+        Assert.Throws<ObjectDisposedException>(() => first.Read(buffer));
+        Assert.Throws<ObjectDisposedException>(() => first.Read(buffer, 0, buffer.Length));
+        Assert.Throws<ObjectDisposedException>(() => first.ReadByte());
+        Assert.Throws<ObjectDisposedException>(() => first.CopyTo(Stream.Null));
+        Assert.Throws<ObjectDisposedException>(() => first.ReadAsync(buffer, TestContext.Current.CancellationToken).AsTask().GetAwaiter().GetResult());
+        Assert.Throws<ObjectDisposedException>(() => first.Flush());
+        Assert.Throws<ObjectDisposedException>(() => first.BaseStream);
+        Assert.False(first.CanRead);
+        first.Dispose();
+
+        // The second stream reads on as if the first had never been called.
+        byte[] rest = new byte[Content.Length - half.Length];
+        second.ReadExactly(rest);
+        Assert.Equal(0, second.Read(buffer));
+        Assert.True(Content.AsSpan(0, half.Length).SequenceEqual(half));
+        Assert.True(Content.AsSpan(half.Length).SequenceEqual(rest));
+
+        // And the same for compression, whose encoders are pooled too.
+        var firstOut = new MemoryStream();
+        var compress = new ZstdStream(firstOut, CompressionLevel.Optimal, leaveOpen: true);
+        compress.Write(Content);
+        compress.Dispose();
+        var secondOut = new MemoryStream();
+        using (var other = new ZstdStream(secondOut, CompressionLevel.Optimal, leaveOpen: true))
+        {
+            other.Write(Content.AsSpan(0, 1000));
+            Assert.Throws<ObjectDisposedException>(() => compress.Write(Content));
+            Assert.Throws<ObjectDisposedException>(() => compress.WriteByte(1));
+            Assert.Throws<ObjectDisposedException>(() => compress.Flush());
+            Assert.Throws<ObjectDisposedException>(() => compress.SetSourceLength(10));
+            other.Write(Content.AsSpan(1000));
+        }
+
+        Assert.True(firstOut.ToArray().AsSpan().SequenceEqual(secondOut.ToArray()));
+    }
+
+    private static byte[] MakeContent()
+    {
+        byte[] content = new byte[300_000];
+        new Random(5).NextBytes(content.AsSpan(0, 100_000));
+        return content;
+    }
+
+    private static byte[] Compress(byte[] content)
+    {
+        byte[] frame = new byte[ZstdCompressor.GetMaxCompressedLength(content.Length)];
+        Assert.Equal(OperationStatus.Done, new ZstdCompressor(3).Compress(content, frame, out _, out int written));
+        return frame[..written];
+    }
+}

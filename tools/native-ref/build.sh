@@ -8,6 +8,12 @@
 #   libzstd_mt.<ext>    the same library with ZSTD_MULTITHREAD: zstdmt, what libzstd writes with
 #                       ZSTD_c_nbWorkers >= 1, the oracle of the parallel compressor. `build.sh mt`
 #                       builds it alone.
+#   libzstd_dec.<ext>   the decoder of zstd 1.6.0, the oracle of the decoders: 1.5.7's streaming
+#                       decoder reaches past the window, which 1.6.0 refuses (zstd's commit 0c9d2975)
+#                       as ManagedCompressions.Zstd does. `build.sh dec` builds it alone.
+#   libzstd_edu.<ext>   zstd 1.6.0's educational decoder, which follows RFC 8878 rather than
+#                       libzstd, behind edu.c's edu_decompress: the strict oracle that tells the
+#                       leniencies the decoders share with libzstd. `build.sh edu` builds it alone.
 #
 # The sources are the zstd 1.5.7 release tarball (zstd-source.sh). The libraries are dylibs on macOS,
 # where zd times with mach_absolute_time; DLLs on Windows, from Git Bash with a GNU-compatible clang
@@ -18,6 +24,11 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ "${1:-}" == dec || "${1:-}" == edu ]]; then
+  # The decoders' oracles are another release: a tree given for 1.5.7 does not serve them.
+  export ZSTD_VERSION=1.6.0
+  unset ZSTD_SRC
+fi
 source "$here/zstd-source.sh"
 
 lib="$src/lib"
@@ -61,6 +72,40 @@ build_mt() {
 
 if [[ "${1:-}" == mt ]]; then
   build_mt
+  exit 0
+fi
+
+# libzstd_dec: the decoder alone, of the release zstd-source.sh fetched for it.
+if [[ "${1:-}" == dec ]]; then
+  objs="$out/obj-dec"
+  rm -rf "$objs" && mkdir -p "$objs"
+  (
+    cd "$objs"
+    $cc -O2 ${pic[@]+"${pic[@]}"} -c -I"$lib" -I"$lib/common" \
+      "$lib"/common/*.c "$lib/decompress/zstd_ddict.c" "$lib/decompress/zstd_decompress.c" \
+      "$lib/decompress/zstd_decompress_block.c" "$lib/decompress/huf_decompress.c" ${asm[@]+"${asm[@]}"}
+    $cc "${shared[@]}" -o "$out/libzstd_dec.$ext" ./*.o
+  )
+  echo "built: $out/libzstd_dec.$ext (zstd $zstd_version)"
+  exit 0
+fi
+
+# libzstd_edu: the educational decoder, its ERROR macro calling edu_fail() rather than exit(1).
+if [[ "${1:-}" == edu ]]; then
+  edu="$src/doc/educational_decoder"
+  objs="$out/obj-edu"
+  rm -rf "$objs" && mkdir -p "$objs"
+  sed 's/^\( *\)exit(1);/\1edu_fail();/' "$edu/zstd_decompress.c" > "$objs/zstd_decompress.c"
+  if ! grep -q 'edu_fail();' "$objs/zstd_decompress.c" || grep -v '^ *//' "$objs/zstd_decompress.c" | grep -q 'exit('; then
+    echo "the educational decoder's ERROR macro changed: update build.sh" >&2
+    exit 1
+  fi
+  (
+    cd "$objs"
+    $cc -O2 ${pic[@]+"${pic[@]}"} -DZDEC_NO_MESSAGE -include "$here/edu.h" -I"$edu" -c zstd_decompress.c "$here/edu.c"
+    $cc "${shared[@]}" -o "$out/libzstd_edu.$ext" ./*.o
+  )
+  echo "built: $out/libzstd_edu.$ext (zstd $zstd_version's educational decoder)"
   exit 0
 fi
 
