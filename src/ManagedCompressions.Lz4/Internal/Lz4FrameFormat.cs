@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
-using System.IO.Hashing;
+using System.Diagnostics;
+using System.Numerics;
 
 namespace ManagedCompressions.Lz4.Internal;
 
@@ -54,8 +55,39 @@ internal static class Lz4FrameFormat
     public static int HeaderLength(byte flg) =>
         MinHeaderSize + ((flg & FlagContentSize) != 0 ? 8 : 0) + ((flg & FlagDictionaryId) != 0 ? 4 : 0);
 
-    /// <summary>The second byte of the XXH32 of the descriptor, its checksum excluded: <c>LZ4F_headerChecksum</c>.</summary>
-    public static byte HeaderChecksum(ReadOnlySpan<byte> descriptor) => (byte)(XxHash32.HashToUInt32(descriptor) >> 8);
+    /// <summary>
+    /// The second byte of the XXH32 of the descriptor, its checksum excluded: <c>LZ4F_headerChecksum</c>.
+    /// A descriptor holds 2 to 14 bytes, below XXH32's stripes of 16: its short path, written out.
+    /// </summary>
+    public static byte HeaderChecksum(ReadOnlySpan<byte> descriptor)
+    {
+        Debug.Assert(descriptor.Length < 16, "a descriptor is shorter than a stripe");
+        const uint Prime1 = 0x9E3779B1;
+        const uint Prime2 = 0x85EBCA77;
+        const uint Prime3 = 0xC2B2AE3D;
+        const uint Prime4 = 0x27D4EB2F;
+        const uint Prime5 = 0x165667B1;
+        uint h = Prime5 + (uint)descriptor.Length;
+        int i = 0;
+        for (; i + 4 <= descriptor.Length; i += 4)
+        {
+            h += BinaryPrimitives.ReadUInt32LittleEndian(descriptor[i..]) * Prime3;
+            h = BitOperations.RotateLeft(h, 17) * Prime4;
+        }
+
+        for (; i < descriptor.Length; i++)
+        {
+            h += descriptor[i] * Prime5;
+            h = BitOperations.RotateLeft(h, 11) * Prime1;
+        }
+
+        h ^= h >> 15;
+        h *= Prime2;
+        h ^= h >> 13;
+        h *= Prime3;
+        h ^= h >> 16;
+        return (byte)(h >> 8);
+    }
 
     /// <summary>What <c>LZ4F_decodeHeader</c> checks of FLG once it holds the minimal header: the reserved bit, then the version.</summary>
     public static Lz4Error CheckFlags(byte flg) =>
