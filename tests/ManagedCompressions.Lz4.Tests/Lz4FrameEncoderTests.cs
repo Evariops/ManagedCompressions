@@ -33,20 +33,21 @@ public sealed class Lz4FrameEncoderTests
     internal static byte[] Encode(Lz4FrameEncoder encoder, byte[] data, (FrameStep Step, int Length)[] steps, bool contentSize, int room)
     {
         var frame = new List<byte>();
-        byte[] output = new byte[room];
+        // The destination against a guard page: a call that writes past it faults (Linux, macOS).
+        using var guarded = new GuardedBuffer(room);
         if (contentSize)
         {
             encoder.SetSourceLength(data.Length);
         }
 
-        void Drain(Func<Span<byte>, (OperationStatus, int)> call)
+        void Drain(Func<Span<byte>, (OperationStatus, int)> call, Span<byte> output)
         {
             OperationStatus status;
             do
             {
                 (status, int written) = call(output);
                 Assert.NotEqual(OperationStatus.InvalidData, status);
-                frame.AddRange(output.AsSpan(0, written));
+                frame.AddRange(output[..written]);
             }
             while (status == OperationStatus.DestinationTooSmall);
         }
@@ -56,7 +57,7 @@ public sealed class Lz4FrameEncoderTests
         {
             if (step == FrameStep.Flush)
             {
-                Drain(o => (encoder.Flush(o, out int w), w));
+                Drain(o => (encoder.Flush(o, out int w), w), guarded.AtEnd(room));
                 continue;
             }
 
@@ -67,11 +68,11 @@ public sealed class Lz4FrameEncoderTests
                 OperationStatus s = encoder.Compress(taken ? default : source.Span, o, out int consumed, out int w, isFinalBlock: false);
                 taken |= consumed == source.Length;
                 return (s == OperationStatus.Done && !taken ? OperationStatus.DestinationTooSmall : s, w);
-            });
+            }, guarded.AtEnd(room));
             position += length;
         }
 
-        Drain(o => (encoder.Compress(default, o, out _, out int w, isFinalBlock: true), w));
+        Drain(o => (encoder.Compress(default, o, out _, out int w, isFinalBlock: true), w), guarded.AtEnd(room));
         return [.. frame];
     }
 

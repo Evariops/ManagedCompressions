@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Diagnostics;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Lz4.Internal;
 
@@ -24,7 +25,7 @@ namespace ManagedCompressions.Lz4;
 /// </para>
 /// <para>An encoder is not thread-safe. Once warm, it allocates nothing.</para>
 /// </remarks>
-public sealed unsafe class Lz4FrameEncoder
+public sealed unsafe class Lz4FrameEncoder : IPooledCodec
 {
     private const ulong Unknown = ulong.MaxValue;
 
@@ -92,6 +93,27 @@ public sealed unsafe class Lz4FrameEncoder
         return Lz4FrameWriter.MaxHeader + (blocks * (blockSize + 4 + blockCrc)) + 8 + (_outEnd - _outStart);
     }
 
+    /// <summary>The memory the encoder holds on to, roughly.</summary>
+    internal long RetainedBytes => _writer.RetainedBytes + _out.Length;
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
+    /// <summary>Lets go of the output held for a destination too small, when it grew past <paramref name="limit"/> with a large call.</summary>
+    void IPooledCodec.Trim(long limit)
+    {
+        if (_out.Length > limit)
+        {
+            _out = [];
+        }
+    }
+
+    /// <summary>A reset that also forgets the compressor's state from frame to frame: the next frame's bytes are a new encoder's.</summary>
+    void IPooledCodec.Reset()
+    {
+        Reset();
+        _writer.Fresh();
+    }
+
     /// <summary>
     /// Forgets the frame in progress, its pledged size and any refusal: the next call begins a new frame.
     /// The compressor's state is kept, as lz4frame keeps it.
@@ -154,7 +176,7 @@ public sealed unsafe class Lz4FrameEncoder
         }
 
         Span<byte> rest = destination[bytesWritten..];
-        long need = (_begun ? 0 : Lz4FrameWriter.MaxHeader) + Bound(source.Length);
+        long need = (_begun ? 0 : Lz4FrameWriter.MaxHeader) + Bound(source.Length, isFinalBlock);
         bool direct = rest.Length >= need;
         if (!direct)
         {
@@ -201,6 +223,7 @@ public sealed unsafe class Lz4FrameEncoder
             }
 
             written = (int)(p - dst);
+            Debug.Assert(written <= need, "the call writes within its bound, which the destination or the buffer holds");
         }
 
         bytesConsumed = source.Length;
@@ -264,12 +287,26 @@ public sealed unsafe class Lz4FrameEncoder
     }
 
     /// <summary>The most a call writes for <paramref name="length"/> bytes of source, its end included.</summary>
-    private long Bound(long length)
+    /// <summary>
+    /// The most a call writes for <paramref name="length"/> bytes, its header aside: the blocks the input
+    /// buffered and the source complete, each its size at most (a block lz4 cannot shrink is stored),
+    /// with its block header and checksum; the rest as a block too with autoFlush or at the end; at the
+    /// end, the end mark and the content checksum. A small message fits a small destination this way,
+    /// and is written there directly.
+    /// </summary>
+    private long Bound(long length, bool isFinalBlock)
     {
         long blockSize = 1L << (8 + (2 * (int)_options.BlockSize));
-        long blockCrc = _options.BlockChecksum ? 4 : 0;
-        long blocks = (length / blockSize) + 2;
-        return (blocks * (blockSize + 4 + blockCrc)) + 8;
+        long blockExtra = 4 + (_options.BlockChecksum ? 4 : 0);
+        long total = (_begun ? _writer.Buffered : 0) + length;
+        long bound = total / blockSize * (blockSize + blockExtra);
+        long rest = total % blockSize;
+        if (rest > 0 && (isFinalBlock || _options.AutoFlush))
+        {
+            bound += rest + blockExtra;
+        }
+
+        return bound + (isFinalBlock ? 8 : 0);
     }
 
     private void EnsureOut(long need)
