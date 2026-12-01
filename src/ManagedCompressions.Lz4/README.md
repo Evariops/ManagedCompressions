@@ -137,5 +137,6 @@ Not supported: lz4frame's multithreaded compression (`nbWorkers`), random access
 ## Security
 
 See the repository's [SECURITY.md](https://github.com/Evariops/ManagedCompressions/blob/main/SECURITY.md).
-A frame decoder holds a block, gathered, and a window of a block and 128 KiB: 8.2 MiB at most, whatever
-the frame declares (16.2 MiB for legacy frames, read only on request).
+A frame decoder holds what its blocks need as their bytes arrive, not what the frame declares: a block,
+gathered, and a window of 128 KiB and what a block decodes to; 8.2 MiB at most (16.2 MiB for legacy
+frames, read only on request).
