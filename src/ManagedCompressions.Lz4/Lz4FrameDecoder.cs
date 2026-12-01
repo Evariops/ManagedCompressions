@@ -48,6 +48,22 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     private readonly XxHash32 _contentHash = new();
     private readonly XxHash32 _blockHash = new();
 
+    /// <summary>The most threads a call uses: above 1, the content checksum on another one.</summary>
+    private readonly int _degree;
+
+    /// <summary>The content checksum on a thread of the pool, while it runs; made by the first call that uses it.</summary>
+    private ParallelContentHash? _parallelHash;
+
+    /// <summary>Where, in this call's destination, the content the helper hashes starts.</summary>
+    private int _hashFrom;
+
+    /// <summary>
+    /// The least room a call has for the content to be decoded straight into for the checksum to go to
+    /// another thread: below, handing the work over costs more than the hash (Zstd's measurements of the
+    /// same helper: 0.93x at 512 KiB, 1.04x at 4 MiB).
+    /// </summary>
+    private const int ParallelHashMin = 4 << 20;
+
     /// <summary>The frame header, gathered across calls.</summary>
     private readonly byte[] _header = new byte[MaxHeaderSize];
 
@@ -116,6 +132,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         _verifyBlockChecksums = options.VerifyBlockChecksums;
         _verifyContentChecksum = options.VerifyContentChecksum;
         _legacyFrames = options.LegacyFrames;
+        _degree = options.MaxDegreeOfParallelism > 0 ? options.MaxDegreeOfParallelism : Environment.ProcessorCount;
         if (!options.Dictionary.IsEmpty)
         {
             ReadOnlySpan<byte> dictionary = options.Dictionary.Span;
@@ -200,6 +217,12 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         fixed (byte* dst = destination)
         {
             status = Run(source, dst, destination.Length, ref consumed, ref written);
+            if (_parallelHash is { Active: true } helper)
+            {
+                // The destination goes back to the caller: the helper is done with it before.
+                helper.Complete();
+            }
+
             if (status != OperationStatus.InvalidData && status != OperationStatus.Done && _linked && InFrame)
             {
                 // The destination may not hold its content until the next call: the history the next
@@ -482,7 +505,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                     if (_pendingStart == _pendingEnd)
                     {
                         // Decoded into the destination.
-                        Produced(new ReadOnlySpan<byte>(dst + written, decoded));
+                        ProducedInPlace(dst, written, decoded, capacity);
                         written += decoded;
                         _stage = _legacy ? Stage.LegacyBlockHeader : Stage.BlockHeader;
                         break;
@@ -562,6 +585,11 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                         return OperationStatus.NeedMoreData;
                     }
 
+                    if (_parallelHash is { Active: true } helper)
+                    {
+                        helper.Complete();
+                    }
+
                     if (_verifyContentChecksum && _contentHash.GetCurrentHashAsUInt32() != checksum)
                     {
                         return Fail(Lz4Error.ContentChecksumInvalid);
@@ -618,11 +646,48 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     {
         if (_contentChecksum && _verifyContentChecksum)
         {
+            if (_parallelHash is { Active: true } helper)
+            {
+                // Content from elsewhere than this call's destination: the helper's part first, in order.
+                helper.Complete();
+            }
+
             _contentHash.Append(content);
         }
 
         // lz4's frameRemainingSize, which wraps around past the declared size, as a size_t does.
         _remaining = unchecked(_remaining - (ulong)content.Length);
+    }
+
+    /// <summary>
+    /// <see cref="Produced"/> for a block decoded straight into this call's destination, at
+    /// <paramref name="written"/>: on several threads, with room for at least
+    /// <see cref="ParallelHashMin"/> in this call, its checksum goes to the helper, which takes the blocks
+    /// after it as they come, until the call returns or content comes from elsewhere.
+    /// </summary>
+    private void ProducedInPlace(byte* dst, int written, int decoded, int capacity)
+    {
+        if (_contentChecksum && _verifyContentChecksum && _degree > 1)
+        {
+            if (_parallelHash is { Active: true } helper)
+            {
+                helper.Publish(written + decoded - _hashFrom);
+                _remaining = unchecked(_remaining - (ulong)decoded);
+                return;
+            }
+
+            if (capacity - written >= ParallelHashMin)
+            {
+                helper = _parallelHash ??= new ParallelContentHash();
+                helper.Start(_contentHash, dst + written);
+                _hashFrom = written;
+                helper.Publish(decoded);
+                _remaining = unchecked(_remaining - (ulong)decoded);
+                return;
+            }
+        }
+
+        Produced(new ReadOnlySpan<byte>(dst + written, decoded));
     }
 
     /// <summary>

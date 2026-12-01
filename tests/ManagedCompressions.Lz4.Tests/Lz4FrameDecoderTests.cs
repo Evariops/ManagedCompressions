@@ -263,6 +263,42 @@ public sealed class Lz4FrameDecoderTests
         }
     }
 
+    /// <summary>
+    /// The content checksum on a thread of the pool: frames of several megabytes read back, whole or in
+    /// pieces, into destinations large enough for the helper or not, and a checksum that does not match
+    /// is refused, as on one thread.
+    /// </summary>
+    [Fact]
+    public void TheContentChecksumOnAnotherThreadReadsAsOnOne()
+    {
+        var random = new Random(7100);
+        byte[] data = Lz4BlockTests.Shaped(random, 9_000_000, 2);
+        var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { MaxDegreeOfParallelism = 2 });
+        foreach (bool independent in (bool[])[true, false])
+        {
+            foreach (int blockSizeId in (int[])[5, 7])
+            {
+                byte[] frame = CompressFrame(data, Prefs(blockSizeId, independent, true, false, false, 1));
+                string what = $"blocks {blockSizeId}, independent {independent}";
+                foreach ((int chunk, int room) in ((int, int)[])[(int.MaxValue, 1 << 24), (1 << 20, 5 << 20), (700_000, 70_000), (int.MaxValue, 4 << 20)])
+                {
+                    decoder.Reset();
+                    var (status, error, content, consumed) = Decode(decoder, frame, chunk, room);
+                    Assert.True(status == OperationStatus.Done, $"{what}, chunk {chunk}, room {room}: {status} {error}");
+                    Assert.Equal(frame.Length, consumed);
+                    Assert.True(data.AsSpan().SequenceEqual(content), $"{what}, chunk {chunk}, room {room}");
+                }
+
+                byte[] bad = (byte[])frame.Clone();
+                bad[^1] ^= 0x10;
+                decoder.Reset();
+                var refused = Decode(decoder, bad);
+                Assert.Equal(OperationStatus.InvalidData, refused.Status);
+                Assert.Equal(Lz4Error.ContentChecksumInvalid, refused.Error);
+            }
+        }
+    }
+
     [Fact]
     public void SkippableFramesAreSkippedAndFramesFollowEachOther()
     {

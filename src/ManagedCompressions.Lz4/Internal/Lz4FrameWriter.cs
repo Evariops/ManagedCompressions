@@ -90,6 +90,10 @@ internal sealed unsafe class Lz4FrameWriter
     private bool _loadedHighFavor;
 
     private readonly XxHash32 _hash = new();
+
+    /// <summary>The frame's content checksum so far, for a caller that has it computed elsewhere (<see cref="Update"/>).</summary>
+    internal XxHash32 ContentHash => _hash;
+
     private ulong _contentSize;
     private ulong _totalIn;
 
@@ -333,9 +337,10 @@ internal sealed unsafe class Lz4FrameWriter
     /// <summary>
     /// <c>LZ4F_st_update</c>: <paramref name="srcSize"/> bytes gathered or compressed into
     /// <paramref name="dst"/>; <paramref name="stableSrc"/> when the source stays until the frame ends,
-    /// as for <c>LZ4F_compressFrame</c>. The bytes written.
+    /// as for <c>LZ4F_compressFrame</c>; <paramref name="hashContent"/> unless the caller has the content
+    /// checksum (<see cref="ContentHash"/>) computed elsewhere. The bytes written.
     /// </summary>
-    public int Update(byte* dst, byte* src, int srcSize, bool stableSrc)
+    public int Update(byte* dst, byte* src, int srcSize, bool stableSrc, bool hashContent = true)
     {
         int blockSize = _maxBlockSize;
         byte* srcPtr = src;
@@ -430,7 +435,7 @@ internal sealed unsafe class Lz4FrameWriter
             _tmpInSize = sizeToCopy;
         }
 
-        if (_contentChecksum)
+        if (_contentChecksum && hashContent)
         {
             _hash.Append(new ReadOnlySpan<byte>(src, srcSize));
         }

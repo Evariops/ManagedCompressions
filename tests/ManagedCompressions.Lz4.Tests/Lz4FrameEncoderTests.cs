@@ -29,6 +29,31 @@ public sealed class Lz4FrameEncoderTests
         Dictionary = dictionary,
     };
 
+    /// <summary>
+    /// The content checksum of a frame of several megabytes on a thread of the pool: the bytes of
+    /// <c>LZ4F_compressFrame</c>, frame after frame by the same compressor, as on one thread.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 7, true)]
+    [InlineData(9, 5, false)]
+    [InlineData(-2, 6, true)]
+    public void TheContentChecksumOnAnotherThreadWritesLz4FCompressFramesBytes(int level, int blockSizeId, bool independent)
+    {
+        var random = new Random(9700 + level);
+        Preferences prefs = Lz4FrameDecoderTests.Prefs(blockSizeId, independent, true, false, false, level);
+        Lz4FrameCompressionOptions options = Options(prefs);
+        options.MaxDegreeOfParallelism = 2;
+        var compressor = new Lz4FrameCompressor(options);
+        foreach (int length in (int[])[(4 << 20) - 1, 4 << 20, 6_500_000])
+        {
+            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
+            byte[] expected = CompressFrame(data, prefs);
+            byte[] actual = new byte[compressor.GetMaxCompressedLength(length)];
+            int written = compressor.Compress(data, actual);
+            Assert.True(expected.AsSpan().SequenceEqual(actual.AsSpan(0, written)), $"level {level}, {length} bytes: {written} against lz4's {expected.Length}");
+        }
+    }
+
     /// <summary>The encoder given the steps lz4 is given: an update a step, flushes, then the end.</summary>
     internal static byte[] Encode(Lz4FrameEncoder encoder, byte[] data, (FrameStep Step, int Length)[] steps, bool contentSize, int room)
     {

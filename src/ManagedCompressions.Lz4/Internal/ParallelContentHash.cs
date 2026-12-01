@@ -1,0 +1,128 @@
+using System;
+using System.IO.Hashing;
+using System.Threading;
+
+namespace ManagedCompressions.Lz4.Internal;
+
+/// <summary>
+/// A frame's content checksum (XXH32) computed on a thread of the pool while its blocks decode on the
+/// calling thread, as ManagedCompressions.Zstd's <c>ParallelChecksum</c>: the decoder publishes how far
+/// the content it has written into the destination goes after each block, and the helper appends it to
+/// the frame's hash as it comes, a megabyte at a time. <see cref="Complete"/> waits for the helper
+/// before the destination goes back to the caller, or hashes on the calling thread what no thread of
+/// the pool took up: a busy pool delays nothing.
+/// </summary>
+/// <remarks>
+/// XXH32 runs at some 10 GB/s whatever the size, about as fast as LZ4 decodes, and does not vectorize
+/// usefully: hashing while the content is in the caches gains nothing, where another core takes the
+/// hash off the decoding thread altogether. Blocks of 4 MiB with a content checksum, the <c>lz4</c>
+/// program's default, decoded at 3,870 MB/s with it and 6,232 MB/s without (Ryzen 9 7950X).
+/// </remarks>
+internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
+{
+    private const int Pending = 0;
+    private const int Running = 1;
+    private const int Reclaimed = 2;
+
+    /// <summary>The helper hashes at least this much at a time, but the last bytes.</summary>
+    private const int Chunk = 1 << 20;
+
+    private readonly ManualResetEventSlim _progress = new(initialState: false);
+    private readonly ManualResetEventSlim _done = new(initialState: false);
+    private XxHash32? _hash;
+    private byte* _content;
+    private long _published;
+    private long _hashed;
+    private int _state;
+    private bool _final;
+
+    /// <summary>Whether the helper is between <see cref="Start"/> and <see cref="Complete"/>: the hash is its.</summary>
+    public bool Active { get; private set; }
+
+    /// <summary>
+    /// Queues the helper, which appends to <paramref name="hash"/> the content that will be written from
+    /// <paramref name="content"/>: the memory must stay where it is, and the hash untouched, until
+    /// <see cref="Complete"/>.
+    /// </summary>
+    public void Start(XxHash32 hash, byte* content)
+    {
+        _hash = hash;
+        _content = content;
+        _published = 0;
+        _hashed = 0;
+        _final = false;
+        _progress.Reset();
+        _done.Reset();
+        Volatile.Write(ref _state, Pending);
+        Active = true;
+        ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+    }
+
+    /// <summary>The content is written up to <paramref name="end"/> bytes from where it started.</summary>
+    public void Publish(long end)
+    {
+        Volatile.Write(ref _published, end);
+        if (end - Volatile.Read(ref _hashed) >= Chunk)
+        {
+            _progress.Set();
+        }
+    }
+
+    /// <summary>All the content published appended to the hash, by the helper or here; the hash is the caller's again.</summary>
+    public void Complete()
+    {
+        Volatile.Write(ref _final, true);
+        _progress.Set();
+        if (Interlocked.CompareExchange(ref _state, Reclaimed, Pending) == Running)
+        {
+            _done.Wait();
+        }
+        else
+        {
+            // No thread took the work: all of it here, as without a helper.
+            _hash!.Append(new ReadOnlySpan<byte>(_content, checked((int)_published)));
+        }
+
+        Active = false;
+    }
+
+    void IThreadPoolWorkItem.Execute()
+    {
+        if (Interlocked.CompareExchange(ref _state, Running, Pending) != Pending)
+        {
+            return;
+        }
+
+        try
+        {
+            while (true)
+            {
+                // The flag first: once it is set, the last end published is visible.
+                bool final = Volatile.Read(ref _final);
+                long available = Volatile.Read(ref _published) - _hashed;
+                if (available >= Chunk || (final && available > 0))
+                {
+                    _hash!.Append(new ReadOnlySpan<byte>(_content + _hashed, (int)available));
+                    Volatile.Write(ref _hashed, _hashed + available);
+                    continue;
+                }
+
+                if (final)
+                {
+                    break;
+                }
+
+                // Reset, then look again: a Publish between the two would otherwise be lost.
+                _progress.Reset();
+                if (Volatile.Read(ref _published) - _hashed < Chunk && !Volatile.Read(ref _final))
+                {
+                    _progress.Wait();
+                }
+            }
+        }
+        finally
+        {
+            _done.Set();
+        }
+    }
+}

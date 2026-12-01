@@ -84,5 +84,14 @@ public sealed class Lz4FrameCompressionOptions
     /// </summary>
     public bool FavorDecompressionSpeed { get; set; }
 
+    /// <summary>
+    /// The most threads a call of <see cref="Lz4FrameCompressor"/> uses: 1 by default, the calling
+    /// thread alone; 0 or less for <see cref="Environment.ProcessorCount"/>. Above 1, the content
+    /// checksum of a frame of at least 4 MiB is computed on a thread of the pool while the blocks
+    /// compress; the call waits for it, and the calling thread hashes the content itself when no thread
+    /// of the pool has taken the work up. The frame's bytes are the same.
+    /// </summary>
+    public int MaxDegreeOfParallelism { get; set; } = 1;
+
     internal Lz4FrameCompressionOptions Clone() => (Lz4FrameCompressionOptions)MemberwiseClone();
 }
