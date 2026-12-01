@@ -449,6 +449,7 @@ public sealed class LzmaStream : Stream
     /// </summary>
     public override void Flush()
     {
+        ThrowIfDisposed();
         EnsureNoAsync();
         if (_encoder is not null && _stream is not null)
         {
@@ -465,6 +466,7 @@ public sealed class LzmaStream : Stream
     /// <inheritdoc cref="Flush()"/>
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
+        ThrowIfDisposed();
         if (_encoder is null || _stream is not { } stream)
         {
             return;
