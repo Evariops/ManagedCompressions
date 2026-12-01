@@ -1,5 +1,12 @@
 using System;
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Xz.Internal;
 
@@ -525,17 +532,159 @@ internal struct BranchFilter
     }
 }
 
-/// <summary>The delta filter, as liblzma runs it (<c>delta_decoder.c</c>): each byte, plus the one <c>distance</c> bytes before it.</summary>
+/// <summary>
+/// The delta filter, as liblzma runs it (<c>delta_decoder.c</c>): each byte, plus the one <c>distance</c>
+/// bytes before it. A chain through memory a byte at a time; here sixteen bytes at a time.
+/// </summary>
+/// <remarks>
+/// From a distance of 16, the sixteen bytes <c>distance</c> back are all decoded already: one vector
+/// add. Below it, a vector holds several links of each chain: a prefix sum with a stride of
+/// <c>distance</c> lanes (shifts by 1, 2, 4 and 8 strides, those under 16 lanes), then the last decoded
+/// byte of each chain, from the vector before, added to every lane of that chain.
+/// </remarks>
 internal static class DeltaFilter
 {
     /// <summary>Decodes <paramref name="buffer"/> in place, from a history of zeros.</summary>
-    public static void Decode(Span<byte> buffer, int distance)
+    public static void Decode(Span<byte> buffer, int distance) => Decode(buffer, distance, default);
+
+    /// <summary>
+    /// Decodes <paramref name="buffer"/> in place after <paramref name="history"/>, the
+    /// <paramref name="distance"/> bytes decoded before it, oldest first; empty for zeros.
+    /// </summary>
+    public static void Decode(Span<byte> buffer, int distance, ReadOnlySpan<byte> history)
     {
-        for (int i = distance; i < buffer.Length; i++)
+        Debug.Assert(distance is >= 1 and <= 256 && (history.IsEmpty || history.Length == distance), "a distance of 1 to 256 and its history");
+        int i = 0;
+        if (buffer.Length >= Vector128<byte>.Count)
         {
-            buffer[i] += buffer[i - distance];
+            if (distance >= Vector128<byte>.Count)
+            {
+                i = DecodeWide(buffer, distance, history);
+            }
+            else if (Ssse3.IsSupported || AdvSimd.Arm64.IsSupported)
+            {
+                i = DecodeNarrow(buffer, distance, history);
+            }
+        }
+
+        // The rest, a byte at a time.
+        for (; i < buffer.Length; i++)
+        {
+            buffer[i] += i >= distance ? buffer[i - distance] : history.IsEmpty ? (byte)0 : history[i];
         }
     }
+
+    /// <summary>A distance of 16 or more: the bytes it reaches are decoded, sixteen added at once. Where it stopped.</summary>
+    private static int DecodeWide(Span<byte> buffer, int distance, ReadOnlySpan<byte> history)
+    {
+        int head = Math.Min(distance, buffer.Length);
+        if (!history.IsEmpty)
+        {
+            for (int k = 0; k < head; k++)
+            {
+                buffer[k] += history[k];
+            }
+        }
+
+        ref byte b = ref MemoryMarshal.GetReference(buffer);
+        int i = head;
+        for (; i <= buffer.Length - Vector128<byte>.Count; i += Vector128<byte>.Count)
+        {
+            // SAFETY: both 16-byte ranges lie in the buffer, the one read wholly before the one written.
+            Bounds.Range(i, Vector128<byte>.Count, buffer.Length);
+            Bounds.Range(i - distance, Vector128<byte>.Count, i);
+            Vector128<byte> sum = Vector128.LoadUnsafe(ref b, (nuint)i) + Vector128.LoadUnsafe(ref b, (nuint)(i - distance));
+            sum.StoreUnsafe(ref b, (nuint)i);
+        }
+
+        return i;
+    }
+
+    /// <summary>A distance under 16: prefix sums with its stride, carried from vector to vector. Where it stopped.</summary>
+    private static int DecodeNarrow(Span<byte> buffer, int distance, ReadOnlySpan<byte> history)
+    {
+        // The decoded vector before the first: the history in its last lanes, the ones the carry reads.
+        Span<byte> last = stackalloc byte[Vector128<byte>.Count];
+        last.Clear();
+        history.CopyTo(last[(Vector128<byte>.Count - distance)..]);
+        Vector128<byte> previous = Vector128.Create((ReadOnlySpan<byte>)last);
+
+        ReadOnlySpan<byte> shifts = ShiftIndexes;
+        Vector128<byte> shift1 = Vector128.Create(shifts.Slice(Math.Min(distance, 16) * 16, 16));
+        Vector128<byte> shift2 = Vector128.Create(shifts.Slice(Math.Min(2 * distance, 16) * 16, 16));
+        Vector128<byte> shift4 = Vector128.Create(shifts.Slice(Math.Min(4 * distance, 16) * 16, 16));
+        Vector128<byte> shift8 = Vector128.Create(shifts.Slice(Math.Min(8 * distance, 16) * 16, 16));
+        Vector128<byte> carry = Vector128.Create(CarryIndexes.Slice(distance * 16, 16));
+
+        ref byte b = ref MemoryMarshal.GetReference(buffer);
+        int i = 0;
+        for (; i <= buffer.Length - Vector128<byte>.Count; i += Vector128<byte>.Count)
+        {
+            // SAFETY: the sixteen bytes lie in the buffer.
+            Bounds.Range(i, Vector128<byte>.Count, buffer.Length);
+            Vector128<byte> v = Vector128.LoadUnsafe(ref b, (nuint)i);
+            v += Lookup(v, shift1);
+            v += Lookup(v, shift2);
+            v += Lookup(v, shift4);
+            v += Lookup(v, shift8);
+            v += Lookup(previous, carry);
+            v.StoreUnsafe(ref b, (nuint)i);
+            previous = v;
+        }
+
+        return i;
+    }
+
+    /// <summary>The lanes <paramref name="indexes"/> names, zero for an index with its high bit set.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> Lookup(Vector128<byte> v, Vector128<byte> indexes) =>
+        AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.VectorTableLookup(v, indexes) : Ssse3.Shuffle(v, indexes);
+
+    /// <summary>For each shift of 0 to 16 lanes, the indexes that move a vector up by it, zeros in: 0x80 for none.</summary>
+    private static ReadOnlySpan<byte> ShiftIndexes =>
+    [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+        0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6, 7,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5, 6,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4, 5,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3, 4,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2, 3,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1, 2,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0, 1,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0,
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+    ];
+
+    /// <summary>
+    /// For each distance under 16, the lane of the vector before that ends each lane's chain:
+    /// <c>16 - distance + lane % distance</c> (row 0 unused).
+    /// </summary>
+    private static ReadOnlySpan<byte> CarryIndexes =>
+    [
+        0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15,
+        14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
+        13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13, 14, 15, 13,
+        12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15,
+        11, 12, 13, 14, 15, 11, 12, 13, 14, 15, 11, 12, 13, 14, 15, 11,
+        10, 11, 12, 13, 14, 15, 10, 11, 12, 13, 14, 15, 10, 11, 12, 13,
+        9, 10, 11, 12, 13, 14, 15, 9, 10, 11, 12, 13, 14, 15, 9, 10,
+        8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15,
+        7, 8, 9, 10, 11, 12, 13, 14, 15, 7, 8, 9, 10, 11, 12, 13,
+        6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 6, 7, 8, 9, 10, 11,
+        5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5, 6, 7, 8, 9,
+        4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 4, 5, 6, 7,
+        3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 3, 4, 5,
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 2, 3,
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1,
+    ];
 }
 
 /// <summary>
@@ -706,49 +855,67 @@ internal sealed class FilterPipeline
     }
 }
 
-/// <summary>The delta filter's state across pieces: liblzma's <c>lzma_delta_coder</c>.</summary>
+/// <summary>
+/// The delta filter's state across pieces, liblzma's <c>lzma_delta_coder</c>: the last
+/// <c>distance</c> bytes before the next piece, oldest first (liblzma keeps them in a ring).
+/// </summary>
 internal sealed class DeltaState
 {
     private readonly byte[] _history = new byte[256];
     private int _distance;
-    private byte _position;
 
     public void Start(int distance)
     {
         _distance = distance;
-        _position = 0;
         Array.Clear(_history);
     }
 
     /// <summary>Encodes <paramref name="buffer"/> in place: <c>encode_in_place</c>.</summary>
     public void Encode(Span<byte> buffer)
     {
-        byte[] history = _history;
         int distance = _distance;
-        byte position = _position;
-        for (int i = 0; i < buffer.Length; i++)
+        Span<byte> history = _history.AsSpan(0, distance);
+
+        // The next piece's history, from the bytes as they are before encoding.
+        Span<byte> next = stackalloc byte[256];
+        Keep(history, buffer, next[..distance]);
+
+        // From the end, so that each byte is taken off one not encoded yet.
+        for (int i = buffer.Length - 1; i >= distance; i--)
         {
-            byte tmp = history[(distance + position) & 0xFF];
-            history[position--] = buffer[i];
-            buffer[i] -= tmp;
+            buffer[i] -= buffer[i - distance];
         }
 
-        _position = position;
+        for (int i = Math.Min(distance, buffer.Length) - 1; i >= 0; i--)
+        {
+            buffer[i] -= history[i];
+        }
+
+        next[..distance].CopyTo(history);
     }
 
     /// <summary>Decodes <paramref name="buffer"/> in place: <c>decode_buffer</c>.</summary>
     public void Decode(Span<byte> buffer)
     {
-        byte[] history = _history;
-        int distance = _distance;
-        byte position = _position;
-        for (int i = 0; i < buffer.Length; i++)
+        Span<byte> history = _history.AsSpan(0, _distance);
+        DeltaFilter.Decode(buffer, _distance, history);
+        Keep(history, buffer, history);
+    }
+
+    /// <summary>The last <c>distance</c> bytes of <paramref name="history"/> then <paramref name="piece"/>, into <paramref name="into"/>.</summary>
+    private static void Keep(ReadOnlySpan<byte> history, ReadOnlySpan<byte> piece, Span<byte> into)
+    {
+        int distance = history.Length;
+        if (piece.Length >= distance)
         {
-            buffer[i] += history[(distance + position) & 0xFF];
-            history[position--] = buffer[i];
+            piece[^distance..].CopyTo(into);
+            return;
         }
 
-        _position = position;
+        // Fewer bytes than the distance: the history's newest ones first, moved down (a move, which
+        // allows into and history to be the same), then the piece.
+        history[piece.Length..].CopyTo(into);
+        piece.CopyTo(into[(distance - piece.Length)..]);
     }
 }
 
