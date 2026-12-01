@@ -32,9 +32,20 @@ internal static unsafe class Candidates
 
     /// <summary>
     /// <c>--checksum 1</c>: both Zstandard implementations write the content checksum (XXH64), which
-    /// their decoders then verify; without it neither does, libzstd's default.
+    /// their decoders then verify; without it neither does, libzstd's default. The same for LZ4 frames
+    /// (<c>lz4f</c>), with XXH32.
     /// </summary>
     public static bool Checksum { get; set; }
+
+    /// <summary>
+    /// <c>--block 64K|256K|1M|4M</c> and <c>--independent 1</c>: the block size and mode of the
+    /// <c>lz4f</c> codec's frames; lz4frame's defaults otherwise, 64 KiB linked. The <c>lz4</c> program
+    /// writes 4 MiB independent blocks with the content checksum: <c>--block 4M --independent 1 --checksum 1</c>.
+    /// </summary>
+    public static Lz4BlockSize FrameBlockSize { get; set; } = Lz4BlockSize.Max64KB;
+
+    /// <inheritdoc cref="FrameBlockSize"/>
+    public static bool FrameIndependent { get; set; }
 
     private static string Runtime => RuntimeFeature.IsDynamicCodeSupported ? "JIT" : "Native AOT";
 
@@ -43,6 +54,7 @@ internal static unsafe class Candidates
         "zstd" => Math.Max(ZstdCompressor.GetMaxCompressedLength(length), (int)ZstandardNativeMethods.ZSTD_compressBound((nuint)length)),
         "brotli" => System.IO.Compression.BrotliEncoder.GetMaxCompressedLength(length),
         "xz" => (int)Math.Min(XzCompressor.GetMaxCompressedLength(length), int.MaxValue),
+        "lz4f" => FrameBound(length),
         _ => Math.Max(Lz4Block.MaxCompressedLength(length), LZ4NativeMethods.LZ4_compressBound(length)),
     };
 
@@ -56,14 +68,15 @@ internal static unsafe class Candidates
         {
             "zstd" => Zstd(set, level, release),
             "lz4" => Lz4(level, release),
+            "lz4f" => Lz4Frames(level, release),
             "brotli" => Brotli(level),
             "xz" => Xz(level),
-            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, brotli, xz)", nameof(codec)),
+            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, lz4f, brotli, xz)", nameof(codec)),
         };
         if (aa)
         {
             // A fresh managed instance: its tables in other pages, as the A/B arms of another build are.
-            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), "xz" => Xz(level), _ => Lz4(level, release) }).Single(c => !c.Native);
+            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), "xz" => Xz(level), "lz4f" => Lz4Frames(level, release), _ => Lz4(level, release) }).Single(c => !c.Native);
             candidates.Add(twin with { Name = twin.Name + AaSuffix, Label = twin.Label + " (A/A)" });
         }
 
@@ -189,6 +202,113 @@ internal static unsafe class Candidates
                     return d.Length;
                 }),
         ];
+    }
+
+    private static Lz4FrameCompressionOptions FrameOptions(int level) => new()
+    {
+        Level = level,
+        BlockSize = FrameBlockSize,
+        IndependentBlocks = FrameIndependent,
+        ContentChecksum = Checksum,
+    };
+
+    private static LZ4F_preferences_t FramePreferences(int level)
+    {
+        LZ4F_preferences_t preferences = default;
+        preferences.frameInfo.blockSizeID = (LZ4F_blockSizeID_t)(int)FrameBlockSize;
+        preferences.frameInfo.blockMode = FrameIndependent ? LZ4F_blockMode_t.LZ4F_blockIndependent : LZ4F_blockMode_t.LZ4F_blockLinked;
+        preferences.frameInfo.contentChecksumFlag = Checksum ? LZ4F_contentChecksum_t.LZ4F_contentChecksumEnabled : LZ4F_contentChecksum_t.LZ4F_noContentChecksum;
+        preferences.compressionLevel = level;
+        return preferences;
+    }
+
+    /// <summary>The larger of both bounds, which depend on the frames' settings, not on the level.</summary>
+    private static int FrameBound(int length)
+    {
+        LZ4F_preferences_t preferences = FramePreferences(1);
+        long bound = Math.Max(Lz4Frame.GetMaxCompressedLength(length, FrameOptions(1)), (long)LZ4NativeMethods.LZ4F_compressFrameBound((nuint)length, &preferences));
+        return (int)Math.Min(bound, int.MaxValue);
+    }
+
+    /// <summary>
+    /// lz4 1.11.1's frame format as NativeCompressions ships it, its contexts kept from record to record:
+    /// <c>LZ4F_compressFrame_usingCDict</c> with no dictionary on one compression context (what
+    /// <c>LZ4F_compressFrame</c> does on a context it creates and frees for each frame), and
+    /// <c>LZ4F_decompress</c> on one decompression context; against an <see cref="Lz4FrameCompressor"/>
+    /// and an <see cref="Lz4FrameDecoder"/> kept the same way. Each record is one frame.
+    /// </summary>
+    private static List<Candidate> Lz4Frames(int level, List<Action> release)
+    {
+        LZ4F_cctx_s* newCctx;
+        LZ4F_dctx_s* newDctx;
+        CheckFrame(LZ4NativeMethods.LZ4F_createCompressionContext(&newCctx, FrameVersion));
+        CheckFrame(LZ4NativeMethods.LZ4F_createDecompressionContext(&newDctx, FrameVersion));
+        LZ4F_cctx_s* cctx = newCctx;
+        LZ4F_dctx_s* dctx = newDctx;
+        release.Add(() =>
+        {
+            LZ4NativeMethods.LZ4F_freeCompressionContext(cctx);
+            LZ4NativeMethods.LZ4F_freeDecompressionContext(dctx);
+        });
+
+        LZ4F_preferences_t preferences = FramePreferences(level);
+        var compressor = new Lz4FrameCompressor(FrameOptions(level));
+        var decoder = new Lz4FrameDecoder();
+        return
+        [
+            new("native", $"lz4frame {Ansi(LZ4NativeMethods.LZ4_versionString())} (NativeCompressions)", true,
+                (s, d) =>
+                {
+                    fixed (byte* src = s)
+                    fixed (byte* dst = d)
+                    {
+                        LZ4F_preferences_t p = preferences;
+                        nuint r = LZ4NativeMethods.LZ4F_compressFrame_usingCDict(cctx, dst, (nuint)d.Length, src, (nuint)s.Length, null, &p);
+                        return LZ4NativeMethods.LZ4F_isError(r) != 0 ? -1 : (int)r;
+                    }
+                },
+                (s, d) =>
+                {
+                    fixed (byte* src = s)
+                    fixed (byte* dst = d)
+                    {
+                        nuint read = (nuint)s.Length;
+                        nuint written = (nuint)d.Length;
+                        nuint r = LZ4NativeMethods.LZ4F_decompress(dctx, dst, &written, src, &read, null);
+                        if (r != 0)
+                        {
+                            // An error, or a frame not ended: the context starts afresh for the next one.
+                            LZ4NativeMethods.LZ4F_resetDecompressionContext(dctx);
+                            return -1;
+                        }
+
+                        return (int)written;
+                    }
+                }),
+            new("managed", $"ManagedCompressions.Lz4 frames ({Runtime})", false,
+                (s, d) => compressor.TryCompress(s, d, out int w) ? w : -1,
+                (s, d) =>
+                {
+                    if (decoder.Decompress(s, d, out _, out int w) == System.Buffers.OperationStatus.Done)
+                    {
+                        return w;
+                    }
+
+                    decoder.Reset();
+                    return -1;
+                }),
+        ];
+    }
+
+    /// <summary><c>LZ4F_VERSION</c>.</summary>
+    private const uint FrameVersion = 100;
+
+    private static void CheckFrame(nuint result)
+    {
+        if (LZ4NativeMethods.LZ4F_isError(result) != 0)
+        {
+            throw new InvalidOperationException("lz4frame failed: " + Ansi(LZ4NativeMethods.LZ4F_getErrorName(result)));
+        }
     }
 
     /// <summary>The highest quality ManagedCompressions.Brotli compresses at, so far.</summary>

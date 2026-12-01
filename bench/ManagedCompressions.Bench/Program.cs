@@ -16,9 +16,10 @@ namespace ManagedCompressions.Bench;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Usage: <c>ManagedCompressions.Bench [--codecs zstd,lz4] [--sets silesia,github] [--levels 1,3]
+/// Usage: <c>ManagedCompressions.Bench [--codecs zstd,lz4,lz4f,brotli,xz] [--sets silesia,github] [--levels 1,3]
 /// [--seconds S] [--directions compression,decompression] [--results file.tsv] [--markdown file.md]
-/// [--core N] [--aa 1] [--checksum 1] [--samples 1] [--crowd N [--crowd-cpus 0-15]] [--jobs 1,2,4 | --frames 1,2,4] [--repeat N]</c>,
+/// [--core N] [--aa 1] [--checksum 1] [--block 64K|256K|1M|4M] [--independent 1] [--samples 1]
+/// [--crowd N [--crowd-cpus 0-15]] [--jobs 1,2,4 | --frames 1,2,4] [--repeat N]</c>,
 /// or <c>--report file.tsv [--markdown file.md]</c>
 /// to render results already measured, or <c>--compare-base a.tsv;b.tsv --compare-head c.tsv;d.tsv</c> to
 /// compare two builds measured in alternate processes (<c>bench/ab.ps1</c>, <c>bench/ab.sh</c>).
@@ -30,7 +31,9 @@ namespace ManagedCompressions.Bench;
 /// managed codec, whose speedup over the first must hold 1 within ±1%: a run that fails it measured
 /// noise. <c>--crowd N</c> runs N threads at once, each with its own instances (<see cref="Crowd"/>),
 /// kept by <c>--crowd-cpus</c> on the logical processors given. <c>--checksum 1</c> has both Zstandard
-/// implementations write and verify the content checksum. <c>--samples 1</c> prints every round's times.
+/// implementations, or both LZ4 frame ones, write and verify the content checksum. <c>lz4f</c> is the LZ4
+/// frame format, a frame a record, against lz4frame: <c>--block</c> and <c>--independent 1</c> set its
+/// blocks, lz4frame's 64 KiB linked by default. <c>--samples 1</c> prints every round's times.
 /// <c>--jobs 1,2,4</c> measures Zstandard's CompressAsync at those degrees of parallelism against
 /// libzstd with as many workers (<see cref="Jobs"/>), on the data set repeated <c>--repeat</c> times;
 /// <c>--frames 1,2,4</c> measures independent frames and DecompressAsync at those degrees (<see cref="Frames"/>).
@@ -50,6 +53,7 @@ internal static class Program
     {
         ["zstd"] = [1, 3, 5, 7, 9, 13, 16, 19],
         ["lz4"] = [1, 2, 3, 6, 9, 12],
+        ["lz4f"] = [1, 3, 9],
         ["brotli"] = [1, 4, 5, 9, 11],
         ["xz"] = [0, 1, 3, 6, 9],
     };
@@ -58,6 +62,7 @@ internal static class Program
     {
         ["zstd"] = ["silesia", "silesia-64k", "github", "github-dict"],
         ["lz4"] = ["silesia", "silesia-64k", "github"],
+        ["lz4f"] = ["silesia", "silesia-64k", "github"],
         ["brotli"] = ["silesia", "silesia-64k", "github"],
         ["xz"] = ["silesia", "silesia-64k", "github"],
     };
@@ -103,6 +108,15 @@ internal static class Program
         string? only = options.GetValueOrDefault("only");
         Harness.PrintSamples = options.GetValueOrDefault("samples") == "1";
         Candidates.Checksum = options.GetValueOrDefault("checksum") == "1";
+        Candidates.FrameBlockSize = options.GetValueOrDefault("block", "64K") switch
+        {
+            "64K" => ManagedCompressions.Lz4.Lz4BlockSize.Max64KB,
+            "256K" => ManagedCompressions.Lz4.Lz4BlockSize.Max256KB,
+            "1M" => ManagedCompressions.Lz4.Lz4BlockSize.Max1MB,
+            "4M" => ManagedCompressions.Lz4.Lz4BlockSize.Max4MB,
+            string other => throw new ArgumentException("--block takes 64K, 256K, 1M or 4M, not " + other),
+        };
+        Candidates.FrameIndependent = options.GetValueOrDefault("independent") == "1";
         int[]? jobs = options.TryGetValue("jobs", out string? degrees)
             ? degrees.Split(',').Select(x => int.Parse(x, CultureInfo.InvariantCulture)).ToArray()
             : null;
