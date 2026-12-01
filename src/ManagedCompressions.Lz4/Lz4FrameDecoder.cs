@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.IO.Hashing;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Lz4.Internal;
@@ -88,6 +89,13 @@ public sealed unsafe class Lz4FrameDecoder
 
     /// <summary>The position in the content of the window's <see cref="_histEnd"/>.</summary>
     private ulong _windowContentEnd;
+
+    /// <summary>
+    /// Linked blocks with a dictionary, before the window holds it: until then, no content of the frame
+    /// has gone into the window or out of a call, and the history before the destination's content is the
+    /// dictionary, read where it is.
+    /// </summary>
+    private bool _dictionaryPending;
 
     /// <summary>The content of the frame given out so far.</summary>
     private ulong _delivered;
@@ -227,6 +235,7 @@ public sealed unsafe class Lz4FrameDecoder
         _histEnd = 0;
         _histLength = 0;
         _windowContentEnd = 0;
+        _dictionaryPending = false;
         _delivered = 0;
         _linked = false;
         _legacy = false;
@@ -336,14 +345,9 @@ public sealed unsafe class Lz4FrameDecoder
                         _contentHash.Reset();
                     }
 
-                    if (_linked && _dictionary is not null)
-                    {
-                        // The dictionary is the content before the frame's.
-                        EnsureWindow();
-                        _dictionary.CopyTo(_window, 0);
-                        _histEnd = _dictionary.Length;
-                        _histLength = _dictionary.Length;
-                    }
+                    // The dictionary is the content before the frame's: read where it is, and copied into
+                    // the window only once the window serves (DecodeBlock, SyncHistory).
+                    _dictionaryPending = _linked && _dictionary is not null;
 
                     _stage = Stage.BlockHeader;
                     break;
@@ -669,6 +673,7 @@ public sealed unsafe class Lz4FrameDecoder
             if (_linked)
             {
                 SyncHistory(dst, written, _delivered);
+                MaterializeDictionary();
             }
 
             EnsureWindow();
@@ -726,7 +731,20 @@ public sealed unsafe class Lz4FrameDecoder
         // The content before the destination, in the window: as much as the destination lacks of 64 KiB.
         int extLength = 0;
         byte* ext = null;
-        if (written < HistorySize && _window.Length != 0)
+        if (_dictionaryPending)
+        {
+            // No content of the frame before this call's: the dictionary, where it is, before the destination.
+            Debug.Assert(_windowContentEnd == 0 && _delivered == 0, "the frame's content is all in the destination");
+            extLength = Math.Min(_dictionary!.Length, HistorySize - written);
+            if (extLength > 0)
+            {
+                fixed (byte* dictionary = _dictionary)
+                {
+                    return (int)Lz4Decoder.Decode(src, length, output, capacity, dst, dictionary + _dictionary.Length - extLength, extLength);
+                }
+            }
+        }
+        else if (written < HistorySize && _window.Length != 0)
         {
             ulong delivered = _delivered;
             int behind = (int)(_windowContentEnd - delivered);
@@ -772,6 +790,13 @@ public sealed unsafe class Lz4FrameDecoder
             return;
         }
 
+        // The dictionary into the window first, unless the content written puts it out of reach.
+        if (_dictionaryPending && position >= HistorySize)
+        {
+            _dictionaryPending = false;
+        }
+
+        MaterializeDictionary();
         EnsureWindow();
         int gap = (int)(position - _windowContentEnd);
         if (gap >= HistorySize)
@@ -793,6 +818,19 @@ public sealed unsafe class Lz4FrameDecoder
         }
 
         _windowContentEnd = position;
+    }
+
+    /// <summary>The dictionary, while pending, copied into the window as the history before the frame's content.</summary>
+    private void MaterializeDictionary()
+    {
+        if (_dictionaryPending)
+        {
+            EnsureWindow();
+            _dictionary!.CopyTo(_window, 0);
+            _histEnd = _dictionary.Length;
+            _histLength = _dictionary.Length;
+            _dictionaryPending = false;
+        }
     }
 
     /// <summary>A window for a block and 128 KiB of history before it, as lz4frame's <c>tmpOutBuffer</c>.</summary>
