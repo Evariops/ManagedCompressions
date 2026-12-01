@@ -128,9 +128,12 @@ using (var tar = new TarReader(xz))
 `Compress` is `LZMA_RUN` (`LZMA_FINISH` with `isFinalBlock`), `Flush` `LZMA_SYNC_FLUSH` and `FlushBlock`
 `LZMA_FULL_FLUSH`; its blocks carry no sizes in their headers. liblzma refuses `LZMA_SYNC_FLUSH` with a
 branch filter: `Flush` then ends the block. With a `BlockSize`, `XzEncoder` and `XzStream` write the bytes of
-`lzma_stream_encoder_mt` instead, on the calling thread, blocks with both sizes in their headers, which
-`DecompressAsync` and `xz` decode on several threads: a block is gathered whole, then compressed, and
-`Flush` ends it. `XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
+`lzma_stream_encoder_mt` instead, blocks with both sizes in their headers, which `DecompressAsync` and
+`xz` decode on several threads: a block is gathered whole, then compressed, and `Flush` ends it. With
+`XzCompressionOptions.MaxDegreeOfParallelism` above 1 (`BlockSize` then defaulting to liblzma's), the
+blocks compress on the thread pool while the next ones gather, `xz -T` for content that does not fit in
+memory: the same bytes, a write waiting only once twice that many blocks are in flight, each holding its
+content, its output and, while it compresses, a compressor. `XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
 decoders: `Done` at the end of each stream, and again after stream padding, where the input may end;
 `NeedMoreData` when it has taken the whole source inside a stream; `DestinationTooSmall` with more
 content to come; `InvalidData`, with `LastError`. Each LZMA2 chunk decodes whole into a window: the

@@ -17,10 +17,13 @@ namespace ManagedCompressions.Xz;
 /// <remarks>
 /// <para>
 /// Compressing, the stream writes one <c>.xz</c> stream, which <see cref="Flush()"/> ends an LZMA2
-/// chunk of (<c>LZMA_SYNC_FLUSH</c>; with a branch filter, which liblzma refuses that flush for, or with
-/// a <see cref="XzCompressionOptions.BlockSize"/>, a block) and disposing ends (<c>LZMA_FINISH</c>),
-/// even when nothing was written: the stream then holds no block. With a block size, the stream holds
-/// the blocks of liblzma's multithreaded encoder, compressed on the writing thread (<see cref="XzEncoder"/>).
+/// chunk of (<c>LZMA_SYNC_FLUSH</c>; with a branch filter, which liblzma refuses that flush for, or in
+/// blocks, a block) and disposing ends (<c>LZMA_FINISH</c>), even when nothing was written: the stream
+/// then holds no block. With a <see cref="XzCompressionOptions.BlockSize"/>, or a
+/// <see cref="XzCompressionOptions.MaxDegreeOfParallelism"/> above 1, the stream holds the blocks of
+/// liblzma's multithreaded encoder, as <c>xz -T</c> writes them: compressed on the writing thread, or
+/// on the thread pool, that many at once, a write waiting only once twice as many are in flight
+/// (<see cref="XzEncoder"/>).
 /// <see cref="CompressionLevel.Fastest"/> and <see cref="CompressionLevel.NoCompression"/>
 /// are preset 0, <see cref="CompressionLevel.Optimal"/> preset 6, xz's default, and
 /// <see cref="CompressionLevel.SmallestSize"/> preset 9.

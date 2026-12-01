@@ -2,6 +2,8 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
 
@@ -21,15 +23,22 @@ namespace ManagedCompressions.Xz;
 /// </para>
 /// <para>
 /// With a <see cref="XzCompressionOptions.BlockSize"/>, the encoder writes instead the bytes of
-/// liblzma's multithreaded encoder, <c>lzma_stream_encoder_mt</c>, on the calling thread: blocks of
-/// that size, each with both sizes in its header, which decoders can share out among threads. A
-/// block is gathered whole, then compressed and handed out: the encoder holds a block's content and
-/// its output. <see cref="Flush"/> ends the block then, as <see cref="FlushBlock"/>: that encoder has
-/// no <c>LZMA_SYNC_FLUSH</c>.
+/// liblzma's multithreaded encoder, <c>lzma_stream_encoder_mt</c>: blocks of that size, each with both
+/// sizes in its header, which decoders can share out among threads. A block is gathered whole, then
+/// compressed and handed out: the encoder holds a block's content and its output. <see cref="Flush"/>
+/// ends the block then, as <see cref="FlushBlock"/>: that encoder has no <c>LZMA_SYNC_FLUSH</c>.
+/// </para>
+/// <para>
+/// With a <see cref="XzCompressionOptions.MaxDegreeOfParallelism"/> above 1, those blocks (of
+/// liblzma's size when no block size is set) compress on the thread pool, a full block leaving while
+/// the next one gathers, and come out in their order: the same bytes, faster. A call blocks once twice
+/// the degree of blocks are in flight, until the oldest is done; a flush or the end of the stream
+/// waits for all of them. Each block in flight holds its content, its output and, while it compresses,
+/// a compressor of its own.
 /// </para>
 /// <para>
 /// An encoder keeps its window, hash tables and buffers from one stream to the next: once warm, it
-/// allocates nothing. It is not thread-safe.
+/// allocates nothing (on several threads, but for the tasks of its blocks). It is not thread-safe.
 /// </para>
 /// </remarks>
 public sealed class XzEncoder : IPooledCodec
@@ -72,6 +81,19 @@ public sealed class XzEncoder : IPooledCodec
     private int _gathered;
     private byte[] _blockOutput = [];
 
+    /// <summary>In blocks: the most blocks compressing at once, 1 for the calling thread alone.</summary>
+    private readonly int _degree;
+
+    /// <summary>On several threads: the blocks in flight, oldest first.</summary>
+    private readonly Queue<BlockJob> _jobs = new();
+
+    /// <summary>On several threads: buffers of the blocks done, for the next ones.</summary>
+    private readonly Stack<byte[]> _freeInputs = new();
+    private readonly Stack<byte[]> _freeOutputs = new();
+
+    /// <summary>On several threads: the block being handed out, its output given back once it is.</summary>
+    private BlockJob? _handing;
+
     /// <summary>Bytes to hand out before going on: a header, padding and check, the index and footer.</summary>
     private byte[] _pending = new byte[1024];
     private int _pendingPos;
@@ -105,10 +127,12 @@ public sealed class XzEncoder : IPooledCodec
         _options = options.EncoderOptions();
         _check = (int)options.Check;
         _filterList = options.FilterChain();
-        if (options.BlockSize is long blockSize)
+        _degree = options.Degree;
+        if (options.BlockSize is not null || _degree > 1)
         {
             _blockCompressor = new XzCompressor(options);
-            _blockSize = blockSize;
+            _blockSize = _blockCompressor.BlockSize;
+            _blockCompressor.PrepareWorkers();
         }
 
         Reset();
@@ -121,24 +145,46 @@ public sealed class XzEncoder : IPooledCodec
     internal bool FlushEndsBlock => _blockCompressor is not null || Array.Exists(_filterList, f => f.Id != FilterId.Delta);
 
     /// <summary>The memory the encoder holds on to, roughly.</summary>
-    internal long RetainedBytes =>
-        _lzma2.RetainedBytes + _pending.Length + (_blockCompressor?.RetainedBytes ?? 0) + _blockInput.Length + _blockOutput.Length;
+    internal long RetainedBytes
+    {
+        get
+        {
+            long bytes = _lzma2.RetainedBytes + _pending.Length + (_blockCompressor?.RetainedBytes ?? 0) + _blockInput.Length + _blockOutput.Length;
+            foreach (byte[] buffer in _freeInputs)
+            {
+                bytes += buffer.Length;
+            }
+
+            foreach (byte[] buffer in _freeOutputs)
+            {
+                bytes += buffer.Length;
+            }
+
+            return bytes;
+        }
+    }
 
     long IPooledCodec.RetainedBytes => RetainedBytes;
 
     void IPooledCodec.Trim(long limit)
     {
         _lzma2.Trim(limit);
-        if (_blockInput.Length + _blockOutput.Length > limit)
+        if (RetainedBytes - _lzma2.RetainedBytes > limit)
         {
             _blockInput = [];
             _blockOutput = [];
+            _freeInputs.Clear();
+            _freeOutputs.Clear();
         }
     }
 
-    /// <summary>Forgets the stream in progress: the next call begins a new one.</summary>
+    /// <summary>
+    /// Forgets the stream in progress: the next call begins a new one. On several threads, it first
+    /// waits for the blocks still compressing.
+    /// </summary>
     public void Reset()
     {
+        AbandonJobs();
         _stage = Stage.StreamHeader;
         _action = ActionRun;
         _records.Clear();
@@ -233,7 +279,8 @@ public sealed class XzEncoder : IPooledCodec
                 case Stage.BlockOut:
                 {
                     int count = Math.Min(_pendingLength - _pendingPos, destination.Length - outPos);
-                    (_stage == Stage.BlockOut ? _blockOutput : _pending).AsSpan(_pendingPos, count).CopyTo(destination[outPos..]);
+                    byte[] from = _stage != Stage.BlockOut ? _pending : _handing?.Output ?? _blockOutput;
+                    from.AsSpan(_pendingPos, count).CopyTo(destination[outPos..]);
                     _pendingPos += count;
                     outPos += count;
                     if (_pendingPos < _pendingLength)
@@ -246,6 +293,13 @@ public sealed class XzEncoder : IPooledCodec
                         return true;
                     }
 
+                    if (_handing is not null)
+                    {
+                        // Handed out whole: its buffers serve the next blocks.
+                        _freeOutputs.Push(_handing.Output);
+                        _handing = null;
+                    }
+
                     _stage = _stage switch
                     {
                         Stage.StreamHeader => _blockCompressor is null ? Stage.BlockInit : Stage.Gather,
@@ -254,6 +308,16 @@ public sealed class XzEncoder : IPooledCodec
                         _ => Stage.BlockInit,
                     };
                     break;
+                }
+
+                case Stage.Gather when _degree > 1:
+                {
+                    if (GatherParallel(source, ref inPos, action, out bool done))
+                    {
+                        break;
+                    }
+
+                    return done;
                 }
 
                 case Stage.Gather:
@@ -459,6 +523,172 @@ public sealed class XzEncoder : IPooledCodec
         _gathered = 0;
         _pendingPos = 0;
         _pendingLength = size;
+    }
+
+    /// <summary>
+    /// In blocks on several threads, the gathering: the oldest block done goes out first; the content
+    /// gathers into the next block, which leaves for the pool once whole, or once the action ends it;
+    /// an action other than <c>LZMA_RUN</c> then waits for every block in flight, oldest first. True
+    /// to go on, false to return <paramref name="done"/>.
+    /// </summary>
+    private bool GatherParallel(ReadOnlySpan<byte> source, ref int inPos, int action, out bool done)
+    {
+        done = false;
+        if (_jobs.Count > 0 && _jobs.Peek().Task!.IsCompleted)
+        {
+            HandOutOldest();
+            return true;
+        }
+
+        int take = (int)Math.Min(source.Length - inPos, _blockSize - _gathered);
+        if (take > 0)
+        {
+            if (_blockInput.Length - _gathered < take)
+            {
+                Array.Resize(ref _blockInput, (int)Math.Min(_blockSize, Math.Max((long)_gathered + take, 2L * _blockInput.Length)));
+            }
+
+            source.Slice(inPos, take).CopyTo(_blockInput.AsSpan(_gathered));
+            inPos += take;
+            _gathered += take;
+        }
+
+        bool ends = action != ActionRun && inPos == source.Length;
+        if (_gathered == _blockSize || (_gathered > 0 && ends))
+        {
+            if (_jobs.Count >= 2 * _degree)
+            {
+                // As many blocks in flight as allowed: the oldest one first, waited for.
+                HandOutOldest();
+                return true;
+            }
+
+            Submit();
+            return true;
+        }
+
+        if (!ends)
+        {
+            // The source taken whole into a block not yet full.
+            return false;
+        }
+
+        if (_jobs.Count > 0)
+        {
+            HandOutOldest();
+            return true;
+        }
+
+        if (action == ActionFinish)
+        {
+            // As CompressAsync does once its blocks are done: the large compressors let go.
+            _blockCompressor!.TrimIdleWorkers();
+            WriteTrailer();
+            _stage = Stage.Trailer;
+            return true;
+        }
+
+        done = true;
+        return false;
+    }
+
+    /// <summary>The block gathered, to the pool with its buffers; the next one gathers into another.</summary>
+    private void Submit()
+    {
+        int capacity = (int)XzCompressor.BlockCapacity(_gathered, _blockSize);
+        byte[] output = _freeOutputs.TryPop(out byte[]? free) && free.Length >= capacity ? free : GC.AllocateUninitializedArray<byte>(capacity);
+        var job = new BlockJob(_blockCompressor!, _blockInput, _gathered, output, _blockSize);
+        job.Task = Task.Factory.StartNew(
+            static state => ((BlockJob)state!).Compress(), job, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+        _jobs.Enqueue(job);
+
+        // After a whole block, the next ones most likely are too: a block's room at once, rather than
+        // grown by doubling. A flush's short block leaves the next to grow as the first did.
+        _blockInput = _freeInputs.TryPop(out byte[]? next) ? next
+            : _gathered == _blockSize ? GC.AllocateUninitializedArray<byte>((int)_blockSize)
+            : [];
+        _gathered = 0;
+    }
+
+    /// <summary>The oldest block, waited for if it is still compressing, handed out next.</summary>
+    private void HandOutOldest()
+    {
+        BlockJob job = _jobs.Dequeue();
+        int size;
+        try
+        {
+            size = job.Task!.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            _freeInputs.Push(job.Input);
+        }
+
+        _records.Add(job.Record);
+        _handing = job;
+        _pendingPos = 0;
+        _pendingLength = size;
+        _stage = Stage.BlockOut;
+    }
+
+    /// <summary>The blocks in flight waited for and forgotten, their buffers kept for the next stream.</summary>
+    private void AbandonJobs()
+    {
+        while (_jobs.Count > 0)
+        {
+            BlockJob job = _jobs.Dequeue();
+            try
+            {
+                job.Task!.Wait();
+            }
+            catch (AggregateException)
+            {
+                // The stream is abandoned: its failure is not reported.
+            }
+
+            _freeInputs.Push(job.Input);
+            _freeOutputs.Push(job.Output);
+        }
+
+        if (_handing is not null)
+        {
+            _freeOutputs.Push(_handing.Output);
+            _handing = null;
+        }
+    }
+
+    /// <summary>A block compressing on the pool: its content, its output, and once done its record.</summary>
+    private sealed class BlockJob(XzCompressor owner, byte[] input, int length, byte[] output, long blockSize)
+    {
+        public byte[] Input { get; } = input;
+
+        public byte[] Output { get; } = output;
+
+        public Task<int>? Task { get; set; }
+
+        public BlockRecord Record { get; private set; }
+
+        /// <summary>The block, as a thread of <c>lzma_stream_encoder_mt</c> writes it, by a compressor of the owner's: its size.</summary>
+        public int Compress()
+        {
+            XzCompressor worker = owner.RentWorker();
+            try
+            {
+                int capacity = (int)XzCompressor.BlockCapacity(length, blockSize);
+                int size = worker.EncodeBlockInBlocks(Input.AsSpan(0, length), Output.AsSpan(0, capacity), blockSize, out ulong unpadded);
+                if (size < 0)
+                {
+                    throw new InvalidOperationException("A block exceeded its bound.");
+                }
+
+                Record = new BlockRecord(unpadded, (ulong)length);
+                return size;
+            }
+            finally
+            {
+                owner.ReturnWorker(worker);
+            }
+        }
     }
 
     /// <summary>The index of the blocks written, then the stream footer: <c>lzma_index_encoder</c>, <c>lzma_stream_footer_encode</c>.</summary>
