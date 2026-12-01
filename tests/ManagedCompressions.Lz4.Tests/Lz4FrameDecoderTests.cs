@@ -136,9 +136,11 @@ public sealed class Lz4FrameDecoderTests
     {
         Random random = new(2000 + level);
         byte[] dictionary = Lz4BlockTests.Shaped(random, 100_000, 2);
-        for (int round = 0; round < 6; round++)
+        var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { Dictionary = dictionary });
+        for (int round = 0; round < 9; round++)
         {
-            int length = random.Next(0, 300_000);
+            // Small frames, the dictionary read where it is, and large ones; one decoder for all.
+            int length = round % 3 == 0 ? random.Next(0, 4000) : random.Next(0, 300_000);
             byte[] data = new byte[length];
             for (int i = 0; i < length; i++)
             {
@@ -148,7 +150,6 @@ public sealed class Lz4FrameDecoderTests
 
             Preferences prefs = Prefs(4 + (round % 4), independent, round % 2 == 0, false, false, level, dictId: 0x1234);
             byte[] frame = CompressStream(data, prefs, Steps(random, length), dictionary);
-            var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { Dictionary = dictionary });
             var (status, error, content, _) = Decode(decoder, frame, random.Next(1, 50_000), random.Next(1, 300_000));
             Assert.True(status == OperationStatus.Done, $"round {round}: {status} {error}");
             Assert.True(data.AsSpan().SequenceEqual(content), $"round {round}");

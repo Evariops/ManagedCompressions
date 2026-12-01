@@ -190,6 +190,60 @@ public sealed class Lz4FrameEncoderTests
     [InlineData(12)]
     public void IndependentBlocksWithADictionaryWriteLz4sBytes(int level) => DictionaryFramesWriteLz4sBytes(level, independent: true);
 
+    /// <summary>
+    /// The dictionary is digested or loaded once, the loaded state copied for the next frames, and its
+    /// bytes left at the input buffer's start while no history moves over them: frames of every size one
+    /// after the other, from one encoder against lz4 with one context, and from one compressor against
+    /// a new compressor each time.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(-2, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    [InlineData(9, false)]
+    [InlineData(9, true)]
+    [InlineData(11, false)]
+    public void ReusedCodecsWithADictionaryWriteWhatNewOnesWrite(int level, bool independent)
+    {
+        Random random = new(9700 + level + (independent ? 50 : 0));
+        byte[] dictionary = Lz4BlockTests.Shaped(random, 90_000, 2);
+        Preferences prefs = Lz4FrameDecoderTests.Prefs(4, independent, false, false, false, level, dictId: 7);
+        Lz4FrameCompressionOptions options = Options(prefs, dictionary);
+        var encoder = new Lz4FrameEncoder(options);
+        var compressor = new Lz4FrameCompressor(options);
+        nint context = CreateCompressionContext();
+        try
+        {
+            for (int frame = 0; frame < 12; frame++)
+            {
+                int length = (frame % 3) switch { 0 => random.Next(0, 3000), 1 => random.Next(60_000, 200_000), _ => random.Next(3000, 30_000) };
+                byte[] data = new byte[length];
+                for (int i = 0; i < length; i++)
+                {
+                    data[i] = random.Next(10) == 0 ? (byte)random.Next(256) : dictionary[(i * 7) % dictionary.Length];
+                }
+
+                (FrameStep, int)[] steps = Lz4FrameDecoderTests.Steps(random, length);
+                byte[] expected = CompressStream(context, data, prefs, steps, dictionary);
+                byte[] actual = Encode(encoder, data, steps, false, 1 << 23);
+                Assert.True(expected.AsSpan().SequenceEqual(actual), $"frame {frame}: {length} bytes, {actual.Length} against lz4's {expected.Length}");
+
+                long bound = Lz4Frame.GetMaxCompressedLength(length, options);
+                byte[] reused = new byte[bound];
+                byte[] fresh = new byte[bound];
+                int reusedLength = compressor.Compress(data, reused);
+                int freshLength = new Lz4FrameCompressor(options).Compress(data, fresh);
+                Assert.True(fresh.AsSpan(0, freshLength).SequenceEqual(reused.AsSpan(0, reusedLength)), $"frame {frame}: the reused compressor's {reusedLength} bytes, a new one's {freshLength}");
+            }
+        }
+        finally
+        {
+            FreeCompressionContext(context);
+        }
+    }
+
     [Theory]
     [InlineData(1, false)]
     [InlineData(1, true)]
