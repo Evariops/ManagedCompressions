@@ -17,21 +17,25 @@ namespace ManagedCompressions.Xz;
 /// arrives, and data after the file's end as the <c>xz</c> program does. Its memory is bounded by the
 /// dictionary the header declares, at most <see cref="XzDecompressionOptions.MaxDictionarySize"/>: a
 /// window of the dictionary and half as much again (2 MiB at least), or of the declared content size
-/// when smaller, and 64 KiB of input.
+/// when smaller.
 /// </para>
 /// <para>
-/// The LZMA data has no chunks: the decoder decodes it a symbol at a time while it holds more than 20 bytes of
-/// input, more than any symbol reads; with fewer, it tries them as the end of the file, and
-/// undoes the try when they are not.
+/// The LZMA data has no chunks: the decoder decodes it in place, a symbol at a time, while the source
+/// holds more than 20 bytes of it, more than any symbol reads. It keeps the last bytes, and tries them
+/// as the end of the file, undoing the try when they are not; it takes nothing past the end.
 /// </para>
 /// <para>A decoder serves one file at a time, and is not thread-safe. Once warm, it allocates nothing.</para>
 /// </remarks>
 public sealed unsafe class LzmaDecoder
 {
-    private const int InputSize = 1 << 16;
-
     /// <summary>The least room the window keeps past the decoding position: 64 KiB, far over a symbol's 273 bytes.</summary>
     private const int Room = 1 << 16;
+
+    /// <summary>The input held between calls, too short to decode a symbol, and what a call adds to it.</summary>
+    private const int HoldSize = 128;
+
+    /// <summary>A source decodes in place when it holds more than a symbol's most and the range decoder's start.</summary>
+    private const int DirectMin = LzmaSymbolDecoder.InputRequired + 5;
 
     private enum Stage
     {
@@ -44,14 +48,19 @@ public sealed unsafe class LzmaDecoder
     private readonly LzmaSymbolDecoder _lzma = new();
     private readonly long _maxDictionarySize;
     private readonly byte[] _header = new byte[LzmaAlone.HeaderSize];
-    private readonly byte[] _input = GC.AllocateUninitializedArray<byte>(InputSize, pinned: true);
+    private readonly byte[] _hold = GC.AllocateUninitializedArray<byte>(HoldSize, pinned: true);
+
+    /// <summary>Raw LZMA1: no header, these properties instead, and the input left after the data's end untaken.</summary>
+    private readonly bool _raw;
+    private readonly byte _rawProperties;
+    private readonly uint _rawDictionary;
+    private readonly ulong _rawSize;
 
     private Stage _stage;
     private int _headerPos;
 
-    /// <summary>The input held: from <see cref="_inStart"/> to <see cref="_inEnd"/> in <see cref="_input"/>.</summary>
-    private int _inStart;
-    private int _inEnd;
+    /// <summary>The input held: its last bytes, all of the data.</summary>
+    private int _held;
     private bool _rangeStarted;
 
     /// <summary>Whether the size is known, and what of it is left to decode.</summary>
@@ -83,13 +92,29 @@ public sealed unsafe class LzmaDecoder
     }
 
     /// <summary>
+    /// A decoder of raw LZMA1, as <c>lzma_raw_decoder</c> with <c>LZMA_FILTER_LZMA1EXT</c>: the
+    /// properties byte, the dictionary, the size (all ones when unknown), the end of payload marker
+    /// allowed after a known size; the input after the data's end left untaken.
+    /// </summary>
+    internal LzmaDecoder(byte properties, uint dictionary, ulong size, XzDecompressionOptions? options)
+    {
+        LittleEndian.Require();
+        _maxDictionarySize = options?.MaxDictionarySize ?? XzDecompressionOptions.DefaultMaxDictionarySize;
+        _raw = true;
+        _rawProperties = properties;
+        _rawDictionary = dictionary;
+        _rawSize = size;
+        Reset();
+    }
+
+    /// <summary>
     /// Why the decoder refused the file: <see cref="XzError.None"/> unless a call returned
     /// <see cref="OperationStatus.InvalidData"/>.
     /// </summary>
     public XzError LastError { get; private set; }
 
-    /// <summary>The memory the decoder holds on to, its window and buffers, roughly.</summary>
-    internal long RetainedBytes => (long)_window.Length + _input.Length;
+    /// <summary>The memory the decoder holds on to, its window, roughly.</summary>
+    internal long RetainedBytes => _window.Length;
 
     /// <summary>
     /// Decodes as much of <paramref name="source"/> as it can into <paramref name="destination"/>.
@@ -123,6 +148,13 @@ public sealed unsafe class LzmaDecoder
         _stage = Stage.Header;
         _headerPos = 0;
         LastError = XzError.None;
+        if (_raw)
+        {
+            LzmaAlone.TryReadProperties(_rawProperties, out int lc, out int lp, out int pb);
+            XzError error = StartData(lc, lp, pb, _rawDictionary, _rawSize);
+            _stage = error == XzError.None ? Stage.Data : Stage.Failed;
+            LastError = error;
+        }
     }
 
     /// <summary>
@@ -158,7 +190,8 @@ public sealed unsafe class LzmaDecoder
                     source.Slice(inPos, take).CopyTo(_header.AsSpan(_headerPos));
                     inPos += take;
                     _headerPos += take;
-                    if (_headerPos > 0 && !LzmaAlone.TryReadProperties(_header[0], out _, out _, out _))
+                    bool valid = LzmaAlone.TryReadProperties(_header[0], out int lc, out int lp, out int pb);
+                    if (_headerPos > 0 && !valid)
                     {
                         return Fail(XzError.NotLzma);
                     }
@@ -168,7 +201,8 @@ public sealed unsafe class LzmaDecoder
                         return OperationStatus.NeedMoreData;
                     }
 
-                    XzError error = StartData();
+                    XzError error = StartData(
+                        lc, lp, pb, BinaryPrimitives.ReadUInt32LittleEndian(_header.AsSpan(1)), BinaryPrimitives.ReadUInt64LittleEndian(_header.AsSpan(5)));
                     if (error != XzError.None)
                     {
                         return Fail(error);
@@ -185,37 +219,7 @@ public sealed unsafe class LzmaDecoder
                         return OperationStatus.DestinationTooSmall;
                     }
 
-                    // The input held, topped up from the source.
-                    if (_inStart > 0 && (_inEnd == InputSize || inPos < source.Length))
-                    {
-                        _input.AsSpan(_inStart, _inEnd - _inStart).CopyTo(_input);
-                        _inEnd -= _inStart;
-                        _inStart = 0;
-                    }
-
-                    int take = Math.Min(InputSize - _inEnd, source.Length - inPos);
-                    source.Slice(inPos, take).CopyTo(_input.AsSpan(_inEnd));
-                    inPos += take;
-                    _inEnd += take;
-
-                    LzmaStatus status = Decode(final: false);
-                    if (status == LzmaStatus.Paused && _pos == _flushed && _inEnd - _inStart <= LzmaSymbolDecoder.InputRequired)
-                    {
-                        // Short of input with nothing decoded: more from the source, or, the source taken
-                        // whole, the bytes held tried as the file's end.
-                        if (inPos < source.Length)
-                        {
-                            break;
-                        }
-
-                        status = TryEnd();
-                        if (status == LzmaStatus.InputEnd)
-                        {
-                            return OperationStatus.NeedMoreData;
-                        }
-                    }
-
-                    switch (status)
+                    switch (Step(source, ref inPos))
                     {
                         case LzmaStatus.Done:
                             _stage = Stage.End;
@@ -226,35 +230,27 @@ public sealed unsafe class LzmaDecoder
                             return OperationStatus.NeedMoreData;
                     }
 
-                    // Paused, short of room or of input, the content goes out and more comes in.
+                    // Paused, short of room or of input: the content goes out, more comes in.
                     break;
                 }
 
                 default:
                 {
-                    // Stage.End: the content goes out; nothing may follow the file.
+                    // Stage.End: the content goes out. Nothing may follow a file; raw data leaves what follows it.
                     if (!HandOut(destination, ref outPos))
                     {
                         return OperationStatus.DestinationTooSmall;
                     }
 
-                    if (_inEnd > _inStart || inPos < source.Length)
-                    {
-                        return Fail(XzError.TrailingData);
-                    }
-
-                    return OperationStatus.Done;
+                    return !_raw && inPos < source.Length ? Fail(XzError.TrailingData) : OperationStatus.Done;
                 }
             }
         }
     }
 
-    /// <summary>The header read: the LZMA state, the window's bounds.</summary>
-    private XzError StartData()
+    /// <summary>The LZMA state and the window's bounds, for data of these properties.</summary>
+    private XzError StartData(int lc, int lp, int pb, uint dictionary, ulong size)
     {
-        LzmaAlone.TryReadProperties(_header[0], out int lc, out int lp, out int pb);
-        uint dictionary = BinaryPrimitives.ReadUInt32LittleEndian(_header.AsSpan(1));
-        ulong size = BinaryPrimitives.ReadUInt64LittleEndian(_header.AsSpan(5));
         long rounded = (Math.Max(dictionary, 4096u) + 15L) & ~15L;
         if (rounded > _maxDictionarySize)
         {
@@ -272,8 +268,7 @@ public sealed unsafe class LzmaDecoder
         _pos = 0;
         _flushed = 0;
         _sinceReset = 0;
-        _inStart = 0;
-        _inEnd = 0;
+        _held = 0;
         _rangeStarted = false;
         return XzError.None;
     }
@@ -289,15 +284,86 @@ public sealed unsafe class LzmaDecoder
     }
 
     /// <summary>
-    /// Decodes from the input held into the window, room made first: pausing short of input or of
-    /// room, or, <paramref name="final"/>, running to the end of the input held.
+    /// A stretch of decoding: <see cref="LzmaStatus.Paused"/> short of room or of input,
+    /// <see cref="LzmaStatus.InputEnd"/> once the source is taken whole and what is held is not the end,
+    /// otherwise the data's end or its corruption. Only the data is taken from the source.
     /// </summary>
-    private LzmaStatus Decode(bool final)
+    private LzmaStatus Step(ReadOnlySpan<byte> source, ref int inPos)
     {
-        int held = _inEnd - _inStart;
-        if (!_rangeStarted && held < 5 && !final)
+        if (_held == 0 && source.Length - inPos > DirectMin)
         {
-            return LzmaStatus.Paused;
+            // In place, up to the source's last bytes or the window's end.
+            LzmaStatus direct = Decode(source[inPos..], final: false, out int consumed);
+            inPos += consumed;
+            return direct;
+        }
+
+        // The bytes held, which are the data's, and as many of the source as fit after them, taken for now.
+        int old = _held;
+        int append = Math.Min(HoldSize - old, source.Length - inPos);
+        source.Slice(inPos, append).CopyTo(_hold.AsSpan(old));
+        _held = old + append;
+        inPos += append;
+        LzmaStatus status = Decode(_hold.AsSpan(0, _held), final: false, out int used);
+        if (status == LzmaStatus.Paused && inPos == source.Length && _held - used <= LzmaSymbolDecoder.InputRequired)
+        {
+            // The source taken whole, short of input: what is left tried as the data's end.
+            append = Math.Min(_held - used, append);
+            Keep(used);
+            status = TryEnd(out used);
+            if (status == LzmaStatus.InputEnd)
+            {
+                // Not the end: all of it is the data's, kept.
+                return status;
+            }
+        }
+
+        // The bytes taken from this source and not decoded go back to it; those held before are the data's.
+        int givenBack = Math.Min(_held - used, append);
+        inPos -= givenBack;
+        _held -= givenBack;
+        Keep(used);
+        return status;
+    }
+
+    /// <summary>Drops the first <paramref name="used"/> bytes held.</summary>
+    private void Keep(int used)
+    {
+        _hold.AsSpan(used, _held - used).CopyTo(_hold);
+        _held -= used;
+    }
+
+    /// <summary>
+    /// Decodes the bytes held as the data's end; undone when they run out (<see cref="LzmaStatus.InputEnd"/>),
+    /// which more input would have gone on from.
+    /// </summary>
+    private LzmaStatus TryEnd(out int used)
+    {
+        EnsureRoom();
+        _lzma.Save();
+        (int pos, long sinceReset, ulong remaining, bool rangeStarted) = (_pos, _sinceReset, _remaining, _rangeStarted);
+        LzmaStatus status = Decode(_hold.AsSpan(0, _held), final: true, out used);
+        if (status == LzmaStatus.InputEnd)
+        {
+            _lzma.Restore();
+            (_pos, _sinceReset, _remaining, _rangeStarted) = (pos, sinceReset, remaining, rangeStarted);
+            used = 0;
+        }
+
+        return status;
+    }
+
+    /// <summary>
+    /// Decodes from <paramref name="input"/> into the window, room made first: pausing short of input or of
+    /// room, or, <paramref name="final"/>, running to the input's end.
+    /// </summary>
+    private LzmaStatus Decode(ReadOnlySpan<byte> input, bool final, out int consumed)
+    {
+        consumed = 0;
+        if (!_rangeStarted && input.Length < 5)
+        {
+            // rc_read_init refuses a first byte other than zero as soon as it reads it.
+            return input.Length > 0 && input[0] != 0 ? LzmaStatus.Corrupt : final ? LzmaStatus.InputEnd : LzmaStatus.Paused;
         }
 
         EnsureRoom();
@@ -306,52 +372,36 @@ public sealed unsafe class LzmaDecoder
             | LzmaFlags.KeepRoom
             | (_known ? LzmaFlags.EndMarkerAllowed : LzmaFlags.EndMarkerRequired);
         LzmaStatus status;
-        nint consumed;
+        nint read;
         int produced;
-        fixed (byte* input = _input)
+        byte empty = 0;
+        fixed (byte* pinned = input)
         fixed (byte* window = _window)
         {
+            // An empty input still has an address, below which the decoder's look-ahead bound lies.
+            byte* src = pinned == null ? &empty : pinned;
             byte* start = window + _pos;
             byte* outputEnd = window + Math.Min(_window.Length, _windowLimit);
             byte* chunkEnd = _known && _remaining <= (ulong)(outputEnd - start) ? start + (nint)_remaining : outputEnd + 1;
             byte* position = start;
             Bounds.Within(start, (nint)(outputEnd - start), window, window + _window.Length);
-            status = _lzma.DecodeChunk(input + _inStart, input + _inEnd, out consumed, _sinceReset, _dictionarySize, ref position, chunkEnd, outputEnd, flags);
+            status = _lzma.DecodeChunk(src, src + input.Length, out read, _sinceReset, _dictionarySize, ref position, chunkEnd, outputEnd, flags);
             produced = (int)(position - start);
         }
 
-        if (status == LzmaStatus.InputEnd && !_rangeStarted)
+        if (status == LzmaStatus.InputEnd)
         {
-            // The range decoder's first bytes are not all there: nothing is taken.
+            // Run out in the end's try: undone by the caller.
             return status;
         }
 
-        _rangeStarted = _rangeStarted || status != LzmaStatus.Corrupt || consumed >= 5;
-        _inStart += (int)consumed;
+        _rangeStarted = _rangeStarted || status != LzmaStatus.Corrupt || read >= 5;
+        consumed = (int)read;
         _pos += produced;
         _sinceReset += produced;
         if (_known)
         {
             _remaining -= (ulong)produced;
-        }
-
-        return status;
-    }
-
-    /// <summary>
-    /// Decodes the input held as the file's end; undone when it runs out (<see cref="LzmaStatus.InputEnd"/>),
-    /// which more input would have gone on from.
-    /// </summary>
-    private LzmaStatus TryEnd()
-    {
-        EnsureRoom();
-        _lzma.Save();
-        (int inStart, int pos, long sinceReset, ulong remaining) = (_inStart, _pos, _sinceReset, _remaining);
-        LzmaStatus status = Decode(final: true);
-        if (status == LzmaStatus.InputEnd)
-        {
-            _lzma.Restore();
-            (_inStart, _pos, _sinceReset, _remaining) = (inStart, pos, sinceReset, remaining);
         }
 
         return status;

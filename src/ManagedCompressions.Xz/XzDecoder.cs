@@ -47,6 +47,9 @@ public sealed unsafe class XzDecoder
         Index,
         Footer,
         StreamPadding,
+
+        /// <summary>Raw LZMA2: its end reached; what follows is left untaken.</summary>
+        RawEnd,
         Failed,
     }
 
@@ -146,6 +149,21 @@ public sealed unsafe class XzDecoder
     }
 
     /// <summary>
+    /// A decoder of raw LZMA2 with a dictionary of <paramref name="dictionarySize"/>, as
+    /// <c>lzma_raw_decoder</c>: an LZMA2 block's data alone, without sizes or check, the input after its
+    /// end left untaken.
+    /// </summary>
+    internal XzDecoder(uint dictionarySize, XzDecompressionOptions? options)
+        : this(options)
+    {
+        _rawDictionary = dictionarySize;
+        Reset();
+    }
+
+    /// <summary>Raw LZMA2: the dictionary its properties declare; null for <c>.xz</c> streams.</summary>
+    private readonly uint? _rawDictionary;
+
+    /// <summary>
     /// Why the decoder refused its stream, after <see cref="OperationStatus.InvalidData"/>: the check
     /// that failed. <see cref="XzError.None"/> otherwise.
     /// </summary>
@@ -192,6 +210,25 @@ public sealed unsafe class XzDecoder
         _first = true;
         _gathered = 0;
         LastError = XzError.None;
+        if (_rawDictionary is uint dictionarySize)
+        {
+            // A block of LZMA2 alone, without sizes or check.
+            _check = 0;
+            _block = default;
+            _block.FilterCount = 1;
+            _block.Ids[0] = FilterId.Lzma2;
+            _block.Values[0] = dictionarySize;
+            _block.CompressedSize = ulong.MaxValue;
+            _block.UncompressedSize = ulong.MaxValue;
+            if (Lzma2Decoder.RoundDictionarySize(dictionarySize) > _maxDictionarySize)
+            {
+                Fail(XzError.DictionaryTooLarge);
+                return;
+            }
+
+            StartBlock();
+            _stage = Stage.BlockData;
+        }
     }
 
     /// <summary>
@@ -206,6 +243,8 @@ public sealed unsafe class XzDecoder
         {
             case Stage.Failed:
                 return LastError;
+            case Stage.RawEnd:
+                return XzError.None;
             case Stage.StreamPadding:
                 return (_padding & 3) == 0 ? XzError.None : XzError.StreamPadding;
             case Stage.BlockData when _lzma2Stage == Lzma2Stage.Lzma && _chunkGathered > 0 && !_outputStopped:
@@ -252,6 +291,9 @@ public sealed unsafe class XzDecoder
             {
                 case Stage.Failed:
                     return OperationStatus.InvalidData;
+
+                case Stage.RawEnd:
+                    return OperationStatus.Done;
 
                 case Stage.StreamHeader:
                     if (!Gather(source, ref inPos, XzFormat.StreamHeaderSize))
@@ -452,6 +494,12 @@ public sealed unsafe class XzDecoder
 
             if (_lzma2Stage == Lzma2Stage.End)
             {
+                if (_rawDictionary is not null)
+                {
+                    _stage = Stage.RawEnd;
+                    return null;
+                }
+
                 if (_hasFilters && !_filtersEnded)
                 {
                     // What the branch filters held back goes out as it is.

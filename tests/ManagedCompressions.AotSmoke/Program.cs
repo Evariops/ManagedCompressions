@@ -47,6 +47,8 @@ internal static class Program
         ["xz stream p1"] = "f2150e7e6a8031f8",
         ["xz p1 threads"] = "aa2eab50c1636ab6",
         ["lzma p1"] = "ac4ef4576f778044",
+        ["raw Lzma1 p1"] = "2f371e0649efc136",
+        ["raw Lzma2 p1"] = "a74a7ea776bc0475",
     };
 
     private static int Main(string[] args)
@@ -267,6 +269,19 @@ internal static class Program
             var lzmaRead = new MemoryStream();
             lzmaReader.CopyTo(lzmaRead, 1000);
             Expect(failures, "lzma stream p1", text, lzmaRead.ToArray());
+        }
+
+        // Raw LZMA1 without its end marker and raw LZMA2, as lzma_raw_encoder writes them, read back.
+        foreach (LzmaRawFormat rawFormat in (LzmaRawFormat[])[LzmaRawFormat.Lzma1, LzmaRawFormat.Lzma2])
+        {
+            var rawEncoder = new LzmaRawEncoder(rawFormat, LzmaOptions.FromPreset(1), endMarker: false);
+            byte[] raw = new byte[text.Length + 4096];
+            rawEncoder.Compress(text, raw, out _, out int rawLength, isFinalBlock: true);
+            Check($"raw {rawFormat} p1", raw.AsSpan(0, rawLength).ToArray());
+            var rawDecoder = new LzmaRawDecoder(rawFormat, rawEncoder.Properties, rawFormat == LzmaRawFormat.Lzma1 ? text.Length : -1);
+            byte[] rawBack = new byte[text.Length];
+            OperationStatus rawStatus = rawDecoder.Decompress(raw.AsSpan(0, rawLength), rawBack, out _, out _);
+            Expect(failures, $"raw {rawFormat} p1", text, rawStatus == OperationStatus.Done ? rawBack : []);
         }
 
         using (var xzStream = new XzStream(new MemoryStream(xz), CompressionMode.Decompress))
