@@ -147,17 +147,20 @@ public sealed class Lz4FrameEncoderTests
     [InlineData(0, 5)]
     public void ACompressorWritesLz4FCompressFramesBytesFrameAfterFrame(int level, int blockSizeId)
     {
-        // A frame of one small block goes through a table numbered on from frame to frame, cleared
+        // A frame of one block under 1 KiB goes through a table numbered on from frame to frame, cleared
         // only when the numbering passes 16 bits, which must write what LZ4F_compressFrame's cleared
-        // table writes: hundreds of frames through one compressor, the numbering passing 16 bits
-        // several times, larger frames between them. Half are records that start as the ones before
-        // them, whose matches with their own start are the ones a table of earlier frames could change.
+        // table writes: runs of 150 such frames through one compressor, the numbering passing 16 bits
+        // in each, then frames of every size, which clear the table. Half are records that start as the
+        // ones before them, whose matches with their own start are the ones a table of earlier frames
+        // could change.
         Random random = new(9500 + level);
         Preferences prefs = Lz4FrameDecoderTests.Prefs(blockSizeId, false, level == 0, false, level != 0, level);
         var compressor = new Lz4FrameCompressor(Options(prefs));
         for (int frame = 0; frame < 400; frame++)
         {
-            int length = random.Next(10) switch { 0 => random.Next(65_000, 200_000), 1 => random.Next(4_000, 65_537), _ => random.Next(0, 1_500) };
+            int length = frame % 200 < 150
+                ? random.Next(0, 1_024)
+                : random.Next(4) switch { 0 => random.Next(65_000, 200_000), 1 => random.Next(4_000, 65_537), _ => random.Next(0, 1_500) };
             byte[] data = random.Next(2) == 0 ? Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes)) : Record(random, length);
             byte[] expected = CompressFrame(data, prefs);
             byte[] actual = new byte[compressor.GetMaxCompressedLength(length)];

@@ -46,13 +46,14 @@ public sealed class Lz4DifferentialTests
     [MemberData(nameof(Levels))]
     public void AReusedCompressorWritesWhatAFreshOneWrites(int level)
     {
-        // Blocks of every size one after the other through one compressor, whose tables keep what
-        // the earlier blocks left: each must still be lz4's block from a cleared state.
+        // Blocks one after the other through one compressor, whose tables keep what the earlier blocks
+        // left: each must still be lz4's block from a cleared state. Runs of 150 blocks under 1 KiB,
+        // whose table the fast levels number on past 16 bits, then 30 of every size.
         Random random = new(200 + level);
         var compressor = new Lz4Compressor(level);
-        for (int round = 0; round < 60; round++)
+        for (int round = 0; round < 360; round++)
         {
-            int length = random.Next(4) switch
+            int length = round % 180 < 150 ? random.Next(0, 1024) : random.Next(4) switch
             {
                 0 => random.Next(0, 64),
                 1 => random.Next(64, 4096),

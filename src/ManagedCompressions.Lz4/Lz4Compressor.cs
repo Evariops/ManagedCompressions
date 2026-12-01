@@ -17,7 +17,8 @@ namespace ManagedCompressions.Lz4;
 /// </para>
 /// <para>
 /// An instance is not thread-safe: use one per thread, or one per concurrent operation. A warm
-/// instance allocates nothing, and does not clear its tables before each block, as lz4 does.
+/// instance allocates nothing. Unlike lz4, it does not clear its tables before each block, except at
+/// levels 1 and below for blocks of 1 KiB and more, where a cleared table runs faster.
 /// </para>
 /// </remarks>
 public sealed unsafe class Lz4Compressor
