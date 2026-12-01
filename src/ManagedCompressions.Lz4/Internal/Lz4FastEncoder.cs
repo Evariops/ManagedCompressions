@@ -99,8 +99,8 @@ internal sealed unsafe class Lz4FastEncoder
                     {
                         Unsafe.InitBlockUnaligned(table, 0, (1 << SmallHashLog) * sizeof(ushort));
                         return limited
-                            ? Compress<Small16, Limited>(cold, (uint*)table, 0, source, length, destination, capacity, acceleration)
-                            : Compress<Small16, Unlimited>(cold, (uint*)table, 0, source, length, destination, capacity, acceleration);
+                            ? Compress<Small16, Limited>(cold, (uint*)table, 0, source, source, length, destination, capacity, acceleration)
+                            : Compress<Small16, Unlimited>(cold, (uint*)table, 0, source, source, length, destination, capacity, acceleration);
                     }
                 }
 
@@ -111,8 +111,8 @@ internal sealed unsafe class Lz4FastEncoder
                     // Its entries lie below the block's length: a tagged block after it starts above.
                     _nextIndex = Math.Max(_nextIndex, (uint)length);
                     return limited
-                        ? Compress<Large32, Limited>(cold, table, 0, source, length, destination, capacity, acceleration)
-                        : Compress<Large32, Unlimited>(cold, table, 0, source, length, destination, capacity, acceleration);
+                        ? Compress<Large32, Limited>(cold, table, 0, source, source, length, destination, capacity, acceleration)
+                        : Compress<Large32, Unlimited>(cold, table, 0, source, source, length, destination, capacity, acceleration);
                 }
             }
 
@@ -127,8 +127,8 @@ internal sealed unsafe class Lz4FastEncoder
             fixed (uint* table = _table)
             {
                 return limited
-                    ? Compress<SmallTagged, Limited>(cold, table, startIndex, source, length, destination, capacity, acceleration)
-                    : Compress<SmallTagged, Unlimited>(cold, table, startIndex, source, length, destination, capacity, acceleration);
+                    ? Compress<SmallTagged, Limited>(cold, table, startIndex, source, source, length, destination, capacity, acceleration)
+                    : Compress<SmallTagged, Unlimited>(cold, table, startIndex, source, source, length, destination, capacity, acceleration);
             }
         }
     }
@@ -144,8 +144,35 @@ internal sealed unsafe class Lz4FastEncoder
         Debug.Assert(length >= Limit64K && (uint)length <= MaxInputSize, "a block for the 32-bit table");
         Debug.Assert(new ReadOnlySpan<uint>(table, 1 << LargeHashLog).IndexOfAnyExcept(0u) < 0, "a cleared table");
         return capacity < CompressBound(length)
-            ? Compress<Large32, Limited>(cold, table, 0, source, length, destination, capacity, acceleration)
-            : Compress<Large32, Unlimited>(cold, table, 0, source, length, destination, capacity, acceleration);
+            ? Compress<Large32, Limited>(cold, table, 0, source, source, length, destination, capacity, acceleration)
+            : Compress<Large32, Unlimited>(cold, table, 0, source, source, length, destination, capacity, acceleration);
+    }
+
+    /// <summary>
+    /// A linked block on lz4's 32-bit table of 4096 entries, <paramref name="table"/>, with
+    /// <paramref name="prefix"/> bytes of history right before <paramref name="source"/>, numbered on
+    /// from <paramref name="startIndex"/>: lz4's prefix mode, when every entry within 64 KiB lies in the
+    /// history or the block (no <c>dictIssue</c>). An entry further back is never read. The caller keeps
+    /// <paramref name="table"/> and <paramref name="cold"/> pinned and alive.
+    /// </summary>
+    internal static int CompressPrefix(Cold* cold, uint* table, uint startIndex, uint prefix, byte* source, int length, byte* destination, int capacity, int acceleration)
+    {
+        Debug.Assert(length > 0 && (uint)length <= MaxInputSize, "a block lz4 compresses");
+        Debug.Assert(prefix >= MaxDistance || prefix >= startIndex, "every entry within reach in the history");
+        return capacity < CompressBound(length)
+            ? Compress<Large32, Limited>(cold, table, startIndex, source - prefix, source, length, destination, capacity, acceleration)
+            : Compress<Large32, Unlimited>(cold, table, startIndex, source - prefix, source, length, destination, capacity, acceleration);
+    }
+
+    /// <summary>Asserts that a candidate within reach lies in the history or the block, before <paramref name="ip"/>.</summary>
+    [Conditional("DEBUG")]
+    private static void AssertReachable(bool reachable, byte* match, int size, byte* low, byte* ip, byte* end)
+    {
+        if (reachable)
+        {
+            Debug.Assert(match >= low && match < ip, "a candidate in the history or the block, before its position");
+            Bounds.Within(match, size, low, end);
+        }
     }
 
     /// <summary>
@@ -156,7 +183,7 @@ internal sealed unsafe class Lz4FastEncoder
     {
         public byte* Anchor;
         public byte* Op;
-        public byte* Source;
+        public byte* Low;
         public byte* End;
         public byte* OutputLimit;
         public int Acceleration;
@@ -167,13 +194,13 @@ internal sealed unsafe class Lz4FastEncoder
     /// at a position serve both its hash and the compare with its candidate, as clang compiles lz4's
     /// loop: one load a position.
     /// </summary>
-    private static int Compress<TTable, TLimit>(Cold* cold, uint* table, uint startIndex, byte* source, int inputSize, byte* dest, int capacity, int acceleration)
+    private static int Compress<TTable, TLimit>(Cold* cold, uint* table, uint startIndex, byte* low, byte* source, int inputSize, byte* dest, int capacity, int acceleration)
         where TTable : struct, ITable
         where TLimit : struct, ILimit
     {
         cold->Anchor = source;
         cold->Op = dest;
-        cold->Source = source;
+        cold->Low = low;
         cold->End = source + inputSize;
         cold->OutputLimit = dest + capacity;
         cold->Acceleration = acceleration;
@@ -222,7 +249,7 @@ internal sealed unsafe class Lz4FastEncoder
                     }
 
                     match = @base + matchIndex;
-                    AssertCandidate(match, source, ip, cold->End);
+                    AssertReachable(!TTable.CheckDistance || current - matchIndex < MaxDistance + 1, match, MinMatch, cold->Low, ip, cold->End);
                     if ((!TTable.CheckDistance || current - matchIndex < MaxDistance + 1) && Read32(match) == (uint)seq)
                     {
                         break;
@@ -241,7 +268,7 @@ internal sealed unsafe class Lz4FastEncoder
 
             // Catch up: extend the match backwards over the literals.
             {
-                byte* lowLimit = cold->Source;
+                byte* lowLimit = cold->Low;
                 if (match > lowLimit && ip[-1] == match[-1])
                 {
                     do
@@ -345,8 +372,7 @@ internal sealed unsafe class Lz4FastEncoder
                 }
 
                 uint matchIndex = prevIndex + 1;
-                Debug.Assert(@base + matchIndex >= source && @base + matchIndex < ip, "the position after an earlier one, before ip");
-                Bounds.Within(@base + matchIndex, sizeof(ulong), source, cold->End);
+                AssertReachable(!TTable.CheckDistance || matchIndex + MaxDistance >= current, @base + matchIndex, sizeof(ulong), cold->Low, ip, cold->End);
                 if ((TTable.CheckDistance && matchIndex + MaxDistance < current) || Read64(@base + matchIndex) != next)
                 {
                     matchIndex = TTable.Get(table, h);
@@ -358,7 +384,7 @@ internal sealed unsafe class Lz4FastEncoder
 
                 match = @base + matchIndex;
                 TTable.Put(table, h, current);
-                AssertCandidate(match, source, ip, cold->End);
+                AssertReachable(!TTable.CheckDistance || current - matchIndex < MaxDistance + 1, match, MinMatch, cold->Low, ip, cold->End);
                 if ((!TTable.CheckDistance || current - matchIndex < MaxDistance + 1) && Read32(match) == (uint)next)
                 {
                     token = op++;
