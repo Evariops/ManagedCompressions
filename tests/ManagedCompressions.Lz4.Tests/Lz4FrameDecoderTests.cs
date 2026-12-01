@@ -156,6 +156,43 @@ public sealed class Lz4FrameDecoderTests
         }
     }
 
+    /// <summary>
+    /// One decoder, frame after frame of linked blocks, each handed over in pieces into a destination
+    /// smaller than its content: every frame counts the content it has given out from zero. It went on
+    /// from the frame before's count, and the window's history was then copied from before the
+    /// destination's start, which the guard page under the destination faults on (Linux, macOS; the
+    /// assertions of the Debug build elsewhere).
+    /// </summary>
+    [Fact]
+    public void AReusedDecoderStartsEachFrameAfresh()
+    {
+        Random random = new(4100);
+        var decoder = new Lz4FrameDecoder();
+        using var guarded = new GuardedBuffer(150_000);
+        for (int frame = 0; frame < 12; frame++)
+        {
+            int length = random.Next(70_000, 400_000);
+            byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
+            Preferences prefs = Prefs(4 + random.Next(2), false, true, false, false, random.Next(1, 10));
+            byte[] stream = CompressStream(data, prefs, Steps(random, length));
+            Span<byte> output = guarded.AtStart(random.Next(1000, 120_000));
+            var content = new List<byte>();
+            int position = 0;
+            OperationStatus status;
+            do
+            {
+                int take = Math.Min(random.Next(1, 100_000), stream.Length - position);
+                status = decoder.Decompress(stream.AsSpan(position, take), output, out int consumed, out int written);
+                position += consumed;
+                content.AddRange(output[..written]);
+                Assert.True(status != OperationStatus.InvalidData, $"frame {frame}: {decoder.LastError}");
+            }
+            while (status != OperationStatus.Done);
+
+            Assert.True(data.AsSpan().SequenceEqual(content.ToArray()), $"frame {frame}");
+        }
+    }
+
     [Fact]
     public void ACorruptFrameGetsLz4sVerdict()
     {

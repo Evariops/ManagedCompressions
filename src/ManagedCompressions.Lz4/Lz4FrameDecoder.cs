@@ -608,6 +608,10 @@ public sealed unsafe class Lz4FrameDecoder
         _headerLength = 0;
         _smallLength = 0;
         _linked = false;
+
+        // The next frame's content counts from zero, from the call that starts it, which reads it as the
+        // content given out before it.
+        _delivered = 0;
         return OperationStatus.Done;
     }
 
@@ -772,6 +776,8 @@ public sealed unsafe class Lz4FrameDecoder
         int gap = (int)(position - _windowContentEnd);
         if (gap >= HistorySize)
         {
+            // SAFETY: the content past the window's is all in the destination, this call's.
+            Bounds.Within(dst + written - HistorySize, HistorySize, dst, dst + written);
             new ReadOnlySpan<byte>(dst + written - HistorySize, HistorySize).CopyTo(_window);
             _histEnd = HistorySize;
             _histLength = HistorySize;
@@ -780,6 +786,7 @@ public sealed unsafe class Lz4FrameDecoder
         {
             int keep = Math.Min(_histLength, HistorySize - gap);
             _window.AsSpan(_histEnd - keep, keep).CopyTo(_window);
+            Bounds.Within(dst + written - gap, gap, dst, dst + written);
             new ReadOnlySpan<byte>(dst + written - gap, gap).CopyTo(_window.AsSpan(keep));
             _histEnd = keep + gap;
             _histLength = keep + gap;
