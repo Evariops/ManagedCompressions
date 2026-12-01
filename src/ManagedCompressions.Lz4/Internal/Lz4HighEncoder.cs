@@ -648,8 +648,6 @@ internal sealed unsafe class Lz4HighEncoder
         uint ipIndex = (uint)(ip - prefixPtr) + prefixIdx;
         bool withinStartDistance = (TExt.On ? _lowLimit : prefixIdx) + (MaxDistance + 1) > ipIndex;
         uint lowestMatchIndex = withinStartDistance ? (TExt.On ? _lowLimit : prefixIdx) : ipIndex - MaxDistance;
-        byte* dictStart = _dictStart;
-        uint dictIdx = _lowLimit;
         int lookBackLength = (int)(ip - iLowLimit);
         int nbAttempts = maxNbAttempts;
         uint matchChainPos = 0;
@@ -699,34 +697,15 @@ internal sealed unsafe class Lz4HighEncoder
             }
             else
             {
-                // A candidate in the external dictionary: its match may run on from the dictionary's
-                // end into the prefix, and back no further than the dictionary's start.
-                byte* matchPtr = dictStart + (matchIndex - dictIdx);
-                Bounds.Within(matchPtr, matchIndex <= prefixIdx - MinMatch ? MinMatch : 0, dictStart, dictStart + (prefixIdx - dictIdx));
-                if (matchIndex <= prefixIdx - MinMatch && Read32(matchPtr) == pattern)
+                Match candidate = ExternalCandidate(ip, iLowLimit, iHighLimit, matchIndex, pattern, lookBackLength);
+                matchLength = candidate.Length;
+                if (matchLength > longest)
                 {
-                    byte* vLimit = ip + (prefixIdx - matchIndex);
-                    if (vLimit > iHighLimit)
-                    {
-                        vLimit = iHighLimit;
-                    }
-
-                    matchLength = (int)Count(ip + MinMatch, matchPtr + MinMatch, vLimit) + MinMatch;
-                    if (ip + matchLength == vLimit && vLimit < iHighLimit)
-                    {
-                        matchLength += (int)Count(ip + matchLength, prefixPtr, iHighLimit);
-                    }
-
-                    int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, dictStart) : 0;
-                    matchLength -= back;
-                    if (matchLength > longest)
-                    {
-                        longest = matchLength;
-                        offset = (int)(ipIndex - matchIndex);
-                        sBack = back;
-                        probe = Read16(iLowLimit + longest - 1);
-                        probeDelta = longest - 1 - lookBackLength;
-                    }
+                    longest = matchLength;
+                    offset = (int)(ipIndex - matchIndex);
+                    sBack = candidate.Back;
+                    probe = Read16(iLowLimit + longest - 1);
+                    probeDelta = longest - 1 - lookBackLength;
                 }
             }
 
@@ -768,7 +747,7 @@ internal sealed unsafe class Lz4HighEncoder
                 state.Longest = longest;
                 state.Offset = offset;
                 int action = TExt.On
-                    ? AnalyzePatternExternal(ref state, ip, iHighLimit, prefixPtr, prefixIdx, dictStart, dictIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable)
+                    ? AnalyzePatternExternal(ref state, ip, iHighLimit, prefixPtr, prefixIdx, _dictStart, _lowLimit, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable)
                     : TPattern.Inline
                     ? AnalyzePatternInline(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable)
                     : AnalyzePattern(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable);
@@ -796,44 +775,99 @@ internal sealed unsafe class Lz4HighEncoder
             matchIndex -= chainTable[(ushort)(matchIndex + (TSwap.On ? matchChainPos : 0))];
         }
 
+        // Field by field: in FindLongestMatch, the inlining budget spent on this method left Match's
+        // constructor a call.
+        Match result;
+        result.Length = longest;
+        result.Offset = offset;
+        result.Back = sBack;
         if (_usingDictCtx && nbAttempts > 0 && longest < maxLength && withinStartDistance)
         {
-            // Then the attached dictionary, its positions numbered right before the prefix.
-            Lz4HighEncoder dictCtx = _dictCtx!;
-            uint dictEndOffset = (uint)(dictCtx._end - dictCtx._prefixStart) + dictCtx._prefixIndex;
-            uint dictMatchIndex = dictCtx._hashTable[HashPtr(ip)];
-            byte* dictBase = dictCtx._prefixStart - dictCtx._prefixIndex;
-            matchIndex = dictMatchIndex + lowestMatchIndex - dictEndOffset;
-            while (ipIndex - matchIndex <= MaxDistance && longest < maxLength && nbAttempts-- > 0)
-            {
-                byte* matchPtr = dictBase + dictMatchIndex;
-                if (Read32(matchPtr) == pattern)
-                {
-                    byte* vLimit = ip + (dictEndOffset - dictMatchIndex);
-                    if (vLimit > iHighLimit)
-                    {
-                        vLimit = iHighLimit;
-                    }
-
-                    int mlt = (int)Count(ip + MinMatch, matchPtr + MinMatch, vLimit) + MinMatch;
-                    int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, dictCtx._prefixStart) : 0;
-                    mlt -= back;
-                    if (mlt > longest)
-                    {
-                        longest = mlt;
-                        offset = (int)(ipIndex - matchIndex);
-                        sBack = back;
-                    }
-                }
-
-                uint nextOffset = dictCtx._chainTable[(ushort)dictMatchIndex];
-                dictMatchIndex -= nextOffset;
-                matchIndex -= nextOffset;
-            }
-
-            GC.KeepAlive(dictCtx);
+            return SearchAttachedDictionary(ip, iLowLimit, iHighLimit, ipIndex, lowestMatchIndex, pattern, lookBackLength, maxLength, nbAttempts, result);
         }
 
+        return result;
+    }
+
+    /// <summary>
+    /// A candidate in the external dictionary, for <see cref="InsertAndGetWiderMatch"/>: its match may
+    /// run on from the dictionary's end into the prefix, and back no further than the dictionary's
+    /// start. Its length, back to <paramref name="iLowLimit"/> at most and less its start's distance
+    /// before <paramref name="ip"/> (<see cref="Match.Back"/>), or 0.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Match ExternalCandidate(byte* ip, byte* iLowLimit, byte* iHighLimit, uint matchIndex, uint pattern, int lookBackLength)
+    {
+        byte* dictStart = _dictStart;
+        uint prefixIdx = _prefixIndex;
+        byte* matchPtr = dictStart + (matchIndex - _lowLimit);
+        Bounds.Within(matchPtr, matchIndex <= prefixIdx - MinMatch ? MinMatch : 0, dictStart, dictStart + (prefixIdx - _lowLimit));
+        if (matchIndex > prefixIdx - MinMatch || Read32(matchPtr) != pattern)
+        {
+            return default;
+        }
+
+        byte* vLimit = ip + (prefixIdx - matchIndex);
+        if (vLimit > iHighLimit)
+        {
+            vLimit = iHighLimit;
+        }
+
+        int matchLength = (int)Count(ip + MinMatch, matchPtr + MinMatch, vLimit) + MinMatch;
+        if (ip + matchLength == vLimit && vLimit < iHighLimit)
+        {
+            matchLength += (int)Count(ip + matchLength, _prefixStart, iHighLimit);
+        }
+
+        int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, dictStart) : 0;
+        return new Match(matchLength - back, 0, back);
+    }
+
+    /// <summary>
+    /// The rest of <see cref="InsertAndGetWiderMatch"/>'s attempts in the attached dictionary, its
+    /// positions numbered right before the prefix: the longest match, <paramref name="best"/> so far.
+    /// Out of line, as the search runs once a position and this only for the first block after a
+    /// dictionary: inlined, it kept the JIT from inlining the search into the compressors' loops.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Match SearchAttachedDictionary(byte* ip, byte* iLowLimit, byte* iHighLimit, uint ipIndex, uint lowestMatchIndex, uint pattern, int lookBackLength, int maxLength, int nbAttempts, Match best)
+    {
+        Lz4HighEncoder dictCtx = _dictCtx!;
+        int longest = best.Length;
+        int offset = best.Offset;
+        int sBack = best.Back;
+        uint dictEndOffset = (uint)(dictCtx._end - dictCtx._prefixStart) + dictCtx._prefixIndex;
+        uint dictMatchIndex = dictCtx._hashTable[HashPtr(ip)];
+        byte* dictBase = dictCtx._prefixStart - dictCtx._prefixIndex;
+        uint matchIndex = dictMatchIndex + lowestMatchIndex - dictEndOffset;
+        while (ipIndex - matchIndex <= MaxDistance && longest < maxLength && nbAttempts-- > 0)
+        {
+            byte* matchPtr = dictBase + dictMatchIndex;
+            if (Read32(matchPtr) == pattern)
+            {
+                byte* vLimit = ip + (dictEndOffset - dictMatchIndex);
+                if (vLimit > iHighLimit)
+                {
+                    vLimit = iHighLimit;
+                }
+
+                int mlt = (int)Count(ip + MinMatch, matchPtr + MinMatch, vLimit) + MinMatch;
+                int back = lookBackLength != 0 ? CountBack(ip, matchPtr, iLowLimit, dictCtx._prefixStart) : 0;
+                mlt -= back;
+                if (mlt > longest)
+                {
+                    longest = mlt;
+                    offset = (int)(ipIndex - matchIndex);
+                    sBack = back;
+                }
+            }
+
+            uint nextOffset = dictCtx._chainTable[(ushort)dictMatchIndex];
+            dictMatchIndex -= nextOffset;
+            matchIndex -= nextOffset;
+        }
+
+        GC.KeepAlive(dictCtx);
         return new Match(longest, offset, sBack);
     }
 
