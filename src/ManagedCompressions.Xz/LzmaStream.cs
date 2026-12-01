@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
+using ManagedCompressions.Xz.Internal;
 
 namespace ManagedCompressions.Xz;
 
@@ -27,6 +28,15 @@ namespace ManagedCompressions.Xz;
 /// it, the read throws <see cref="InvalidDataException"/>, as for any data that is not <c>.lzma</c>.
 /// </para>
 /// <para>
+/// A stream created without an encoder or a decoder of the caller's, nor compression options, takes one
+/// of its settings from a pool the library keeps, and puts it back, reset, once disposed of cleanly: a
+/// stream per request or per file reuses the hash tables and buffers of the streams before it rather
+/// than allocate its own, 16 MiB of hash tables for an encoder at preset 6. A reused codec writes and
+/// reads the same bytes as a new one. The pool keeps a few codecs per setting, the window and trees of
+/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept),
+/// and lets go of those no stream took between two gen 2 collections.
+/// </para>
+/// <para>
 /// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
 /// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
 /// <see cref="InvalidOperationException"/>.
@@ -45,6 +55,10 @@ public sealed class LzmaStream : Stream
 
     private readonly LzmaDecoder? _decoder;
     private readonly LzmaEncoder? _encoder;
+
+    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did: the decoder's largest dictionary, the encoder's preset.</summary>
+    private readonly long? _pooledDecoder;
+    private readonly int? _pooledEncoder;
     private readonly bool _leaveOpen;
     private Stream? _stream;
     private byte[]? _buffer;
@@ -81,10 +95,10 @@ public sealed class LzmaStream : Stream
     public LzmaStream(Stream stream, CompressionMode mode, bool leaveOpen)
         : this(stream, mode switch
         {
-            CompressionMode.Decompress => new LzmaDecoder(),
+            CompressionMode.Decompress => (long?)XzDecompressionOptions.DefaultMaxDictionarySize,
             CompressionMode.Compress => null,
             _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a compression mode."),
-        }, mode == CompressionMode.Compress ? new LzmaEncoder() : null, leaveOpen)
+        }, mode == CompressionMode.Compress ? 6 : null, leaveOpen)
     {
     }
 
@@ -93,7 +107,7 @@ public sealed class LzmaStream : Stream
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> is not a level.</exception>
     public LzmaStream(Stream stream, CompressionLevel level, bool leaveOpen = false)
-        : this(stream, null, new LzmaEncoder(Preset(level)), leaveOpen)
+        : this(stream, null, Preset(level), leaveOpen)
     {
     }
 
@@ -120,7 +134,7 @@ public sealed class LzmaStream : Stream
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
     public LzmaStream(Stream stream, XzDecompressionOptions options, bool leaveOpen = false)
-        : this(stream, new LzmaDecoder(options ?? throw new ArgumentNullException(nameof(options))), null, leaveOpen)
+        : this(stream, (options ?? throw new ArgumentNullException(nameof(options))).MaxDictionarySize, null, leaveOpen)
     {
     }
 
@@ -133,6 +147,20 @@ public sealed class LzmaStream : Stream
     public LzmaStream(Stream stream, LzmaDecoder decoder, bool leaveOpen = false)
         : this(stream, decoder ?? throw new ArgumentNullException(nameof(decoder)), null, leaveOpen)
     {
+    }
+
+    /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
+    private LzmaStream(Stream stream, long? maxDictionarySize, int? preset, bool leaveOpen)
+        : this(
+            stream,
+            maxDictionarySize is long max
+                ? CodecPool<long, LzmaDecoder>.Rent(max) ?? new LzmaDecoder(new XzDecompressionOptions { MaxDictionarySize = max })
+                : null,
+            preset is int p ? CodecPool<int, LzmaEncoder>.Rent(p) ?? new LzmaEncoder(p) : null,
+            leaveOpen)
+    {
+        _pooledDecoder = maxDictionarySize;
+        _pooledEncoder = preset;
     }
 
     private LzmaStream(Stream stream, LzmaDecoder? decoder, LzmaEncoder? encoder, bool leaveOpen)
@@ -246,6 +274,7 @@ public sealed class LzmaStream : Stream
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
                     Filled(await stream.ReadAsync(_buffer.AsMemory(0, InputSize), cancellationToken).ConfigureAwait(false));
+                    ThrowIfDisposed();
                 }
 
                 if (Decode(decoder, buffer.Span, out int written))
@@ -320,6 +349,7 @@ public sealed class LzmaStream : Stream
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
                     Filled(await stream.ReadAsync(_buffer.AsMemory(0, InputSize), cancellationToken).ConfigureAwait(false));
+                    ThrowIfDisposed();
                 }
 
                 if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
@@ -330,6 +360,7 @@ public sealed class LzmaStream : Stream
                     }
 
                     await destination.WriteAsync(content.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
                 }
             }
         }
@@ -401,6 +432,7 @@ public sealed class LzmaStream : Stream
                 if (_outputLength == OutputSize)
                 {
                     await stream.WriteAsync(_buffer.AsMemory(0, OutputSize), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
                     _outputLength = 0;
                 }
             }
@@ -433,7 +465,7 @@ public sealed class LzmaStream : Stream
     /// <inheritdoc cref="Flush()"/>
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
-        if (_encoder is null || _stream is null)
+        if (_encoder is null || _stream is not { } stream)
         {
             return;
         }
@@ -443,11 +475,12 @@ public sealed class LzmaStream : Stream
         {
             if (_outputLength > 0)
             {
-                await _stream.WriteAsync(_buffer.AsMemory(0, _outputLength), cancellationToken).ConfigureAwait(false);
+                await stream.WriteAsync(_buffer.AsMemory(0, _outputLength), cancellationToken).ConfigureAwait(false);
+                ThrowIfDisposed();
                 _outputLength = 0;
             }
 
-            await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -456,54 +489,54 @@ public sealed class LzmaStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Disposed of while an asynchronous operation runs, the stream leaves that operation its buffer
+    /// and its codec, which the garbage collector then takes, rather than return them to their pools,
+    /// where the underlying stream could still be filling or sending the buffer; nor does it end the
+    /// file, whose bytes would go through the same buffer.
+    /// </remarks>
     protected override void Dispose(bool disposing)
     {
+        bool ended = false;
         try
         {
-            if (disposing && _stream is not null)
+            if (disposing && _stream is { } stream && _encoder is not null && Volatile.Read(ref _asyncOperation) == 0)
             {
-                if (_encoder is not null)
+                // The file's end: the last symbols, the end of payload marker.
+                _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                OperationStatus status;
+                do
                 {
-                    // The file's end: the last symbols, the end of payload marker.
-                    _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
-                    OperationStatus status;
-                    do
+                    Encode(_encoder, [], isFinalBlock: true, out status);
+                    if (_outputLength > 0)
                     {
-                        Encode(_encoder, [], isFinalBlock: true, out status);
-                        if (_outputLength > 0)
-                        {
-                            _stream.Write(_buffer, 0, _outputLength);
-                            _outputLength = 0;
-                        }
+                        stream.Write(_buffer, 0, _outputLength);
+                        _outputLength = 0;
                     }
-                    while (status == OperationStatus.DestinationTooSmall);
                 }
-
-                if (!_leaveOpen)
-                {
-                    _stream.Dispose();
-                }
+                while (status == OperationStatus.DestinationTooSmall);
             }
+
+            ended = true;
         }
         finally
         {
-            _stream = null;
-            if (_buffer is not null)
+            if (disposing)
             {
-                ArrayPool<byte>.Shared.Return(_buffer);
-                _buffer = null;
+                Release(ended)?.Dispose();
             }
 
             base.Dispose(disposing);
         }
     }
 
-    /// <inheritdoc/>
+    /// <inheritdoc cref="Dispose(bool)"/>
     public override async ValueTask DisposeAsync()
     {
-        if (_stream is not null)
+        bool ended = false;
+        try
         {
-            if (_encoder is not null)
+            if (_stream is { } stream && _encoder is not null && Volatile.Read(ref _asyncOperation) == 0)
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
@@ -512,23 +545,65 @@ public sealed class LzmaStream : Stream
                     Encode(_encoder, [], isFinalBlock: true, out status);
                     if (_outputLength > 0)
                     {
-                        await _stream.WriteAsync(_buffer.AsMemory(0, _outputLength)).ConfigureAwait(false);
+                        await stream.WriteAsync(_buffer.AsMemory(0, _outputLength)).ConfigureAwait(false);
                         _outputLength = 0;
                     }
                 }
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            if (!_leaveOpen)
+            ended = true;
+        }
+        finally
+        {
+            if (Release(ended) is { } stream)
             {
-                await _stream.DisposeAsync().ConfigureAwait(false);
+                await stream.DisposeAsync().ConfigureAwait(false);
             }
 
-            _stream = null;
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The stream, let go of: returned to be disposed of unless left open; the buffer returned, and the
+    /// codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, when it <paramref name="ended"/>
+    /// cleanly. Once only. Disposed of during an asynchronous operation, the stream leaves that operation
+    /// its buffer and its codec.
+    /// </summary>
+    private Stream? Release(bool ended)
+    {
+        Stream? stream = _stream;
+        if (stream is null)
+        {
+            return null;
         }
 
-        Dispose(false);
-        GC.SuppressFinalize(this);
+        _stream = null;
+        if (Volatile.Read(ref _asyncOperation) != 0)
+        {
+            return _leaveOpen ? null : stream;
+        }
+
+        if (_buffer is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_buffer);
+            _buffer = null;
+        }
+
+        if (ended)
+        {
+            if (_pooledEncoder is int preset)
+            {
+                CodecPool<int, LzmaEncoder>.Return(preset, _encoder!);
+            }
+            else if (_pooledDecoder is long max)
+            {
+                CodecPool<long, LzmaDecoder>.Return(max, _decoder!);
+            }
+        }
+
+        return _leaveOpen ? null : stream;
     }
 
     private static int Preset(CompressionLevel level) => level switch
@@ -576,6 +651,9 @@ public sealed class LzmaStream : Stream
     }
 
     private Stream EnsureOpen() => _stream ?? throw new ObjectDisposedException(nameof(LzmaStream));
+
+    /// <summary>After an await: the stream disposed of meanwhile fails the operation, whose buffer and codec it left to it.</summary>
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_stream is null, this);
 
     private void BeginAsync()
     {

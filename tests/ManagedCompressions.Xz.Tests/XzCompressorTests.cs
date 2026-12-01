@@ -133,6 +133,39 @@ public sealed class XzCompressorTests
         }
     }
 
+    /// <summary>
+    /// The window and the trees grow with the content, not to the dictionary's size at once: a small content
+    /// at preset 1 holds the hash tables (2.4 MB) and little more, where the whole window and trees take
+    /// 6 MB more (at preset 6, 16 MiB and 76 MiB). Small, large, small again, from one compressor and one
+    /// stream encoder: liblzma's bytes.
+    /// </summary>
+    [Fact]
+    public void MemoryFollowsTheContent()
+    {
+        var random = new Random(31);
+        var compressor = new XzCompressor(1);
+        var encoder = new XzEncoder(1);
+        byte[] small = Shapes.Make(random, 3_000, 2);
+        byte[] large = Shapes.Make(random, 1_500_000, 3);
+        byte[] output = new byte[XzCompressor.GetMaxCompressedLength(large.Length)];
+        byte[] streamed = new byte[output.Length];
+        long smallRetained = 0;
+        foreach (byte[] data in (byte[][])[small, large, small])
+        {
+            Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out int written));
+            Lzma2EncoderTests.AssertSame(StreamEncode(data, Preset(1), Check.Crc64), output.AsSpan(0, written).ToArray(), $"{data.Length} bytes");
+            Assert.Equal(OperationStatus.Done, encoder.Compress(data, streamed, out _, out int streamWritten, isFinalBlock: true));
+            Lzma2EncoderTests.AssertSame(StreamEncodeInSteps(data, Preset(1), Check.Crc64, [], NativeLzma.Action.Run), streamed.AsSpan(0, streamWritten).ToArray(), $"{data.Length} bytes streamed");
+            if (smallRetained == 0)
+            {
+                smallRetained = Math.Max(compressor.RetainedBytes, encoder.RetainedBytes);
+            }
+        }
+
+        Assert.True(smallRetained < 3 << 20, $"{smallRetained} bytes retained after {small.Length} bytes");
+        Assert.True(compressor.RetainedBytes > smallRetained + (4 << 20), $"{compressor.RetainedBytes} bytes retained after {large.Length} bytes");
+    }
+
     [Fact]
     public void AWarmCompressorAllocatesNothing()
     {

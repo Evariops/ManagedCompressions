@@ -48,8 +48,10 @@ CRC32, SHA-256), and `Lzma2`, an `LzmaOptions` that replaces the preset: the dic
 `pb`, the mode, the nice length, the match finder and its depth, as liblzma's `lzma_options_lzma`.
 `LzmaOptions.FromPreset` gives a preset's, to change from. `Filters` takes up to three filters before LZMA2,
 `XzFilter.X86()` to `XzFilter.RiscV()` and `XzFilter.Delta(distance)`, as xz's `--x86` to `--delta`. The file is one stream of one block, both its
-sizes in its header, as `lzma_stream_buffer_encode` writes it. Compressing takes the memory liblzma's
-encoder takes: about 94 MiB at presets 5 and 6, 674 MiB at preset 9.
+sizes in its header, as `lzma_stream_buffer_encode` writes it. Compressing takes at most the memory
+liblzma's encoder takes, about 94 MiB at presets 5 and 6 and 674 MiB at preset 9, of which the window
+and the trees (76 and 608 MiB) grow with the input: a small one takes the hash tables, 16 and 64 MiB.
+`XzStream` and `LzmaStream` keep the codecs they create for the next streams, up to preset 6.
 
 ### On several threads
 

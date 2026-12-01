@@ -27,6 +27,9 @@ internal sealed unsafe class Lzma1Encoder
     /// <summary>The memory the encoder holds: window, hashes, trees, its buffer.</summary>
     public long RetainedBytes => _mf.RetainedBytes + _buf.Length;
 
+    /// <inheritdoc cref="LzWindow.Trim"/>
+    public void Trim(long limit) => _mf.Trim(limit);
+
     /// <summary>
     /// Starts a stream with <paramref name="options"/>, as <c>lzma_lzma_encoder_init</c> and
     /// <c>lz_encoder_prepare</c> do; <paramref name="windowSize"/> holds the window to what an input of

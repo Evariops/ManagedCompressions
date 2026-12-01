@@ -23,7 +23,7 @@ namespace ManagedCompressions.Xz;
 /// allocates nothing. It is not thread-safe.
 /// </para>
 /// </remarks>
-public sealed class LzmaEncoder
+public sealed class LzmaEncoder : IPooledCodec
 {
     private readonly Lzma1Encoder _lzma = new();
     private readonly LzmaEncoderOptions _options;
@@ -54,6 +54,10 @@ public sealed class LzmaEncoder
 
     /// <summary>The memory the encoder holds on to, roughly.</summary>
     internal long RetainedBytes => _lzma.RetainedBytes;
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
+    void IPooledCodec.Trim(long limit) => _lzma.Trim(limit);
 
     /// <summary>Forgets the file in progress: the next call begins a new one.</summary>
     public void Reset()
