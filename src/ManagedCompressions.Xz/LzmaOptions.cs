@@ -239,8 +239,9 @@ public sealed class XzCompressionOptions
     /// <remarks>
     /// <see cref="XzCompressor.CompressAsync"/> writes blocks of this size, or of liblzma's own when
     /// null (<c>lzma_mt_block_size</c>: three times the dictionary, at least 1 MiB). <see cref="XzEncoder"/>
-    /// and <see cref="XzStream"/> write them when it is set, the bytes of <c>lzma_stream_encoder_mt</c>,
-    /// which decoders can share out among threads; otherwise one block, as <c>lzma_stream_encoder</c>.
+    /// and <see cref="XzStream"/> write them when it is set or when <see cref="MaxDegreeOfParallelism"/>
+    /// is above 1, the bytes of <c>lzma_stream_encoder_mt</c>, which decoders can share out among
+    /// threads; otherwise one block, as <c>lzma_stream_encoder</c>.
     /// <see cref="XzCompressor.Compress"/> always writes one.
     /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">The value is not 1 to <see cref="MaxBlockSize"/>.</exception>
@@ -254,6 +255,30 @@ public sealed class XzCompressionOptions
 
     /// <summary>liblzma's block size for LZMA2 (<c>lzma_lzma2_block_size</c>): three times the dictionary, at least 1 MiB.</summary>
     internal static long DefaultBlockSize(uint dictSize) => Math.Max(3L * dictSize, 1L << 20);
+
+    /// <summary>
+    /// The most blocks <see cref="XzEncoder"/> and <see cref="XzStream"/> compress at once, on the
+    /// thread pool: 1 by default, the calling thread alone; 0 or less for
+    /// <see cref="Environment.ProcessorCount"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Above 1, the encoder writes in blocks, those of <see cref="BlockSize"/> or of liblzma's own
+    /// when it is null (<c>lzma_mt_block_size</c>): the bytes of <c>lzma_stream_encoder_mt</c>, the same
+    /// whatever the number of threads, as <c>xz -T</c> writes them. A full block goes to the pool while
+    /// the next one gathers; the blocks come out in their order.
+    /// </para>
+    /// <para>
+    /// Each block compressing holds a compressor, the memory liblzma's takes (some 94 MiB at preset 6),
+    /// and each block in flight its content and its output: up to twice the degree of them, as
+    /// <c>xz -T</c> keeps its output queue. A call blocks once that many are in flight, until the oldest
+    /// one is done. <see cref="XzCompressor.CompressAsync"/> takes its degree as an argument instead.
+    /// </para>
+    /// </remarks>
+    public int MaxDegreeOfParallelism { get; set; } = 1;
+
+    /// <summary>The degree the encoder runs at: <see cref="MaxDegreeOfParallelism"/>, or the processors for 0 and less.</summary>
+    internal int Degree => MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount;
 
     internal Internal.LzmaEncoderOptions EncoderOptions() => (Lzma2 ?? LzmaOptions.FromPreset(_preset, Extreme)).ToEncoderOptions();
 

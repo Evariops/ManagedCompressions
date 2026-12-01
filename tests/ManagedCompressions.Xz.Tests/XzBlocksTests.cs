@@ -72,12 +72,82 @@ public sealed class XzBlocksTests
         int between = degree % 3;
         int[] steps = XzSamples.Steps(random, data.Length);
         byte[] expected = EncodeMt(data, native, check, (ulong)blockSize, filter, option, steps, between == 0 ? NativeLzma.Action.Run : NativeLzma.Action.FullFlush);
-        var encoder = new XzEncoder(options);
-        for (int round = 0; round < 2; round++)
+
+        // On the calling thread, then on the case's degree of threads: the same bytes.
+        foreach (int d in (int[])[1, degree])
         {
-            byte[] actual = XzEncoderTests.Encode(encoder, data, steps, between, random);
-            Lzma2EncoderTests.AssertSame(expected, actual, $"round {round}");
+            options.MaxDegreeOfParallelism = d;
+            var encoder = new XzEncoder(options);
+            for (int round = 0; round < 2; round++)
+            {
+                byte[] actual = XzEncoderTests.Encode(encoder, data, steps, between, random);
+                Lzma2EncoderTests.AssertSame(expected, actual, $"degree {d}, round {round}");
+            }
         }
+    }
+
+    [Fact]
+    public void OnSeveralThreadsWithoutABlockSizeTheBlocksAreLiblzmas()
+    {
+        // Blocks of lzma_mt_block_size: three times the dictionary, at least 1 MiB (preset 0).
+        var random = new Random(61);
+        byte[] data = Shapes.Make(random, (3 << 20) + 12_345, 5);
+        byte[] expected = EncodeMt(data, Preset(0), Check.Crc64, 0, 0, 0);
+        var encoder = new XzEncoder(new XzCompressionOptions { Preset = 0, MaxDegreeOfParallelism = 3 });
+        byte[] actual = XzEncoderTests.Encode(encoder, data, XzSamples.Steps(random, data.Length), 0, random);
+        Lzma2EncoderTests.AssertSame(expected, actual, "degree 3");
+    }
+
+    [Fact]
+    public void AResetWhileBlocksCompressStartsAfresh()
+    {
+        var random = new Random(67);
+        byte[] data = Shapes.Make(random, 600_000, 2);
+        var options = new XzCompressionOptions { Preset = 1, BlockSize = 50_000, MaxDegreeOfParallelism = 4 };
+        byte[] expected = EncodeMt(data, Preset(1), Check.Crc64, 50_000, 0, 0);
+        var encoder = new XzEncoder(options);
+
+        // Blocks left in flight: a destination of a few bytes, the stream abandoned.
+        byte[] output = new byte[16];
+        Assert.Equal(OperationStatus.DestinationTooSmall, encoder.Compress(data, output, out _, out _, isFinalBlock: false));
+        encoder.Reset();
+        Lzma2EncoderTests.AssertSame(expected, XzEncoderTests.Encode(encoder, data, [data.Length], 0, random), "after the reset");
+    }
+
+    [Fact]
+    public void TheStreamWritesBlocksOnSeveralThreads()
+    {
+        var random = new Random(71);
+        byte[] data = Shapes.Make(random, 900_000, 5);
+        byte[] expected = StreamEncodeMt(data, Preset(2), Check.Crc64, 3, 100_000);
+        var output = new MemoryStream();
+        using (var xz = new XzStream(output, new XzCompressionOptions { Preset = 2, BlockSize = 100_000, MaxDegreeOfParallelism = 4 }, leaveOpen: true))
+        {
+            for (int pos = 0; pos < data.Length;)
+            {
+                int piece = Math.Min(data.Length - pos, random.Next(1, 100_000));
+                xz.Write(data, pos, piece);
+                pos += piece;
+                if (random.Next(8) == 0)
+                {
+                    xz.Flush();
+                }
+            }
+        }
+
+        // Flushes end blocks: the content reads back, the blocks are no longer liblzma's cut.
+        byte[] back = new byte[data.Length];
+        Assert.Equal(OperationStatus.Done, new XzDecompressor().Decompress(output.ToArray(), back, out _, out int written));
+        Assert.Equal(data.Length, written);
+        Assert.True(data.AsSpan().SequenceEqual(back));
+
+        output.SetLength(0);
+        using (var xz = new XzStream(output, new XzCompressionOptions { Preset = 2, BlockSize = 100_000, MaxDegreeOfParallelism = 4 }, leaveOpen: true))
+        {
+            xz.Write(data);
+        }
+
+        Lzma2EncoderTests.AssertSame(expected, output.ToArray(), "XzStream, degree 4");
     }
 
     /// <summary>

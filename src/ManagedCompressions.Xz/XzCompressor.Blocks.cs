@@ -348,7 +348,10 @@ public sealed partial class XzCompressor
         return EndBlock(source, destination, storedHeaderSize, stored, (ulong)stored, (ulong)source.Length, [], 0, out unpadded);
     }
 
-    private XzCompressor RentWorker()
+    /// <summary>The compressors kept for blocks compressed on other threads, made before any thread rents one.</summary>
+    internal void PrepareWorkers() => _idleWorkers ??= new Stack<XzCompressor>();
+
+    internal XzCompressor RentWorker()
     {
         Stack<XzCompressor> idle = _idleWorkers!;
         lock (idle)
@@ -362,7 +365,7 @@ public sealed partial class XzCompressor
         return new XzCompressor(this);
     }
 
-    private void ReturnWorker(XzCompressor worker)
+    internal void ReturnWorker(XzCompressor worker)
     {
         Stack<XzCompressor> idle = _idleWorkers!;
         lock (idle)
@@ -376,7 +379,7 @@ public sealed partial class XzCompressor
     /// <see cref="MaxIdleWorkerBytes"/>: those of preset 2 and up, whose blocks take seconds against
     /// the milliseconds of making them again. The others are kept for the next call.
     /// </summary>
-    private void TrimIdleWorkers()
+    internal void TrimIdleWorkers()
     {
         Stack<XzCompressor> idle = _idleWorkers!;
         lock (idle)
