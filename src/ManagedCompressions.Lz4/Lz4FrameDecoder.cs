@@ -36,7 +36,7 @@ namespace ManagedCompressions.Lz4;
 /// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing.
 /// </para>
 /// </remarks>
-public sealed unsafe class Lz4FrameDecoder
+public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 {
     private readonly bool _verifyBlockChecksums;
     private readonly bool _verifyContentChecksum;
@@ -162,6 +162,18 @@ public sealed unsafe class Lz4FrameDecoder
 
     /// <summary>The memory the decoder holds on to, roughly.</summary>
     internal long RetainedBytes => (long)_window.Length + _block.Length;
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
+    /// <summary>Between streams, lets go of the window and the gathered block when they hold more than <paramref name="limit"/>.</summary>
+    void IPooledCodec.Trim(long limit)
+    {
+        if ((long)_window.Length + _block.Length > limit)
+        {
+            _window = [];
+            _block = [];
+        }
+    }
 
     /// <summary>
     /// Decodes as much of <paramref name="source"/> as it can into <paramref name="destination"/>, up to

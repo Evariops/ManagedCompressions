@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
+using ManagedCompressions.Lz4.Internal;
 
 namespace ManagedCompressions.Lz4;
 
@@ -28,6 +29,14 @@ namespace ManagedCompressions.Lz4;
 /// not LZ4.
 /// </para>
 /// <para>
+/// A stream created without an encoder or a decoder of the caller's, nor a dictionary, takes one of its
+/// settings from a pool the library keeps, and puts it back once disposed of cleanly, as a new one: a
+/// stream per request or per file reuses the buffers of the streams before it rather than allocate its
+/// own, a block and 128 KiB for an encoder. A reused codec writes and reads the same bytes as a new one.
+/// The pool keeps a few codecs per setting, none holding more than 16 MiB, and lets go of those no stream
+/// took between two gen 2 collections.
+/// </para>
+/// <para>
 /// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
 /// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
 /// <see cref="InvalidOperationException"/>.
@@ -46,6 +55,10 @@ public sealed class Lz4Stream : Stream
 
     private readonly Lz4FrameDecoder? _decoder;
     private readonly Lz4FrameEncoder? _encoder;
+
+    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did.</summary>
+    private readonly EncoderKey? _pooledEncoder;
+    private readonly DecoderKey? _pooledDecoder;
     private readonly bool _leaveOpen;
     private Stream? _stream;
     private byte[]? _input;
@@ -84,11 +97,13 @@ public sealed class Lz4Stream : Stream
         _stream = Open(stream, mode == CompressionMode.Compress);
         if (mode == CompressionMode.Compress)
         {
-            _encoder = new Lz4FrameEncoder();
+            _pooledEncoder = EncoderKey.Of(new Lz4FrameCompressionOptions());
+            _encoder = Rent(_pooledEncoder!.Value);
         }
         else
         {
-            _decoder = new Lz4FrameDecoder();
+            _pooledDecoder = new DecoderKey(true, true, false);
+            _decoder = Rent(_pooledDecoder.Value);
         }
 
         _leaveOpen = leaveOpen;
@@ -107,7 +122,8 @@ public sealed class Lz4Stream : Stream
     {
         int lz4Level = Level(level);
         _stream = Open(stream, compress: true);
-        _encoder = new Lz4FrameEncoder(lz4Level);
+        _pooledEncoder = EncoderKey.Of(new Lz4FrameCompressionOptions { Level = lz4Level });
+        _encoder = Rent(_pooledEncoder!.Value);
         _leaveOpen = leaveOpen;
     }
 
@@ -118,7 +134,8 @@ public sealed class Lz4Stream : Stream
     {
         ArgumentNullException.ThrowIfNull(options);
         _stream = Open(stream, compress: true);
-        _encoder = new Lz4FrameEncoder(options);
+        _pooledEncoder = EncoderKey.Of(options);
+        _encoder = _pooledEncoder is { } key ? Rent(key) : new Lz4FrameEncoder(options);
         _leaveOpen = leaveOpen;
     }
 
@@ -143,7 +160,8 @@ public sealed class Lz4Stream : Stream
     {
         ArgumentNullException.ThrowIfNull(options);
         _stream = Open(stream, compress: false);
-        _decoder = new Lz4FrameDecoder(options);
+        _pooledDecoder = DecoderKey.Of(options);
+        _decoder = _pooledDecoder is { } key ? Rent(key) : new Lz4FrameDecoder(options);
         _leaveOpen = leaveOpen;
     }
 
@@ -500,6 +518,7 @@ public sealed class Lz4Stream : Stream
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
+        bool ended = false;
         try
         {
             if (disposing && !AsyncOperationActive && _stream is { } stream && _encoder is not null)
@@ -512,12 +531,14 @@ public sealed class Lz4Stream : Stream
                 }
                 while (status != OperationStatus.Done);
             }
+
+            ended = true;
         }
         finally
         {
             if (disposing)
             {
-                Release()?.Dispose();
+                Release(ended)?.Dispose();
             }
 
             base.Dispose(disposing);
@@ -527,6 +548,7 @@ public sealed class Lz4Stream : Stream
     /// <inheritdoc cref="Dispose(bool)"/>
     public override async ValueTask DisposeAsync()
     {
+        bool ended = false;
         try
         {
             if (!AsyncOperationActive && _stream is { } stream && _encoder is not null)
@@ -542,10 +564,12 @@ public sealed class Lz4Stream : Stream
                 }
                 while (status != OperationStatus.Done);
             }
+
+            ended = true;
         }
         finally
         {
-            if (Release() is { } stream)
+            if (Release(ended) is { } stream)
             {
                 await stream.DisposeAsync().ConfigureAwait(false);
             }
@@ -619,7 +643,7 @@ public sealed class Lz4Stream : Stream
     /// The stream, let go of: returned to be disposed of unless left open; the buffers returned, unless an
     /// asynchronous operation still uses them. Once only.
     /// </summary>
-    private Stream? Release()
+    private Stream? Release(bool ended)
     {
         Stream? stream = _stream;
         if (stream is null)
@@ -632,6 +656,18 @@ public sealed class Lz4Stream : Stream
         {
             Return(ref _input);
             Return(ref _output);
+
+            if (ended)
+            {
+                if (_pooledEncoder is { } encoderKey)
+                {
+                    CodecPool<EncoderKey, Lz4FrameEncoder>.Return(encoderKey, _encoder!);
+                }
+                else if (_pooledDecoder is { } decoderKey)
+                {
+                    CodecPool<DecoderKey, Lz4FrameDecoder>.Return(decoderKey, _decoder!);
+                }
+            }
         }
 
         return _leaveOpen ? null : stream;
@@ -740,5 +776,44 @@ public sealed class Lz4Stream : Stream
     {
         _inputEnd = read;
         _ended = read == 0;
+    }
+
+    private static Lz4FrameEncoder Rent(EncoderKey key) => CodecPool<EncoderKey, Lz4FrameEncoder>.Rent(key) ?? new Lz4FrameEncoder(key.Options());
+
+    private static Lz4FrameDecoder Rent(DecoderKey key) => CodecPool<DecoderKey, Lz4FrameDecoder>.Rent(key) ?? new Lz4FrameDecoder(key.Options());
+
+    /// <summary>An encoder's settings, those of <see cref="Lz4FrameCompressionOptions"/> but a dictionary, whose encoders are not kept.</summary>
+    private readonly record struct EncoderKey(
+        int Level, Lz4BlockSize BlockSize, bool IndependentBlocks, bool ContentChecksum, bool BlockChecksum, bool WriteContentSize, uint DictionaryId,
+        bool AutoFlush, bool FavorDecompressionSpeed)
+    {
+        public static EncoderKey? Of(Lz4FrameCompressionOptions options) => options.Dictionary.IsEmpty
+            ? new EncoderKey(options.Level, options.BlockSize, options.IndependentBlocks, options.ContentChecksum, options.BlockChecksum, options.WriteContentSize,
+                options.DictionaryId, options.AutoFlush, options.FavorDecompressionSpeed)
+            : null;
+
+        public Lz4FrameCompressionOptions Options() => new()
+        {
+            Level = Level,
+            BlockSize = BlockSize,
+            IndependentBlocks = IndependentBlocks,
+            ContentChecksum = ContentChecksum,
+            BlockChecksum = BlockChecksum,
+            WriteContentSize = WriteContentSize,
+            DictionaryId = DictionaryId,
+            AutoFlush = AutoFlush,
+            FavorDecompressionSpeed = FavorDecompressionSpeed,
+        };
+    }
+
+    /// <summary>A decoder's settings, those of <see cref="Lz4FrameDecompressionOptions"/> but a dictionary, whose decoders are not kept.</summary>
+    private readonly record struct DecoderKey(bool VerifyBlockChecksums, bool VerifyContentChecksum, bool LegacyFrames)
+    {
+        public static DecoderKey? Of(Lz4FrameDecompressionOptions options) => options.Dictionary.IsEmpty
+            ? new DecoderKey(options.VerifyBlockChecksums, options.VerifyContentChecksum, options.LegacyFrames)
+            : null;
+
+        public Lz4FrameDecompressionOptions Options() =>
+            new() { VerifyBlockChecksums = VerifyBlockChecksums, VerifyContentChecksum = VerifyContentChecksum, LegacyFrames = LegacyFrames };
     }
 }

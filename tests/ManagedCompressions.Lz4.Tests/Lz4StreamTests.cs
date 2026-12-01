@@ -143,6 +143,80 @@ public sealed class Lz4StreamTests
         Assert.True(DecompressFrame(empty.ToArray()).Ended);
     }
 
+    /// <summary>
+    /// A stream that creates its own codec takes it from a pool and puts it back when disposed of: a reused
+    /// encoder writes the bytes a new one writes, small independent blocks included (whose bytes depend on
+    /// the state a context keeps from frame to frame), after a large content or a small one, and a reused
+    /// decoder reads them back. One stream disposed of twice puts its codec back once, so that two
+    /// streams open at once never share one.
+    /// </summary>
+    [Theory]
+    [InlineData(CompressionLevel.Fastest, false)]
+    [InlineData(CompressionLevel.SmallestSize, false)]
+    [InlineData(CompressionLevel.Fastest, true)]
+    public void PooledCodecsWriteAndReadAsNewOnes(CompressionLevel level, bool independent)
+    {
+        Random random = new(13_500 + (int)level);
+        byte[] large = Lz4BlockTests.Shaped(random, 300_000, 2);
+        byte[] small = Lz4BlockTests.Shaped(random, 700, 2);
+        int lz4Level = level == CompressionLevel.SmallestSize ? 12 : 0;
+        var options = new Lz4FrameCompressionOptions { Level = lz4Level, IndependentBlocks = independent };
+        var contents = new List<byte[]> { large, small, large, small };
+        for (int i = 0; i < 20; i++)
+        {
+            contents.Add(Lz4BlockTests.Shaped(random, random.Next(0, 1000), random.Next(Lz4BlockTests.Shapes)));
+        }
+
+        foreach (byte[] data in contents)
+        {
+            byte[] expected = Compress(data, s => new Lz4Stream(s, new Lz4FrameEncoder(options), leaveOpen: true));
+            byte[] pooled = independent
+                ? Compress(data, s => new Lz4Stream(s, options, leaveOpen: true))
+                : Compress(data, s => new Lz4Stream(s, level, leaveOpen: true));
+            Assert.Equal(expected, pooled);
+            using var reader = new Lz4Stream(new MemoryStream(pooled), CompressionMode.Decompress);
+            using var copy = new MemoryStream();
+            reader.CopyTo(copy);
+            Assert.True(data.AsSpan().SequenceEqual(copy.ToArray()));
+        }
+
+        var twice = new Lz4Stream(new MemoryStream(), level);
+        twice.Write(small);
+        twice.Dispose();
+        twice.Dispose();
+        var first = new MemoryStream();
+        var second = new MemoryStream();
+        using (var a = new Lz4Stream(first, level, leaveOpen: true))
+        using (var b = new Lz4Stream(second, level, leaveOpen: true))
+        {
+            for (int at = 0; at < large.Length; at += 50_000)
+            {
+                a.Write(large, at, Math.Min(50_000, large.Length - at));
+                b.Write(small);
+            }
+        }
+
+        using var readFirst = new Lz4Stream(new MemoryStream(first.ToArray()), CompressionMode.Decompress);
+        using var contentFirst = new MemoryStream();
+        readFirst.CopyTo(contentFirst);
+        Assert.True(large.AsSpan().SequenceEqual(contentFirst.ToArray()));
+        using var readSecond = new Lz4Stream(new MemoryStream(second.ToArray()), CompressionMode.Decompress);
+        using var contentSecond = new MemoryStream();
+        readSecond.CopyTo(contentSecond);
+        Assert.Equal(small.Length * ((large.Length + 49_999) / 50_000), contentSecond.Length);
+
+        static byte[] Compress(byte[] data, Func<Stream, Stream> open)
+        {
+            var output = new MemoryStream();
+            using (Stream stream = open(output))
+            {
+                stream.Write(data);
+            }
+
+            return output.ToArray();
+        }
+    }
+
     [Fact]
     public void ATruncatedOrInvalidStreamThrows()
     {

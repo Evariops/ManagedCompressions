@@ -88,6 +88,9 @@ internal sealed unsafe class Lz4FrameWriter
 
     public int MaxBlockSize => _maxBlockSize;
 
+    /// <summary>The input taken and not compressed yet: under a block, waiting for the rest of it.</summary>
+    public int Buffered => _tmpInSize;
+
     public ulong TotalIn => _totalIn;
 
     /// <summary>
@@ -572,6 +575,12 @@ internal sealed unsafe class Lz4FrameWriter
         long frameEnd = BlockHeaderSize + (contentChecksum ? ChecksumSize : 0);
         return MaxHeaderSize + ((BlockHeaderSize + blockCrc) * nbBlocks) + (size * nbFullBlocks) + lastBlockSize + frameEnd;
     }
+
+    /// <summary>The memory the writer holds on to, roughly: its input buffer, its compressors' tables, its dictionary.</summary>
+    public long RetainedBytes =>
+        _tmpBuff.Length + _cdictBuffer.Length
+        + ((_fast is null ? 0 : 1) + (_cdictFast is null ? 0 : 1) + (_loadedFast is null ? 0 : 1)) * (16L << 10)
+        + ((_high is null ? 0 : 1) + (_cdictHigh is null ? 0 : 1) + (_loadedHigh is null ? 0 : 1)) * (256L << 10);
 
     /// <summary>
     /// Forgets the compressor's state, as a fresh context: what <c>LZ4F_compressFrame</c> starts from,
