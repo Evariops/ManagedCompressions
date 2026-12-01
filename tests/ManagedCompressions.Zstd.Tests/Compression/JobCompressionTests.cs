@@ -188,9 +188,17 @@ public sealed class JobCompressionTests
         // No overlap, which at level 19 would take a job to the whole window: eight jobs.
         var compressor = new ZstdCompressor(19) { JobSizeOverride = 512 << 10, OverlapLogOverride = 1 };
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        cancellation.CancelAfter(50);
+        // Cancelled from a thread of its own: a timer's callback waits for the thread pool, which the
+        // tests running beside this one can hold past the call's last job.
+        var canceller = new Thread(() =>
+        {
+            Thread.Sleep(50);
+            cancellation.Cancel();
+        });
+        canceller.Start();
         byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(data.Length)];
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => compressor.CompressAsync(data, output, 1, cancellation.Token).AsTask());
+        canceller.Join();
 
         byte[] small = DataKinds.Generate("json", 1_200_000, 5);
         byte[] expected = new byte[ZstdCompressor.GetMaxCompressedLength(small.Length)];
