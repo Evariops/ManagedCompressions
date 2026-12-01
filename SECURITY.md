@@ -56,7 +56,9 @@ written out of bounds faults.
 - **Confidentiality.** Compressing a secret together with data an attacker controls can reveal the
   secret through the compressed size (CRIME, BREACH). Nothing here runs in constant time.
 - **Bounded compression costs.** A compressor's memory and time grow with its level and its input;
-  a service that lets an untrusted party choose either has to bound them.
+  a service that lets an untrusted party choose either has to bound them. An `XzCompressor` takes the
+  memory liblzma's encoder takes for the same options: about 94 MiB at presets 5 and 6, 674 MiB at
+  preset 9.
 
 ## Reporting
 

@@ -84,7 +84,7 @@ internal static unsafe class NativeLzma
 
     /// <summary><c>lzma_options_lzma</c>.</summary>
     [StructLayout(LayoutKind.Sequential)]
-    public struct LzmaOptions
+    public struct OptionsLzma
     {
         public uint DictSize;
         public byte* PresetDict;
@@ -165,7 +165,7 @@ internal static unsafe class NativeLzma
     private static readonly delegate* unmanaged<uint> VersionNumberFn = (delegate* unmanaged<uint>)Export("lzma_version_number");
     private static readonly delegate* unmanaged<byte*, nuint, ulong, ulong> Crc64Fn = (delegate* unmanaged<byte*, nuint, ulong, ulong>)Export("lzma_crc64");
     private static readonly delegate* unmanaged<byte*, nuint, uint, uint> Crc32Fn = (delegate* unmanaged<byte*, nuint, uint, uint>)Export("lzma_crc32");
-    private static readonly delegate* unmanaged<LzmaOptions*, uint, byte> LzmaPresetFn = (delegate* unmanaged<LzmaOptions*, uint, byte>)Export("lzma_lzma_preset");
+    private static readonly delegate* unmanaged<OptionsLzma*, uint, byte> LzmaPresetFn = (delegate* unmanaged<OptionsLzma*, uint, byte>)Export("lzma_lzma_preset");
     private static readonly delegate* unmanaged<nuint, nuint> StreamBufferBoundFn = (delegate* unmanaged<nuint, nuint>)Export("lzma_stream_buffer_bound");
     private static readonly delegate* unmanaged<Filter*, nint, byte*, nuint, byte*, nuint*, nuint, Ret> RawBufferEncodeFn =
         (delegate* unmanaged<Filter*, nint, byte*, nuint, byte*, nuint*, nuint, Ret>)Export("lzma_raw_buffer_encode");
@@ -208,9 +208,9 @@ internal static unsafe class NativeLzma
     public static long StreamBufferBound(long length) => (long)StreamBufferBoundFn((nuint)length);
 
     /// <summary><c>lzma_lzma_preset</c>: the LZMA options of a preset, 0 to 9, <see cref="PresetExtreme"/> or-ed in.</summary>
-    public static LzmaOptions Preset(uint preset)
+    public static OptionsLzma Preset(uint preset)
     {
-        LzmaOptions options = default;
+        OptionsLzma options = default;
         if (LzmaPresetFn(&options, preset) != 0)
         {
             throw new ArgumentOutOfRangeException(nameof(preset), preset, "liblzma has no such preset");
@@ -223,7 +223,7 @@ internal static unsafe class NativeLzma
     /// Raw LZMA2 (no container) as <c>lzma_raw_buffer_encode</c> writes it with <paramref name="options"/>,
     /// after the filters <paramref name="before"/> it, if any.
     /// </summary>
-    public static byte[] RawEncode(ReadOnlySpan<byte> data, LzmaOptions options, params ReadOnlySpan<Filter> before)
+    public static byte[] RawEncode(ReadOnlySpan<byte> data, OptionsLzma options, params ReadOnlySpan<Filter> before)
     {
         byte[] output = new byte[data.Length + data.Length / 8 + 4096];
         Filter* chain = stackalloc Filter[before.Length + 2];
@@ -253,7 +253,7 @@ internal static unsafe class NativeLzma
     /// </summary>
     public static Ret RawDecode(ReadOnlySpan<byte> raw, uint dictionarySize, Span<byte> destination, out int consumed, out int written, params ReadOnlySpan<Filter> before)
     {
-        LzmaOptions options = Preset(6);
+        OptionsLzma options = Preset(6);
         options.DictSize = dictionarySize;
         Filter* chain = stackalloc Filter[before.Length + 2];
         for (int i = 0; i < before.Length; i++)
@@ -301,7 +301,7 @@ internal static unsafe class NativeLzma
     /// A <c>.xz</c> stream as <c>lzma_stream_buffer_encode</c> writes it: the filters
     /// <paramref name="before"/>, then LZMA2 with <paramref name="options"/>.
     /// </summary>
-    public static byte[] StreamEncode(ReadOnlySpan<byte> data, LzmaOptions options, Check check, params ReadOnlySpan<Filter> before)
+    public static byte[] StreamEncode(ReadOnlySpan<byte> data, OptionsLzma options, Check check, params ReadOnlySpan<Filter> before)
     {
         byte[] output = new byte[StreamBufferBound(data.Length)];
         Filter* chain = stackalloc Filter[before.Length + 2];
@@ -329,7 +329,7 @@ internal static unsafe class NativeLzma
     /// lengths <paramref name="steps"/> lists (the rest at once after them), each followed by
     /// <paramref name="between"/>, then <see cref="Action.Finish"/>.
     /// </summary>
-    public static byte[] StreamEncodeInSteps(ReadOnlySpan<byte> data, LzmaOptions options, Check check, ReadOnlySpan<int> steps, Action between = Action.Run, ReadOnlySpan<Filter> before = default)
+    public static byte[] StreamEncodeInSteps(ReadOnlySpan<byte> data, OptionsLzma options, Check check, ReadOnlySpan<int> steps, Action between = Action.Run, ReadOnlySpan<Filter> before = default)
     {
         Filter* chain = stackalloc Filter[before.Length + 2];
         for (int i = 0; i < before.Length; i++)
@@ -477,7 +477,7 @@ internal static unsafe class NativeLzma
     /// </summary>
     public static Ret RawStreamDecode(ReadOnlySpan<byte> raw, uint dictionarySize, out byte[] content)
     {
-        LzmaOptions options = Preset(6);
+        OptionsLzma options = Preset(6);
         options.DictSize = dictionarySize;
         Filter* chain = stackalloc Filter[2];
         chain[0] = new Filter { Id = FilterId.Lzma2, Options = &options };

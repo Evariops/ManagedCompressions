@@ -37,7 +37,7 @@ internal static unsafe class XzSamples
     /// </summary>
     public static byte[] Encode(byte[] data, int preset, Check check, ulong filter, uint option, Layout layout, Random random)
     {
-        LzmaOptions options = Preset((uint)preset);
+        OptionsLzma options = Preset((uint)preset);
         options.DictSize = Math.Min(options.DictSize, 8u << 20);
         BcjOptions bcj = new() { StartOffset = option };
         DeltaOptions delta = new() { Type = 0, Dist = option };

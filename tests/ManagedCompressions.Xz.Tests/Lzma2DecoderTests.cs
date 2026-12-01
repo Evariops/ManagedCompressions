@@ -49,7 +49,7 @@ public sealed class Lzma2DecoderTests
     {
         var random = new Random((preset * 1000) + (shape * 10) + lc);
         byte[] data = Shapes.Make(random, length, shape);
-        LzmaOptions options = Options(preset, extreme, lc, lp, pb);
+        OptionsLzma options = Options(preset, extreme, lc, lp, pb);
         byte[] raw = RawEncode(data, options);
         nint dictionary = Lzma2Decoder.RoundDictionarySize(options.DictSize);
         var decoder = new Lzma2Decoder();
@@ -96,7 +96,7 @@ public sealed class Lzma2DecoderTests
             int length = random.Next(3) == 0 ? random.Next(300) : random.Next(400_000);
             byte[] data = Shapes.Make(random, length, random.Next(Shapes.Count));
             int lc = random.Next(5);
-            LzmaOptions options = Options(random.Next(7), random.Next(4) == 0, lc, random.Next(5 - lc), random.Next(5));
+            OptionsLzma options = Options(random.Next(7), random.Next(4) == 0, lc, random.Next(5 - lc), random.Next(5));
             byte[] raw = RawEncode(data, options);
             for (int m = 0; m < 6; m++)
             {
@@ -127,7 +127,7 @@ public sealed class Lzma2DecoderTests
         {
             int length = random.Next(3) == 0 ? random.Next(300) : random.Next(200_000);
             byte[] data = Shapes.Make(random, length, random.Next(Shapes.Count));
-            LzmaOptions options = Options(random.Next(4), false, 3, 0, 2);
+            OptionsLzma options = Options(random.Next(4), false, 3, 0, 2);
             byte[] raw = RawEncode(data, options);
             for (int m = 0; m < 8; m++)
             {
@@ -173,7 +173,7 @@ public sealed class Lzma2DecoderTests
     {
         var random = new Random(3);
         byte[] data = Shapes.Make(random, 700_000, 3);
-        LzmaOptions options = Options(6, false, 3, 0, 2);
+        OptionsLzma options = Options(6, false, 3, 0, 2);
         options.DictSize = 1 << 20;
         byte[] raw = RawEncode(data, options);
         AssertAsOracle(raw, dictionarySize, $"a dictionary of {dictionarySize}");
@@ -228,9 +228,9 @@ public sealed class Lzma2DecoderTests
         }
     }
 
-    private static LzmaOptions Options(int preset, bool extreme, int lc, int lp, int pb)
+    private static OptionsLzma Options(int preset, bool extreme, int lc, int lp, int pb)
     {
-        LzmaOptions options = Preset((uint)preset | (extreme ? PresetExtreme : 0));
+        OptionsLzma options = Preset((uint)preset | (extreme ? PresetExtreme : 0));
 
         // The encoder's memory grows with its dictionary, and these contents need no more than 8 MiB.
         options.DictSize = Math.Min(options.DictSize, 8u << 20);

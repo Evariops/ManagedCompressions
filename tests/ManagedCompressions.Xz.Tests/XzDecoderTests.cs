@@ -134,7 +134,7 @@ public sealed class XzDecoderTests
     {
         var random = new Random(11);
         byte[] data = Shapes.Make(random, 10_000, 2);
-        LzmaOptions options = Preset(6);
+        OptionsLzma options = Preset(6);
         options.DictSize = 3 << 20;
         byte[] file = StreamEncode(data, options, Check.Crc64);
         byte[] output = new byte[data.Length];

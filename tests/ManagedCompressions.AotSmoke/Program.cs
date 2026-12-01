@@ -17,8 +17,8 @@ namespace ManagedCompressions.AotSmoke;
 /// <summary>
 /// Round trips through the libraries, as compiled: CI runs this under Native AOT, on x64 and arm64.
 /// Each frame or block must decode back, and must hash to the value below. The compressors write the
-/// bytes of libzstd 1.5.7 and lz4 1.11.1, which depend neither on the machine nor on the instruction
-/// sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
+/// bytes of libzstd 1.5.7, lz4 1.11.1 and liblzma 5.8.4, which depend neither on the machine nor on the
+/// instruction sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
 /// </summary>
 /// <remarks>Run with <c>--print</c> to print the hashes instead of checking them.</remarks>
 internal static class Program
@@ -42,6 +42,8 @@ internal static class Program
         ["lz4 stream L1"] = "83d1a2095393a4ab",
         ["lz4 frame L9"] = "406f78092d9c407b",
         ["lz4 stream L9"] = "81e0b29f4c710781",
+        ["xz p1"] = "7a2a7267c68f05fc",
+        ["xz p6"] = "64e909b3ff169578",
     };
 
     private static int Main(string[] args)
@@ -203,6 +205,18 @@ internal static class Program
         if (!XzDecompressor.TryGetUncompressedLength(xz, out long xzLength) || xzLength != xzContent.Length)
         {
             failures.Add("xz: the length its indexes declare");
+        }
+
+        // XZ files the compressor writes: liblzma 5.8.4's bytes, fast and normal modes, read back.
+        foreach (int preset in (int[])[1, 6])
+        {
+            var compressor = new XzCompressor(new XzCompressionOptions { Preset = preset, Check = preset == 1 ? XzCheck.Sha256 : XzCheck.Crc64 });
+            byte[] file = new byte[XzCompressor.GetMaxCompressedLength(text.Length)];
+            compressor.Compress(text, file, out _, out int fileLength);
+            Check($"xz p{preset}", file.AsSpan(0, fileLength).ToArray());
+            byte[] back = new byte[text.Length];
+            OperationStatus backStatus = new XzDecompressor().Decompress(file.AsSpan(0, fileLength), back, out _, out _);
+            Expect(failures, $"xz p{preset}", text, backStatus == OperationStatus.Done ? back : []);
         }
 
         using (var xzStream = new XzStream(new MemoryStream(xz), CompressionMode.Decompress))

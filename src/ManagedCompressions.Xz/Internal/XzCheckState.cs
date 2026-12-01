@@ -65,6 +65,23 @@ internal sealed class XzCheckState
         }
     }
 
+    /// <summary>Writes the check of <paramref name="content"/>, whole, into <paramref name="output"/>, of its size.</summary>
+    public static void Compute(int check, ReadOnlySpan<byte> content, Span<byte> output)
+    {
+        switch (check)
+        {
+            case 1:
+                BinaryPrimitives.WriteUInt32LittleEndian(output, Crc32.HashToUInt32(content));
+                break;
+            case 4:
+                BinaryPrimitives.WriteUInt64LittleEndian(output, Crc64.Append(0, content));
+                break;
+            case 10:
+                SHA256.HashData(content, output);
+                break;
+        }
+    }
+
     /// <summary>Whether <paramref name="content"/>, whole, matches the check that follows it.</summary>
     public static bool Matches(int check, ReadOnlySpan<byte> content, ReadOnlySpan<byte> expected)
     {

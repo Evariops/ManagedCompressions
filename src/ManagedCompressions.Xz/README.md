@@ -1,11 +1,13 @@
 # ManagedCompressions.Xz
 
-XZ decompression for .NET, in fully managed C#: the [`.xz` format](https://tukaani.org/xz/xz-file-format.txt)
-1.2.1, the files of the `xz` program and of `.tar.xz` archives, with LZMA2 and every filter the format
-defines.
+XZ compression and decompression for .NET, in fully managed C#: the
+[`.xz` format](https://tukaani.org/xz/xz-file-format.txt) 1.2.1, the files of the `xz` program and of
+`.tar.xz` archives, with LZMA2 and every filter the format defines.
 
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor, and it is compatible with trimming and Native AOT.
+- Its compressor writes the bytes liblzma 5.8.4's `lzma_stream_buffer_encode` writes, at every preset,
+  0 to 9 and extreme, with any LZMA2 options and every check, so the ratios are xz's.
 - It accepts and refuses the files liblzma 5.8.4 does (`lzma_stream_decoder` with `LZMA_CONCATENATED`),
   and `LastError` names the check that failed. The tests compare it with liblzma on xz-utils' own test
   files, on files liblzma writes with every check, filter and layout of blocks, and on hundreds of
@@ -16,7 +18,7 @@ defines.
   or decoder allocates nothing at all.
 
 ManagedCompressions.Xz is an independent implementation of the format. It is not affiliated with the
-XZ Utils project. Compression is not there yet.
+XZ Utils project.
 
 ## Requirements
 
@@ -29,9 +31,26 @@ dotnet add package ManagedCompressions.Xz
 
 ## Usage
 
+### Compression
+
 ```csharp
 using ManagedCompressions.Xz;
 
+var compressor = new XzCompressor(preset: 6);                     // 0 to 9, xz's; reuse it, it keeps its tables
+byte[] xz = new byte[XzCompressor.GetMaxCompressedLength(data.Length)];
+compressor.Compress(data, xz, out _, out int xzLength);
+```
+
+`XzCompressionOptions` takes the preset, `Extreme` (`-e`), the check (CRC64 by default, as xz's; none,
+CRC32, SHA-256), and `Lzma2`, an `LzmaOptions` that replaces the preset: the dictionary size, `lc`, `lp`,
+`pb`, the mode, the nice length, the match finder and its depth, as liblzma's `lzma_options_lzma`.
+`LzmaOptions.FromPreset` gives a preset's, to change from. The file is one stream of one block, both its
+sizes in its header, as `lzma_stream_buffer_encode` writes it. Compressing takes the memory liblzma's
+encoder takes: about 94 MiB at presets 5 and 6, 674 MiB at preset 9.
+
+### Decompression
+
+```csharp
 byte[] file = File.ReadAllBytes("data.xz");
 XzDecompressor.TryGetUncompressedLength(file, out long length);   // from the indexes: a claim
 byte[] content = new byte[length];
@@ -97,6 +116,9 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
   ARM-Thumb, SPARC, ARM64, RISC-V), with their start offsets, in chains of up to four.
 - **The index** of each stream, verified against the blocks in constant memory, as liblzma's
   `lzma_index_hash` does: the count, the sums of the sizes, and a SHA-256 of the records in order.
+
+Not written yet: filters before LZMA2, streamed compression (`XzStream` in compression mode), several
+blocks compressed in parallel.
 
 Not read: `.lzma` files (LZMA_Alone), lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
 (`XzStream` reads them).
