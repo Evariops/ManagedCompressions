@@ -581,9 +581,36 @@ internal sealed class FilterPipeline
             }
         }
 
+        _encode = false;
         _outStart = _outEnd = 0;
         _heldLast = 0;
     }
+
+    /// <summary>The filters before LZMA2 at compression, in the order they apply: the block header's.</summary>
+    public void StartEncode(ReadOnlySpan<XzFilter> filters)
+    {
+        _count = filters.Length;
+        for (int s = 0; s < _count; s++)
+        {
+            _ids[s] = filters[s].Id;
+            _carry[s] = 0;
+            if (filters[s].Id == FilterId.Delta)
+            {
+                _delta[s].Start((int)filters[s].Value);
+            }
+            else
+            {
+                _branch[s] = new BranchFilter(filters[s].Id, filters[s].Value);
+            }
+        }
+
+        _outStart = _outEnd = 0;
+        _heldLast = 0;
+        _encode = true;
+    }
+
+    /// <summary>Whether the filters run for compression.</summary>
+    private bool _encode;
 
     /// <summary>The output not taken yet.</summary>
     public ReadOnlySpan<byte> Output => _out.AsSpan(_outStart, _outEnd - _outStart);
@@ -608,12 +635,20 @@ internal sealed class FilterPipeline
             int done;
             if (_ids[s] == FilterId.Delta)
             {
-                _delta[s].Decode(buffer.AsSpan(carry, input.Length));
+                if (_encode)
+                {
+                    _delta[s].Encode(buffer.AsSpan(carry, input.Length));
+                }
+                else
+                {
+                    _delta[s].Decode(buffer.AsSpan(carry, input.Length));
+                }
+
                 done = total;
             }
             else
             {
-                done = _branch[s].Decode(buffer.AsSpan(0, total));
+                done = _encode ? _branch[s].Encode(buffer.AsSpan(0, total)) : _branch[s].Decode(buffer.AsSpan(0, total));
                 if (final)
                 {
                     done = total;
@@ -677,6 +712,22 @@ internal sealed class DeltaState
         _distance = distance;
         _position = 0;
         Array.Clear(_history);
+    }
+
+    /// <summary>Encodes <paramref name="buffer"/> in place: <c>encode_in_place</c>.</summary>
+    public void Encode(Span<byte> buffer)
+    {
+        byte[] history = _history;
+        int distance = _distance;
+        byte position = _position;
+        for (int i = 0; i < buffer.Length; i++)
+        {
+            byte tmp = history[(distance + position) & 0xFF];
+            history[position--] = buffer[i];
+            buffer[i] -= tmp;
+        }
+
+        _position = position;
     }
 
     /// <summary>Decodes <paramref name="buffer"/> in place: <c>decode_buffer</c>.</summary>

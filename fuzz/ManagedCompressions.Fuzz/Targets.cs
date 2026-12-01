@@ -39,6 +39,7 @@ internal static class Targets
         new("xz-decompress", "[flags][file]", XzTargets.Decompress, XzTargets.DecompressSeeds),
         new("xz-stream-decompress", "[flags][seed][file]", XzStreamTargets.Decompress, XzStreamTargets.DecompressSeeds),
         new("xz-compress", "[preset][check][options][content]", XzCompressTargets.Compress, XzCompressTargets.CompressSeeds),
+        new("xz-stream-compress", "[preset][check and action][seed][content]", XzStreamCompressTargets.Compress, XzStreamCompressTargets.CompressSeeds),
     ];
 
     public static Target? Find(string name) => Array.Find(All, t => t.Name == name);

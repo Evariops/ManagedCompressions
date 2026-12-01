@@ -175,7 +175,7 @@ public sealed class XzDecoderTests
         Assert.Throws<InvalidDataException>(() => ReadAll([.. file, 0, 0]));
         Assert.Throws<InvalidDataException>(() => ReadAll([]));
         Assert.Equal(expected.Length, ReadAll([.. file, 0, 0, 0, 0]).Length);
-        Assert.Throws<NotSupportedException>(() => new XzStream(new MemoryStream(), CompressionMode.Compress));
+
     }
 
     [Fact]

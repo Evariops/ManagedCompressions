@@ -47,6 +47,23 @@ internal sealed class XzCheckState
         }
     }
 
+    /// <summary>Writes the check of the content so far into <paramref name="output"/>, of its size.</summary>
+    public void Finish(Span<byte> output)
+    {
+        switch (_check)
+        {
+            case 1:
+                BinaryPrimitives.WriteUInt32LittleEndian(output, _crc32.GetCurrentHashAsUInt32());
+                break;
+            case 4:
+                BinaryPrimitives.WriteUInt64LittleEndian(output, _crc64);
+                break;
+            case 10:
+                _sha256!.TryGetHashAndReset(output, out _);
+                break;
+        }
+    }
+
     /// <summary>Whether the content so far matches the check that follows it.</summary>
     public bool Matches(ReadOnlySpan<byte> expected)
     {

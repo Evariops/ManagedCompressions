@@ -78,6 +78,11 @@ reads, so allocate from it only up to a limit of your own.
 ### Streams
 
 ```csharp
+using (var xz = new XzStream(File.Create("data.xz"), CompressionLevel.Optimal))   // preset 6
+{
+    input.CopyTo(xz);
+}
+
 using (var xz = new XzStream(File.OpenRead("data.tar.xz"), CompressionMode.Decompress))
 using (var tar = new TarReader(xz))
 {
@@ -85,7 +90,10 @@ using (var tar = new TarReader(xz))
 }
 ```
 
-`XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
+`XzEncoder` compresses piece by piece, the bytes of liblzma's `lzma_stream_encoder` for the same calls:
+`Compress` is `LZMA_RUN` (`LZMA_FINISH` with `isFinalBlock`), `Flush` `LZMA_SYNC_FLUSH` and `FlushBlock`
+`LZMA_FULL_FLUSH`; its blocks carry no sizes in their headers. liblzma refuses `LZMA_SYNC_FLUSH` with a
+branch filter: `Flush` then ends the block. `XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
 decoders: `Done` at the end of each stream, and again after stream padding, where the input may end;
 `NeedMoreData` when it has taken the whole source inside a stream; `DestinationTooSmall` with more
 content to come; `InvalidData`, with `LastError`. Each LZMA2 chunk decodes whole into a window: the
@@ -118,8 +126,7 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 - **The index** of each stream, verified against the blocks in constant memory, as liblzma's
   `lzma_index_hash` does: the count, the sums of the sizes, and a SHA-256 of the records in order.
 
-Not written yet: streamed compression (`XzStream` in compression mode), several blocks compressed in
-parallel.
+Not written yet: several blocks compressed in parallel (`lzma_stream_encoder_mt`).
 
 Not read: `.lzma` files (LZMA_Alone), lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
 (`XzStream` reads them).
