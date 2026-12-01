@@ -26,6 +26,9 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
 - `XzDecoder.Decompress` returns `OperationStatus.InvalidData` for a stream liblzma's streaming decoder
   refuses, however it arrives, and for a block declaring a dictionary over the decoder's
   `MaxDictionarySize` (`DictionaryTooLarge`).
+- `LzmaDecompressor.Decompress` and `LzmaDecoder.Decompress` return `OperationStatus.InvalidData` for a
+  `.lzma` file liblzma's `lzma_alone_decoder` refuses, and for data after it, as the `xz` program
+  refuses it; `LzmaRawDecoder.Decompress` for raw data `lzma_raw_decoder` refuses.
 
 None reads nor writes outside the spans it is given, and none allocates what the input asks for:
 a decompressor's memory is bounded by the format's block size and by the dictionary the caller passes,
@@ -35,20 +38,25 @@ it decodes, which `ZstdDecompressionOptions.MaxWindowLog` bounds: 128 MiB and a 
 stream's size: the destination is its window. An `Lz4FrameDecoder` holds what its blocks need as their
 bytes arrive, not what the frame declares: a block, gathered, and a window of 128 KiB and what a block
 decodes to, 255 times its compressed size at most; 8.2 MiB at most for frames of 4 MiB blocks, and
-16.2 MiB for legacy frames, read only on request. An `XzDecompressor` holds LZMA's probabilities,
-28 KiB, whatever the file declares: the destination is its dictionary, and it verifies each index
-against its stream's blocks in constant memory. An `XzDecoder` holds a window of the dictionary a block
-declares and half as much again, at most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB
-by default), and a chunk of input, 64 KiB: a block that declares more is refused. The tests fuzz the
-decoders with each buffer placed against an inaccessible memory page, so that a single byte read or
-written out of bounds faults.
+16.2 MiB for legacy frames, read only on request. An `XzDecompressor` and an `LzmaDecompressor` hold
+LZMA's probabilities, 28 KiB, whatever the file declares: the destination is their dictionary, and the
+former verifies each index against its stream's blocks in constant memory. An `XzDecoder` and an
+`LzmaDecoder` hold a window grown with the content, up to the dictionary a block or the header declares
+and half as much again, at most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB by
+default): a block or a header that declares more is refused. An `XzDecoder` also holds a chunk of input,
+64 KiB, and on several threads its blocks in flight, `XzDecompressionOptions.MaxParallelMemory`
+together (512 MiB by default). The tests fuzz the decoders with each buffer placed against an
+inaccessible memory page, so that a single byte read or written out of bounds faults.
 
 ### Isolation
 
 What a codec did before has no bearing on what it does next. A decoder or an encoder kept from call to
-call and from frame to frame, one that `ZstdStream` or `Lz4Stream` takes from the pool every stream of
-the process shares, and the compressor `Lz4Block.Compress` keeps for each thread, produce what a new one
-would: a decoder the same content and the same verdict, an encoder the same bytes, so the same size.
+call and from frame to frame, one that a library's stream (`ZstdStream`, `Lz4Stream`, `XzStream`,
+`LzmaStream`) takes from the pool every stream of the process shares, the workers the parallel codecs
+keep, and the compressor `Lz4Block.Compress` keeps for each thread, produce what a new one would: a
+decoder the same content and the same verdict, an encoder the same bytes, so the same size. On several
+threads, what one call of an `XzDecoder` gives out depends on which blocks are decoded by then, and so
+does the content before an end of input that cuts a stream short; never on what came before.
 Nothing they produce comes from memory they did not write in the same call: arrays rented from the
 shared array pool, arrays allocated without clearing, the stack (the libraries skip the clearing of
 their locals), or what the caller's destination held before. Past `bytesWritten`, a decoder that writes
@@ -56,29 +64,33 @@ into the caller's destination may leave bytes there: they come from the input an
 The history a dictionary gives the frames is its content: an offset into the header of a zstd-format
 dictionary is corrupt.
 
-The codecs are not thread-safe: one per thread, or per operation. What the libraries share, the pools of
-`ZstdStream` and `Lz4Stream` and the prepared `ZstdDictionary`, serves many threads at once. A stream
-disposed of on one thread while a synchronous call on another still runs may return its codec to the
-pool while that call uses it: dispose of a stream once its calls are done, as any stream asks.
+The codecs are not thread-safe: one per thread, or per operation. What the libraries share, the streams'
+pools and the prepared `ZstdDictionary`, serves many threads at once. A stream disposed of on one thread
+while a synchronous call on another still runs may return its codec to the pool while that call uses it:
+dispose of a stream once its calls are done, as any stream asks. A parallel codec given up half-way, by
+a reset, a refusal or the disposal of its stream, waits for its workers before it returns their buffers
+to the shared array pool.
 
 The tests check each of these properties for every public API, and check that they fail on code changed
 to break them; the fuzzers check them too (`isolation-decompress`, `isolation-compress`).
 
 ### The formats' rules
 
-The decoders refuse what RFC 8878, RFC 7932 and the LZ4 block and frame formats refuse, but for two
-inputs the references accept too: Zstandard Huffman codes of 12 bits, which RFC 8878 caps at 11 and
-libzstd decodes, and LZ4 blocks that break the format's end-of-block rules, which lz4 refuses and these
-decoders decode within their bounds. Elsewhere they are at least as strict as the references, and
-stricter in places: the tests compare them with libzstd 1.5.7 and 1.6.0, with zstd's educational
-decoder, which follows RFC 8878 rather than libzstd, with brotli 1.1.1 and with lz4 1.11.1.
+The decoders refuse what RFC 8878, RFC 7932, the LZ4 block and frame formats and the `.xz` and `.lzma`
+formats refuse, but for two inputs the references accept too: Zstandard Huffman codes of 12 bits, which
+RFC 8878 caps at 11 and libzstd decodes, and LZ4 blocks that break the format's end-of-block rules,
+which lz4 refuses and these decoders decode within their bounds. Elsewhere they are at least as strict
+as the references, and stricter in places: the tests compare them with libzstd 1.5.7 and 1.6.0, with
+zstd's educational decoder, which follows RFC 8878 rather than libzstd, with brotli 1.1.1, with lz4
+1.11.1 and with liblzma 5.8.4.
 
 ## What is not
 
 - **A frame's declared content size is a claim.** `ZstdDecompressor.TryGetFrameContentSize` and
   `Lz4Frame.TryGetFrameInfo` read it from the header, unchecked, and so does
-  `XzDecompressor.TryGetUncompressedLength` from the indexes, checking their CRC32 alone: allocate from
-  it only up to a limit you choose.
+  `XzDecompressor.TryGetUncompressedLength` from the indexes, checking their CRC32 alone, and
+  `LzmaDecompressor.TryGetUncompressedLength` from the header: allocate from it only up to a limit you
+  choose.
 - **Integrity without a checksum.** A Zstandard frame's checksum is verified when the frame has one,
   and so are an LZ4 frame's checksums, of its blocks and of its content, when it has them, but a
   corruption that leaves a frame without one valid decodes to wrong content, as it does in an `.xz` block
@@ -107,5 +119,5 @@ what a codec produces, are bugs within the scope of the guarantees above, and ar
 
 The advisories of the vulnerabilities fixed are published in the repository's Security tab:
 [GHSA-99cf-26f8-vjpp](https://github.com/Evariops/ManagedCompressions/security/advisories/GHSA-99cf-26f8-vjpp),
-`ZstdDecoder`, fixed in 0.4.1. Fixes in libzstd, brotli and lz4 are watched with
+`ZstdDecoder`, fixed in 0.4.1. Fixes in libzstd, brotli, lz4 and liblzma are watched with
 `tools/upstream-watch.sh`, which lists the commits of a release that touch the code these libraries port.
