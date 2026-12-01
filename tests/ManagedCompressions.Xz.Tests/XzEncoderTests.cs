@@ -109,6 +109,52 @@ public sealed class XzEncoderTests
     }
 
     [Fact]
+    public async Task TheStreamWritesNothingEmpty()
+    {
+        // The encoder hands out nothing until a chunk is whole: a write that brings no output reaches
+        // nothing, which a network or encrypting stream would otherwise pay for.
+        var random = new Random(43);
+        byte[] data = Shapes.Make(random, 600_000, 2);
+        foreach (bool asynchronous in (bool[])[false, true])
+        {
+            var output = new RecordingStream();
+            var xz = new XzStream(output, CompressionLevel.Fastest, leaveOpen: true);
+            int pieces = 0;
+            for (int pos = 0; pos < data.Length; pos += 4096, pieces++)
+            {
+                int piece = Math.Min(4096, data.Length - pos);
+                if (asynchronous)
+                {
+                    await xz.WriteAsync(data.AsMemory(pos, piece), TestContext.Current.CancellationToken);
+                }
+                else
+                {
+                    xz.Write(data, pos, piece);
+                }
+            }
+
+            if (asynchronous)
+            {
+                await xz.FlushAsync(TestContext.Current.CancellationToken);
+                await xz.FlushAsync(TestContext.Current.CancellationToken);
+                await xz.DisposeAsync();
+            }
+            else
+            {
+                xz.Flush();
+                xz.Flush();
+                xz.Dispose();
+            }
+
+            Assert.DoesNotContain(0, output.Writes);
+            Assert.True(output.Writes.Count < pieces / 4, $"{output.Writes.Count} writes for {pieces} pieces");
+            byte[] back = new byte[data.Length];
+            Assert.Equal(OperationStatus.Done, new XzDecompressor().Decompress(output.Content, back, out _, out _));
+            Assert.True(data.AsSpan().SequenceEqual(back));
+        }
+    }
+
+    [Fact]
     public void AWarmEncoderAllocatesNothing()
     {
         var random = new Random(41);
