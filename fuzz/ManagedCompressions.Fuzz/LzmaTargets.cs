@@ -131,7 +131,8 @@ internal static class LzmaTargets
                 throw new FuzzFailure("the decoder wrote past liblzma's content");
             }
 
-            if (step is OperationStatus.Done or OperationStatus.InvalidData || (step == OperationStatus.NeedMoreData && pos == file.Length))
+            // Done with bytes left: they go in too, which the decoder must refuse, as the xz program does.
+            if ((step == OperationStatus.Done && pos == file.Length) || step == OperationStatus.InvalidData || (step == OperationStatus.NeedMoreData && pos == file.Length))
             {
                 content = output.ToArray();
                 return step switch
