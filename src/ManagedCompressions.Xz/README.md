@@ -6,7 +6,8 @@ XZ compression and decompression for .NET, in fully managed C#: the
 
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor, and it is compatible with trimming and Native AOT.
-- Its compressor writes the bytes liblzma 5.8.4's `lzma_stream_buffer_encode` writes, at every preset,
+- Its compressors write the bytes liblzma 5.8.4 writes, one-shot, streaming and on several threads
+  (`lzma_stream_buffer_encode`, `lzma_stream_encoder`, `lzma_stream_encoder_mt`), at every preset,
   0 to 9 and extreme, with any LZMA2 options and every check, so the ratios are xz's.
 - It accepts and refuses the files liblzma 5.8.4 does (`lzma_stream_decoder` with `LZMA_CONCATENATED`),
   and `LastError` names the check that failed. The tests compare it with liblzma on xz-utils' own test
@@ -48,6 +49,36 @@ CRC32, SHA-256), and `Lzma2`, an `LzmaOptions` that replaces the preset: the dic
 `XzFilter.X86()` to `XzFilter.RiscV()` and `XzFilter.Delta(distance)`, as xz's `--x86` to `--delta`. The file is one stream of one block, both its
 sizes in its header, as `lzma_stream_buffer_encode` writes it. Compressing takes the memory liblzma's
 encoder takes: about 94 MiB at presets 5 and 6, 674 MiB at preset 9.
+
+### On several threads
+
+```csharp
+var compressor = new XzCompressor(preset: 6);
+byte[] xz = new byte[XzCompressor.GetMaxCompressedLength(data.Length, compressor.BlockSize)];
+int xzLength = await compressor.CompressAsync(data, xz);           // xz -T0's file
+
+var decompressor = new XzDecompressor();
+int length = await decompressor.DecompressAsync(xz.AsMemory(0, xzLength), content);
+```
+
+`CompressAsync` writes the bytes of liblzma's multithreaded encoder, `lzma_stream_encoder_mt`, which `xz`
+uses by default since 5.6: the content cut into blocks of `BlockSize`, three times the dictionary and at
+least 1 MiB unless `XzCompressionOptions.BlockSize` says otherwise, each compressed on the thread pool
+with both its sizes in its header, whatever the number of threads. Each thread takes the memory of a
+compressor. `DecompressAsync` goes through the file on the calling thread, its headers, indexes and
+footers checked as `Decompress` checks them, and leaves the blocks whose headers declare both sizes,
+those of `xz -T` and `CompressAsync`, to the thread pool, each decoded into its place in the destination;
+a block without sizes is decoded where it is met. Its content and its verdicts are `Decompress`'s, which
+it turns into exceptions.
+
+On silesia.tar (212 MB) and 32 threads (Ryzen 9 7950X), the same bytes as liblzma 5.8.4's:
+
+| | Preset 1 (blocks of 3 MiB) | Preset 6 (blocks of 24 MiB) |
+|:--|--:|--:|
+| `CompressAsync` | 357 MB/s | 24.0 MB/s |
+| liblzma, 32 threads | 320 MB/s | 25.0 MB/s |
+| `DecompressAsync` | 1,785 MB/s | 804 MB/s |
+| `Decompress` | 117 MB/s | 133 MB/s |
 
 ### Decompression
 
@@ -93,7 +124,10 @@ using (var tar = new TarReader(xz))
 `XzEncoder` compresses piece by piece, the bytes of liblzma's `lzma_stream_encoder` for the same calls:
 `Compress` is `LZMA_RUN` (`LZMA_FINISH` with `isFinalBlock`), `Flush` `LZMA_SYNC_FLUSH` and `FlushBlock`
 `LZMA_FULL_FLUSH`; its blocks carry no sizes in their headers. liblzma refuses `LZMA_SYNC_FLUSH` with a
-branch filter: `Flush` then ends the block. `XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
+branch filter: `Flush` then ends the block. With a `BlockSize`, `XzEncoder` and `XzStream` write the bytes of
+`lzma_stream_encoder_mt` instead, on the calling thread, blocks with both sizes in their headers, which
+`DecompressAsync` and `xz` decode on several threads: a block is gathered whole, then compressed, and
+`Flush` ends it. `XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
 decoders: `Done` at the end of each stream, and again after stream padding, where the input may end;
 `NeedMoreData` when it has taken the whole source inside a stream; `DestinationTooSmall` with more
 content to come; `InvalidData`, with `LastError`. Each LZMA2 chunk decodes whole into a window: the
@@ -125,8 +159,6 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
   ARM-Thumb, SPARC, ARM64, RISC-V), with their start offsets, in chains of up to four.
 - **The index** of each stream, verified against the blocks in constant memory, as liblzma's
   `lzma_index_hash` does: the count, the sums of the sizes, and a SHA-256 of the records in order.
-
-Not written yet: several blocks compressed in parallel (`lzma_stream_encoder_mt`).
 
 Not read: `.lzma` files (LZMA_Alone), lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
 (`XzStream` reads them).

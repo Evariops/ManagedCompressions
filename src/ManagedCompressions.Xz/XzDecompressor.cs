@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.IO.Hashing;
 using System.Security.Cryptography;
 using ManagedCompressions.Internal;
@@ -29,7 +30,7 @@ namespace ManagedCompressions.Xz;
 /// allocates nothing. It is not thread-safe: use one per thread.
 /// </para>
 /// </remarks>
-public sealed class XzDecompressor
+public sealed partial class XzDecompressor
 {
     private readonly Lzma2Decoder _lzma2 = new();
     private readonly IndexHash _index = new();
@@ -47,11 +48,16 @@ public sealed class XzDecompressor
     /// <summary>Creates a decompressor with <paramref name="options"/>, which are read once, here.</summary>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
     public XzDecompressor(XzDecompressionOptions? options)
+        : this(options?.IgnoreChecks ?? false, options?.RejectUnsupportedChecks ?? false)
+    {
+    }
+
+    private XzDecompressor(bool ignoreChecks, bool rejectUnsupportedChecks)
     {
         LittleEndian.Require();
         _indexDecoder = new IndexDecoder(_index);
-        _ignoreChecks = options?.IgnoreChecks ?? false;
-        _rejectUnsupportedChecks = options?.RejectUnsupportedChecks ?? false;
+        _ignoreChecks = ignoreChecks;
+        _rejectUnsupportedChecks = rejectUnsupportedChecks;
     }
 
     /// <summary>
@@ -83,7 +89,7 @@ public sealed class XzDecompressor
     {
         bytesConsumed = 0;
         bytesWritten = 0;
-        XzError error = DecodeFile(source, destination, out int written);
+        XzError error = DecodeFile(source, destination, out int written, null);
         LastError = error;
         switch (error)
         {
@@ -213,8 +219,11 @@ public sealed class XzDecompressor
         return streams > 0;
     }
 
-    /// <summary>Decodes every stream of the file, in the order liblzma checks them; the error, if any.</summary>
-    private XzError DecodeFile(ReadOnlySpan<byte> source, Span<byte> destination, out int written)
+    /// <summary>
+    /// Decodes every stream of the file, in the order liblzma checks them; the error, if any. With
+    /// <paramref name="jobs"/>, the blocks a worker can decode alone are left to them, listed there.
+    /// </summary>
+    private XzError DecodeFile(ReadOnlySpan<byte> source, Span<byte> destination, out int written, List<BlockJob>? jobs)
     {
         written = 0;
         int pos = 0;
@@ -251,7 +260,9 @@ public sealed class XzDecompressor
                     break;
                 }
 
-                error = DecodeBlock(source, ref pos, destination, ref outPos, check);
+                error = jobs is not null && TryPlanBlock(source, ref pos, destination.Length, ref outPos, check, jobs)
+                    ? XzError.None
+                    : DecodeBlock(source, ref pos, destination, ref outPos, check);
                 if (error != XzError.None)
                 {
                     return error;

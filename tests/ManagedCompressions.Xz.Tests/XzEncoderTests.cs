@@ -137,7 +137,7 @@ public sealed class XzEncoderTests
         Assert.True(TestBuild.Debug || allocated == 0, $"{allocated} bytes allocated");
     }
 
-    private static XzFilter Managed(ulong filter, uint option) => filter switch
+    internal static XzFilter Managed(ulong filter, uint option) => filter switch
     {
         FilterId.Delta => XzFilter.Delta((int)option),
         FilterId.X86 => XzFilter.X86(option),
@@ -151,7 +151,7 @@ public sealed class XzEncoderTests
     };
 
     /// <summary>The pieces, each followed by the action between them, then the rest with the end, into destinations of random sizes.</summary>
-    private static byte[] Encode(XzEncoder encoder, byte[] data, int[] steps, int between, Random random)
+    internal static byte[] Encode(XzEncoder encoder, byte[] data, int[] steps, int between, Random random)
     {
         var output = new MemoryStream();
         byte[] buffer = new byte[1 << 17];
