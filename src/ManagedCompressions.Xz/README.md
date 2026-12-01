@@ -133,14 +133,21 @@ branch filter: `Flush` then ends the block. With a `BlockSize`, `XzEncoder` and 
 `XzCompressionOptions.MaxDegreeOfParallelism` above 1 (`BlockSize` then defaulting to liblzma's), the
 blocks compress on the thread pool while the next ones gather, `xz -T` for content that does not fit in
 memory: the same bytes, a write waiting only once twice that many blocks are in flight, each holding its
-content, its output and, while it compresses, a compressor. `XzDecoder` does the same piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
+content, its output and, while it compresses, a compressor.
+
+`XzDecoder` decodes piece by piece, with `OperationStatus` calls shaped as System.IO.Compression's
 decoders: `Done` at the end of each stream, and again after stream padding, where the input may end;
 `NeedMoreData` when it has taken the whole source inside a stream; `DestinationTooSmall` with more
 content to come; `InvalidData`, with `LastError`. Each LZMA2 chunk decodes whole into a window: the
 dictionary a block declares and half as much again, 2 MiB at least, or the block's declared size when
 smaller. A block declaring a dictionary over `XzDecompressionOptions.MaxDictionarySize`, 128 MiB by
 default and 1 GiB at most, is refused (`DictionaryTooLarge`), as liblzma refuses a stream over its memory
-limit.
+limit. With `XzDecompressionOptions.MaxDegreeOfParallelism` above 1, `XzDecoder` and `XzStream` gather
+each block whose header declares both sizes, those of `xz -T`, and decode it on the thread pool while
+the next ones arrive, as liblzma's `lzma_stream_decoder_mt` does; the content comes out in its order,
+and a block without sizes decodes on the calling thread. The blocks in flight hold at most
+`MaxParallelMemory` (512 MiB by default) of compressed bytes and content; a larger block decodes on the
+calling thread. The verdicts are those of one thread: a block that fails is decoded again there.
 
 ### `.lzma` files
 

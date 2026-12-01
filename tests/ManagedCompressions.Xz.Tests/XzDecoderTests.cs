@@ -44,15 +44,26 @@ public sealed class XzDecoderTests
         }
     }
 
+    /// <summary>
+    /// Cut and corrupted files get liblzma's verdict, on one thread and on several, where a block in
+    /// flight that fails is decoded again on the calling thread; with a small memory for the blocks in
+    /// flight, the larger ones decode on the calling thread among the others.
+    /// </summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(3)]
-    [InlineData(4)]
-    public void CutAndCorruptedAsLiblzma(int seed)
+    [InlineData(1, 1)]
+    [InlineData(2, 1)]
+    [InlineData(3, 1)]
+    [InlineData(4, 1)]
+    [InlineData(5, 3)]
+    [InlineData(6, 4)]
+    public void CutAndCorruptedAsLiblzma(int seed, int degree)
     {
         var random = new Random(seed * 6151);
-        var decoder = new XzDecoder();
+        var decoder = new XzDecoder(degree == 1 ? null : new XzDecompressionOptions
+        {
+            MaxDegreeOfParallelism = degree,
+            MaxParallelMemory = seed % 2 == 0 ? 150_000 : XzDecompressionOptions.DefaultMaxParallelMemory,
+        });
         for (int trial = 0; trial < 50; trial++)
         {
             ulong filter = XzSamples.Filters[random.Next(XzSamples.Filters.Length)];
@@ -88,6 +99,42 @@ public sealed class XzDecoderTests
                     Assert.True(expected.AsSpan().SequenceEqual(content), $"seed {seed}, trial {trial}, case {m}: the content differs");
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Files of many blocks with both sizes, a stream without sizes after them, decoded on several
+    /// threads in pieces of every size into destinations of every size, and through the stream.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(16)]
+    public void BlocksDecodeOnSeveralThreads(int degree)
+    {
+        var random = new Random(9100 + degree);
+        var options = new XzDecompressionOptions { MaxDegreeOfParallelism = degree };
+        var decoder = new XzDecoder(options);
+        for (int trial = 0; trial < 4; trial++)
+        {
+            byte[] data = Shapes.Make(random, random.Next(200_000, 1_500_000), random.Next(Shapes.Count));
+            var encoder = new XzEncoder(new XzCompressionOptions { Preset = random.Next(3), BlockSize = random.Next(10_000, 200_000), MaxDegreeOfParallelism = 4 });
+            byte[] file = XzEncoderTests.Encode(encoder, data, [data.Length], 0, random);
+            byte[] tail = Shapes.Make(random, random.Next(1, 50_000), 2);
+            file = XzSamples.Concatenate(random, file, XzSamples.Encode(tail, 0, Check.Crc32, 0, 0, XzSamples.Layout.OneShot, random));
+            byte[] expected = [.. data, .. tail];
+
+            for (int round = 0; round < 3; round++)
+            {
+                (XzError error, byte[] content) = Decode(decoder, file, random);
+                Assert.Equal(XzError.None, error);
+                Assert.True(expected.AsSpan().SequenceEqual(content), $"degree {degree}, trial {trial}, round {round}: the content differs");
+            }
+
+            using var xz = new XzStream(new MemoryStream(file), options);
+            var read = new MemoryStream();
+            xz.CopyTo(read);
+            Assert.True(expected.AsSpan().SequenceEqual(read.ToArray()), $"degree {degree}, trial {trial}: the stream's content differs");
         }
     }
 

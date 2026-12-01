@@ -52,7 +52,7 @@ public sealed partial class XzDecompressor
     {
     }
 
-    private XzDecompressor(bool ignoreChecks, bool rejectUnsupportedChecks)
+    internal XzDecompressor(bool ignoreChecks, bool rejectUnsupportedChecks)
     {
         LittleEndian.Require();
         _indexDecoder = new IndexDecoder(_index);
@@ -316,6 +316,19 @@ public sealed partial class XzDecompressor
                 return XzError.None;
             }
         }
+    }
+
+    /// <summary>
+    /// One block whose header declares both its sizes, from its header to its check, decoded into
+    /// <paramref name="content"/>, which its declared content fills: a block <see cref="XzDecoder"/>
+    /// leaves to a worker.
+    /// </summary>
+    internal XzError DecodeLoneBlock(ReadOnlySpan<byte> block, Span<byte> content, int check)
+    {
+        _index.Reset();
+        int pos = 0;
+        int outPos = 0;
+        return DecodeBlock(block, ref pos, content, ref outPos, check);
     }
 
     /// <summary>Decodes a block: its header, its data into the destination, its padding and its check.</summary>

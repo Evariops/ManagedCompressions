@@ -63,4 +63,46 @@ public sealed class XzDecompressionOptions
     /// does. Off by default.
     /// </summary>
     public bool RejectUnsupportedChecks { get; set; }
+
+    /// <summary>
+    /// The most blocks <see cref="XzDecoder"/> and <see cref="XzStream"/> decode at once, on the thread
+    /// pool: 1 by default, the calling thread alone; 0 or less for <see cref="Environment.ProcessorCount"/>.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Above 1, a block whose header declares both its sizes, as those of <c>xz -T</c> (the default since
+    /// xz 5.6) and of <see cref="XzEncoder"/> on several threads, is gathered whole and decoded on the
+    /// pool while the next ones arrive; a block without sizes is decoded on the calling thread, once
+    /// the blocks before it are out. The content comes out in its order, and the verdict on invalid
+    /// data is the one the calling thread alone gives (a block that fails is decoded again on it); the
+    /// content given out before a refusal may be shorter. <see cref="XzDecompressor.DecompressAsync"/>
+    /// takes its degree as an argument instead.
+    /// </para>
+    /// <para>
+    /// Each block in flight holds its compressed bytes and its content, at most
+    /// <see cref="MaxParallelMemory"/> for all of them: a call waits for the oldest once they would hold
+    /// more, or twice the degree of them are in flight, and a block too large for that memory alone is
+    /// decoded on the calling thread, as liblzma's <c>memlimit_threading</c> has it.
+    /// </para>
+    /// </remarks>
+    public int MaxDegreeOfParallelism { get; set; } = 1;
+
+    /// <summary>The default of <see cref="MaxParallelMemory"/>: 512 MiB.</summary>
+    public const long DefaultMaxParallelMemory = 512L << 20;
+
+    private long _maxParallelMemory = DefaultMaxParallelMemory;
+
+    /// <summary>
+    /// The memory the blocks in flight may hold together when <see cref="MaxDegreeOfParallelism"/> is
+    /// above 1, their compressed bytes and their content: <see cref="DefaultMaxParallelMemory"/> by default.
+    /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
+    public long MaxParallelMemory
+    {
+        get => _maxParallelMemory;
+        set => _maxParallelMemory = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value), value, "The memory is not negative.");
+    }
+
+    /// <summary>The degree the decoder runs at: <see cref="MaxDegreeOfParallelism"/>, or the processors for 0 and less.</summary>
+    internal int Degree => MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount;
 }
