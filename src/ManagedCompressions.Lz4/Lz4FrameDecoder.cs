@@ -272,6 +272,14 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                 case Stage.FrameStart:
                 {
+                    // A whole header in the source is read where it is. Anything else, refusals
+                    // included, takes the gathering path, which judges the same bytes the same way.
+                    if (_headerLength == 0 && TryHeaderInPlace(source[consumed..]))
+                    {
+                        consumed += _info.HeaderLength;
+                        break;
+                    }
+
                     if (!Gather(source, ref consumed, _header, ref _headerLength, MagicSize))
                     {
                         return OperationStatus.NeedMoreData;
@@ -342,38 +350,18 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                         return Fail(error);
                     }
 
-                    _hasInfo = true;
                     _headerLength = 0;
-                    _maxBlockSize = BlockSize((int)_info.BlockSize);
-                    _linked = !_info.IndependentBlocks;
-                    _blockChecksum = _info.BlockChecksum;
-                    _contentChecksum = _info.ContentChecksum;
-
-                    // lz4 reads a declared size of zero as no size at all.
-                    _checkSize = _info.ContentSize is > 0;
-                    _remaining = _info.ContentSize ?? 0;
-                    if (_contentChecksum)
-                    {
-                        _contentHash.Reset();
-                    }
-
-                    // The dictionary is the content before the frame's: read where it is, and copied into
-                    // the window only once the window serves (DecodeBlock, SyncHistory).
-                    _dictionaryPending = _linked && _dictionary is not null;
-
-                    _stage = Stage.BlockHeader;
+                    BeginFrame();
                     break;
                 }
 
                 case Stage.BlockHeader:
                 {
-                    if (!Gather(source, ref consumed, _small, ref _smallLength, BlockHeaderSize))
+                    if (!TryReadWord(source, ref consumed, out uint blockHeader))
                     {
                         return OperationStatus.NeedMoreData;
                     }
 
-                    _smallLength = 0;
-                    uint blockHeader = BinaryPrimitives.ReadUInt32LittleEndian(_small);
                     if (blockHeader == 0)
                     {
                         // The end mark: the content's size, then its checksum.
@@ -417,13 +405,11 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                 case Stage.LegacyBlockHeader:
                 {
-                    if (!Gather(source, ref consumed, _small, ref _smallLength, BlockHeaderSize))
+                    if (!TryReadWord(source, ref consumed, out uint size))
                     {
                         return OperationStatus.NeedMoreData;
                     }
 
-                    _smallLength = 0;
-                    uint size = BinaryPrimitives.ReadUInt32LittleEndian(_small);
                     if (size == 0)
                     {
                         // The Linux kernel's end mark, which lz4 reads since 1.11.0.
@@ -433,9 +419,9 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                     if (size > LegacyMaxCompressedSize)
                     {
                         // No block is this large: the four bytes are the next frame's magic number,
-                        // which the next call reads from where they were gathered.
+                        // which the next call reads from where they are put back as gathered.
                         OperationStatus end = EndFrame();
-                        _small.CopyTo(_header, 0);
+                        BinaryPrimitives.WriteUInt32LittleEndian(_header, size);
                         _headerLength = MagicSize;
                         return end;
                     }
@@ -555,13 +541,12 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                 case Stage.UncompressedChecksum:
                 {
-                    if (!Gather(source, ref consumed, _small, ref _smallLength, ChecksumSize))
+                    if (!TryReadWord(source, ref consumed, out uint checksum))
                     {
                         return OperationStatus.NeedMoreData;
                     }
 
-                    _smallLength = 0;
-                    if (_verifyBlockChecksums && _blockHash.GetCurrentHashAsUInt32() != BinaryPrimitives.ReadUInt32LittleEndian(_small))
+                    if (_verifyBlockChecksums && _blockHash.GetCurrentHashAsUInt32() != checksum)
                     {
                         return Fail(Lz4Error.BlockChecksumInvalid);
                     }
@@ -572,13 +557,12 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                 case Stage.Suffix:
                 {
-                    if (!Gather(source, ref consumed, _small, ref _smallLength, ChecksumSize))
+                    if (!TryReadWord(source, ref consumed, out uint checksum))
                     {
                         return OperationStatus.NeedMoreData;
                     }
 
-                    _smallLength = 0;
-                    if (_verifyContentChecksum && _contentHash.GetCurrentHashAsUInt32() != BinaryPrimitives.ReadUInt32LittleEndian(_small))
+                    if (_verifyContentChecksum && _contentHash.GetCurrentHashAsUInt32() != checksum)
                     {
                         return Fail(Lz4Error.ContentChecksumInvalid);
                     }
@@ -588,13 +572,11 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                 case Stage.SkippableSize:
                 {
-                    if (!Gather(source, ref consumed, _small, ref _smallLength, 4))
+                    if (!TryReadWord(source, ref consumed, out uint size))
                     {
                         return OperationStatus.NeedMoreData;
                     }
 
-                    _smallLength = 0;
-                    uint size = BinaryPrimitives.ReadUInt32LittleEndian(_small);
                     _info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, default, false, false, false, size, null);
                     _hasInfo = true;
                     _skip = size;
@@ -641,6 +623,80 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
         // lz4's frameRemainingSize, which wraps around past the declared size, as a size_t does.
         _remaining = unchecked(_remaining - (ulong)content.Length);
+    }
+
+    /// <summary>
+    /// Starts an LZ4 frame whose header <paramref name="rest"/> holds whole and valid, read where it is;
+    /// false, having changed nothing, for anything else: another kind of frame, a header cut short or
+    /// refused.
+    /// </summary>
+    private bool TryHeaderInPlace(ReadOnlySpan<byte> rest)
+    {
+        if (rest.Length < MinHeaderSize || BinaryPrimitives.ReadUInt32LittleEndian(rest) != Magic)
+        {
+            return false;
+        }
+
+        byte flg = rest[4];
+        int length = HeaderLength(flg);
+        if (CheckFlags(flg) != Lz4Error.None
+            || rest.Length < length
+            || Lz4FrameFormat.Decode(rest[..length], out Lz4FrameInfo info) != Lz4Error.None)
+        {
+            return false;
+        }
+
+        StartContent();
+        _info = info;
+        BeginFrame();
+        return true;
+    }
+
+    /// <summary>The frame <see cref="_info"/> describes, its header read: its blocks next.</summary>
+    private void BeginFrame()
+    {
+        _hasInfo = true;
+        _maxBlockSize = BlockSize((int)_info.BlockSize);
+        _linked = !_info.IndependentBlocks;
+        _blockChecksum = _info.BlockChecksum;
+        _contentChecksum = _info.ContentChecksum;
+
+        // lz4 reads a declared size of zero as no size at all.
+        _checkSize = _info.ContentSize is > 0;
+        _remaining = _info.ContentSize ?? 0;
+        if (_contentChecksum)
+        {
+            _contentHash.Reset();
+        }
+
+        // The dictionary is the content before the frame's: read where it is, and copied into the window
+        // only once the window serves (DecodeBlock, SyncHistory).
+        _dictionaryPending = _linked && _dictionary is not null;
+        _stage = Stage.BlockHeader;
+    }
+
+    /// <summary>
+    /// Four bytes of the stream, little-endian: read where they are when the source holds them all,
+    /// otherwise gathered across calls. False until they are all there.
+    /// </summary>
+    private bool TryReadWord(ReadOnlySpan<byte> source, ref int consumed, out uint value)
+    {
+        if (_smallLength == 0 && source.Length - consumed >= 4)
+        {
+            value = BinaryPrimitives.ReadUInt32LittleEndian(source[consumed..]);
+            consumed += 4;
+            return true;
+        }
+
+        if (!Gather(source, ref consumed, _small, ref _smallLength, 4))
+        {
+            value = 0;
+            return false;
+        }
+
+        _smallLength = 0;
+        value = BinaryPrimitives.ReadUInt32LittleEndian(_small);
+        return true;
     }
 
     /// <summary>
