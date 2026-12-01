@@ -28,6 +28,15 @@ namespace ManagedCompressions.Xz;
 /// it, the read throws <see cref="InvalidDataException"/>, as for any data that is not <c>.lzma</c>.
 /// </para>
 /// <para>
+/// A stream created without an encoder or a decoder of the caller's, nor compression options, takes one
+/// of its settings from a pool the library keeps, and puts it back, reset, once disposed of cleanly: a
+/// stream per request or per file reuses the hash tables and buffers of the streams before it rather
+/// than allocate its own, 16 MiB of hash tables for an encoder at preset 6. A reused codec writes and
+/// reads the same bytes as a new one. The pool keeps a few codecs per setting, the window and trees of
+/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept),
+/// and lets go of those no stream took between two gen 2 collections.
+/// </para>
+/// <para>
 /// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
 /// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
 /// <see cref="InvalidOperationException"/>.
