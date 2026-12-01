@@ -29,6 +29,14 @@ namespace ManagedCompressions.Lz4;
 /// not LZ4.
 /// </para>
 /// <para>
+/// A stream created without an encoder or a decoder of the caller's, nor a dictionary, takes one of its
+/// settings from a pool the library keeps, and puts it back once disposed of cleanly, as a new one: a
+/// stream per request or per file reuses the buffers of the streams before it rather than allocate its
+/// own, a block and 128 KiB for an encoder. A reused codec writes and reads the same bytes as a new one.
+/// The pool keeps a few codecs per setting, none holding more than 16 MiB, and lets go of those no stream
+/// took between two gen 2 collections.
+/// </para>
+/// <para>
 /// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
 /// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
 /// <see cref="InvalidOperationException"/>.
