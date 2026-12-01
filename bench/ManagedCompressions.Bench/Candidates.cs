@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using NativeCompressions.Interop;
 using ManagedCompressions.Brotli;
 using ManagedCompressions.Lz4;
+using ManagedCompressions.Xz;
 using ManagedCompressions.Zstd;
 
 namespace ManagedCompressions.Bench;
@@ -41,6 +42,7 @@ internal static unsafe class Candidates
     {
         "zstd" => Math.Max(ZstdCompressor.GetMaxCompressedLength(length), (int)ZstandardNativeMethods.ZSTD_compressBound((nuint)length)),
         "brotli" => System.IO.Compression.BrotliEncoder.GetMaxCompressedLength(length),
+        "xz" => (int)Math.Min(XzCompressor.GetMaxCompressedLength(length), int.MaxValue),
         _ => Math.Max(Lz4Block.MaxCompressedLength(length), LZ4NativeMethods.LZ4_compressBound(length)),
     };
 
@@ -55,12 +57,13 @@ internal static unsafe class Candidates
             "zstd" => Zstd(set, level, release),
             "lz4" => Lz4(level, release),
             "brotli" => Brotli(level),
-            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, brotli)", nameof(codec)),
+            "xz" => Xz(level),
+            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, brotli, xz)", nameof(codec)),
         };
         if (aa)
         {
             // A fresh managed instance: its tables in other pages, as the A/B arms of another build are.
-            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), _ => Lz4(level, release) }).Single(c => !c.Native);
+            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), "xz" => Xz(level), _ => Lz4(level, release) }).Single(c => !c.Native);
             candidates.Add(twin with { Name = twin.Name + AaSuffix, Label = twin.Label + " (A/A)" });
         }
 
@@ -212,6 +215,27 @@ internal static unsafe class Candidates
         ];
     }
 
+
+    /// <summary>
+    /// liblzma 5.8.4 built from xz-utils' sources (<see cref="XzNative"/>), through the buffer calls
+    /// applications make, <c>lzma_easy_buffer_encode</c> at the preset with a CRC64 check and
+    /// <c>lzma_stream_buffer_decode</c>, each building and freeing its coder; against an
+    /// <see cref="XzCompressor"/> and an <see cref="XzDecompressor"/> kept from record to record.
+    /// </summary>
+    private static List<Candidate> Xz(int preset)
+    {
+        var compressor = new XzCompressor(preset);
+        var decompressor = new XzDecompressor();
+        return
+        [
+            new("native", $"liblzma {XzNative.Version} (buffer calls)", true,
+                (s, d) => XzNative.Compress(s, d, preset),
+                XzNative.Decompress),
+            new("managed", $"ManagedCompressions.Xz ({Runtime})", false,
+                (s, d) => compressor.Compress(s, d, out _, out int w) == System.Buffers.OperationStatus.Done ? w : -1,
+                (s, d) => decompressor.Decompress(s, d, out _, out int w) == System.Buffers.OperationStatus.Done ? w : -1),
+        ];
+    }
 
     private static string Ansi(byte* text) => Marshal.PtrToStringAnsi((nint)text) ?? "?";
 
