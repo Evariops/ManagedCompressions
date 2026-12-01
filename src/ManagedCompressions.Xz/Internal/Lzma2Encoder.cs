@@ -24,10 +24,10 @@ internal sealed unsafe class Lzma2Encoder
     }
 
     private readonly LzWindow _mf = new();
-    private readonly LzmaEncoder _lzma = new();
+    private readonly LzmaSymbolEncoder _lzma = new();
 
     /// <summary>A chunk: its header, then its LZMA data, room past the chunk's maximum for the range encoder's last bytes.</summary>
-    private readonly byte[] _buf = GC.AllocateUninitializedArray<byte>(HeaderMax + LzmaEncoder.ChunkMax + 64, pinned: true);
+    private readonly byte[] _buf = GC.AllocateUninitializedArray<byte>(HeaderMax + LzmaSymbolEncoder.ChunkMax + 64, pinned: true);
 
     private LzmaEncoderOptions _options;
     private Seq _seq;
@@ -56,14 +56,14 @@ internal sealed unsafe class Lzma2Encoder
         _lzma.Create(options);
 
         // set_lz_options, then LZMA2's minimum before the dictionary: a chunk.
-        uint before = LzmaEncoder.Opts;
-        if (before + options.DictSize < LzmaEncoder.ChunkMax)
+        uint before = LzmaSymbolEncoder.Opts;
+        if (before + options.DictSize < LzmaSymbolEncoder.ChunkMax)
         {
-            before = LzmaEncoder.ChunkMax - options.DictSize;
+            before = LzmaSymbolEncoder.ChunkMax - options.DictSize;
         }
 
         uint niceLen = Math.Max((uint)options.MatchFinder & 0x0F, options.NiceLen);
-        if (!_mf.Prepare(before, options.DictSize, LzmaEncoder.LoopInputMax, LzmaEncoder.MatchLenMax, niceLen, options.MatchFinder, options.Depth))
+        if (!_mf.Prepare(before, options.DictSize, LzmaSymbolEncoder.LoopInputMax, LzmaSymbolEncoder.MatchLenMax, niceLen, options.MatchFinder, options.Depth))
         {
             return false;
         }
@@ -261,6 +261,6 @@ internal sealed unsafe class Lzma2Encoder
         d |= d >> 4;
         d |= d >> 8;
         d |= d >> 16;
-        return d == uint.MaxValue ? (byte)40 : (byte)(LzmaEncoder.GetDistSlot(d + 1) - 24);
+        return d == uint.MaxValue ? (byte)40 : (byte)(LzmaSymbolEncoder.GetDistSlot(d + 1) - 24);
     }
 }

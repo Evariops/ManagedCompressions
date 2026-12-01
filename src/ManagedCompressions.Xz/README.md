@@ -1,8 +1,8 @@
 # ManagedCompressions.Xz
 
-XZ compression and decompression for .NET, in fully managed C#: the
+XZ and LZMA compression and decompression for .NET, in fully managed C#: the
 [`.xz` format](https://tukaani.org/xz/xz-file-format.txt) 1.2.1, the files of the `xz` program and of
-`.tar.xz` archives, with LZMA2 and every filter the format defines.
+`.tar.xz` archives, with LZMA2 and every filter the format defines; and the legacy `.lzma` files.
 
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor, and it is compatible with trimming and Native AOT.
@@ -136,6 +136,30 @@ smaller. A block declaring a dictionary over `XzDecompressionOptions.MaxDictiona
 default and 1 GiB at most, is refused (`DictionaryTooLarge`), as liblzma refuses a stream over its memory
 limit.
 
+### `.lzma` files
+
+```csharp
+using (var lzma = new LzmaStream(File.Create("data.lzma"), CompressionLevel.Optimal))   // preset 6
+{
+    input.CopyTo(lzma);
+}
+
+var decompressor = new LzmaDecompressor();
+LzmaDecompressor.TryGetUncompressedLength(file, out long length);   // when the header declares it
+OperationStatus status = decompressor.Decompress(file, content, out int consumed, out int written);
+```
+
+The `.lzma` format (LZMA_Alone), LZMA Utils' before `.xz`, is a header of 13 bytes, the LZMA properties,
+the dictionary size and the content size, then one LZMA stream: no check, no blocks. `LzmaEncoder` and
+`LzmaStream` write the bytes of liblzma's `lzma_alone_encoder`, an unknown size and the end of payload
+marker, with a preset or an `LzmaOptions`; the format has no flush. `LzmaDecompressor` (a whole file, the
+destination as its dictionary), `LzmaDecoder` (piece by piece) and `LzmaStream` read what liblzma's
+`lzma_alone_decoder` reads: a known size, the end of payload marker, or both. Data after the file's end is
+refused (`TrailingData`), as the `xz` program refuses it. `LzmaDecoder` keeps a window of the dictionary
+and half as much again, up to `MaxDictionarySize`, and decodes a symbol at a time while it holds more than
+20 bytes of input; with fewer, it tries them as the file's end, and undoes the try when they are not.
+Prefer `.xz` for new files: it checks its content, and stores what does not compress.
+
 ### Options
 
 ```csharp
@@ -160,8 +184,8 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 - **The index** of each stream, verified against the blocks in constant memory, as liblzma's
   `lzma_index_hash` does: the count, the sums of the sizes, and a SHA-256 of the records in order.
 
-Not read: `.lzma` files (LZMA_Alone), lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
-(`XzStream` reads them).
+Not read: lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
+(`XzStream` and `LzmaStream` read them).
 
 ## Where it differs from liblzma
 

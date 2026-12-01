@@ -51,6 +51,7 @@ internal static unsafe class NativeLzma
     public static class FilterId
     {
         public const ulong Lzma1 = 0x4000000000000001;
+        public const ulong Lzma1Ext = 0x4000000000000002;
         public const ulong Lzma2 = 0x21;
         public const ulong Delta = 0x03;
         public const ulong X86 = 0x04;
@@ -209,6 +210,8 @@ internal static unsafe class NativeLzma
     private static readonly delegate* unmanaged<Stream*, Filter*, Ret> RawDecoderFn = (delegate* unmanaged<Stream*, Filter*, Ret>)Export("lzma_raw_decoder");
     private static readonly delegate* unmanaged<Stream*, Filter*, Check, Ret> StreamEncoderFn = (delegate* unmanaged<Stream*, Filter*, Check, Ret>)Export("lzma_stream_encoder");
     private static readonly delegate* unmanaged<Stream*, Mt*, Ret> StreamEncoderMtFn = (delegate* unmanaged<Stream*, Mt*, Ret>)Export("lzma_stream_encoder_mt");
+    private static readonly delegate* unmanaged<Stream*, OptionsLzma*, Ret> AloneEncoderFn = (delegate* unmanaged<Stream*, OptionsLzma*, Ret>)Export("lzma_alone_encoder");
+    private static readonly delegate* unmanaged<Stream*, ulong, Ret> AloneDecoderFn = (delegate* unmanaged<Stream*, ulong, Ret>)Export("lzma_alone_decoder");
     private static readonly delegate* unmanaged<Stream*, Action, Ret> CodeFn = (delegate* unmanaged<Stream*, Action, Ret>)Export("lzma_code");
     private static readonly delegate* unmanaged<Stream*, void> EndFn = (delegate* unmanaged<Stream*, void>)Export("lzma_end");
 
@@ -275,6 +278,39 @@ internal static unsafe class NativeLzma
         return ret == Ret.Ok ? output.AsSpan(0, (int)written).ToArray() : throw new InvalidOperationException($"lzma_raw_buffer_encode: {ret}");
     }
 
+
+    /// <summary>
+    /// Raw LZMA1 as <c>lzma_raw_buffer_encode</c> writes it with <c>LZMA_FILTER_LZMA1EXT</c>: ended by the
+    /// end of payload marker when <paramref name="endMarker"/>, otherwise by nothing (its size known elsewhere).
+    /// </summary>
+    public static byte[] RawLzma1Encode(ReadOnlySpan<byte> data, OptionsLzma options, bool endMarker)
+    {
+        options.ExtFlags = endMarker ? 1u : 0u;
+        byte[] output = new byte[data.Length + (data.Length / 4) + 4096];
+        Filter* chain = stackalloc Filter[2];
+        chain[0] = new Filter { Id = FilterId.Lzma1Ext, Options = &options };
+        chain[1] = new Filter { Id = FilterId.End };
+        nuint written = 0;
+        Ret ret;
+        byte dummy = 0;
+        fixed (byte* src = data)
+        fixed (byte* dst = output)
+        {
+            ret = RawBufferEncodeFn(chain, 0, src == null ? &dummy : src, (nuint)data.Length, dst, &written, (nuint)output.Length);
+        }
+
+        return ret == Ret.Ok ? output.AsSpan(0, (int)written).ToArray() : throw new InvalidOperationException($"lzma_raw_buffer_encode: {ret}");
+    }
+
+    /// <summary>A <c>.lzma</c> header: the properties of <paramref name="options"/>, <paramref name="dictionary"/>, <paramref name="size"/>.</summary>
+    public static byte[] AloneHeader(OptionsLzma options, uint dictionary, ulong size)
+    {
+        byte[] header = new byte[13];
+        header[0] = (byte)((((options.Pb * 5) + options.Lp) * 9) + options.Lc);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(1), dictionary);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(5), size);
+        return header;
+    }
     /// <summary>
     /// <c>lzma_raw_buffer_decode</c> of raw LZMA2 with a dictionary of <paramref name="dictionarySize"/>
     /// bytes, after the filters <paramref name="before"/> it, if any, into <paramref name="destination"/>:
@@ -393,54 +429,143 @@ internal static unsafe class NativeLzma
 
         try
         {
-            var output = new MemoryStream();
-            byte[] buffer = new byte[1 << 16];
-            byte dummy = 0;
-            fixed (byte* src = data)
-            fixed (byte* dst = buffer)
-            {
-                byte* next = src == null ? &dummy : src;
-                int position = 0;
-                int step = 0;
-                while (true)
-                {
-                    bool last = step >= steps.Length;
-                    int length = last ? data.Length - position : Math.Min(steps[step], data.Length - position);
-                    Action action = last ? Action.Finish : between;
-                    stream.NextIn = next + position;
-                    stream.AvailIn = (nuint)length;
-                    position += length;
-                    step++;
-                    do
-                    {
-                        stream.NextOut = dst;
-                        stream.AvailOut = (nuint)buffer.Length;
-                        ret = CodeFn(&stream, action);
-                        output.Write(buffer, 0, buffer.Length - (int)stream.AvailOut);
-
-                        // A piece that brings nothing new makes no progress, which lzma_code reports.
-                        if (ret == Ret.BufError && action == Action.Run)
-                        {
-                            break;
-                        }
-
-                        if (ret != Ret.Ok && ret != Ret.StreamEnd)
-                        {
-                            throw new InvalidOperationException($"lzma_code: {ret}");
-                        }
-                    }
-                    while (stream.AvailIn > 0 || stream.AvailOut == 0 || (action != Action.Run && ret != Ret.StreamEnd));
-
-                    if (last)
-                    {
-                        return output.ToArray();
-                    }
-                }
-            }
+            return Drive(&stream, data, steps, between);
         }
         finally
         {
             EndFn(&stream);
+        }
+    }
+
+    /// <summary>
+    /// A <c>.lzma</c> file as <c>lzma_alone_encoder</c> writes it with <paramref name="options"/>, the input
+    /// given in pieces of the lengths <paramref name="steps"/> lists, then the rest with <see cref="Action.Finish"/>.
+    /// </summary>
+    public static byte[] AloneEncode(ReadOnlySpan<byte> data, OptionsLzma options, ReadOnlySpan<int> steps = default)
+    {
+        Stream stream = default;
+        Ret ret = AloneEncoderFn(&stream, &options);
+        if (ret != Ret.Ok)
+        {
+            throw new InvalidOperationException($"lzma_alone_encoder: {ret}");
+        }
+
+        try
+        {
+            return Drive(&stream, data, steps, Action.Run);
+        }
+        finally
+        {
+            EndFn(&stream);
+        }
+    }
+
+    /// <summary>
+    /// <c>lzma_alone_decoder</c> with <paramref name="memlimit"/>, given the whole file with
+    /// <see cref="Action.Finish"/> and up to <paramref name="room"/> bytes of output: its verdict, the
+    /// content, and the input it left (data after the stream's end, which the xz program refuses).
+    /// </summary>
+    public static Ret AloneDecode(ReadOnlySpan<byte> file, out byte[] content, out int leftover, ulong memlimit = ulong.MaxValue, int room = int.MaxValue)
+    {
+        Stream stream = default;
+        Ret ret = AloneDecoderFn(&stream, memlimit);
+        if (ret != Ret.Ok)
+        {
+            throw new InvalidOperationException($"lzma_alone_decoder: {ret}");
+        }
+
+        try
+        {
+            return DecodeWhole(&stream, file, out content, out leftover, room);
+        }
+        finally
+        {
+            EndFn(&stream);
+        }
+    }
+
+    /// <summary>
+    /// A decoder given the whole input with <see cref="Action.Finish"/>, its output taken in pieces up to
+    /// <paramref name="room"/> bytes in all: its last verdict, the content, the input it left.
+    /// </summary>
+    private static Ret DecodeWhole(Stream* stream, ReadOnlySpan<byte> input, out byte[] content, out int leftover, int room)
+    {
+        var output = new MemoryStream();
+        byte[] buffer = new byte[1 << 16];
+        Ret ret;
+        byte dummy = 0;
+        fixed (byte* src = input)
+        fixed (byte* dst = buffer)
+        {
+            stream->NextIn = src == null ? &dummy : src;
+            stream->AvailIn = (nuint)input.Length;
+            do
+            {
+                int piece = (int)Math.Min(buffer.Length, room - output.Length);
+                stream->NextOut = dst;
+                stream->AvailOut = (nuint)piece;
+                ret = CodeFn(stream, Action.Finish);
+                output.Write(buffer, 0, piece - (int)stream->AvailOut);
+            }
+            while (ret == Ret.Ok && output.Length < room);
+
+            leftover = (int)stream->AvailIn;
+        }
+
+        content = output.ToArray();
+        return ret;
+    }
+
+    /// <summary>
+    /// An encoder given <paramref name="data"/> in pieces of the lengths <paramref name="steps"/> lists (the
+    /// rest at once after them), each followed by <paramref name="between"/>, then <see cref="Action.Finish"/>.
+    /// </summary>
+    private static byte[] Drive(Stream* stream, ReadOnlySpan<byte> data, ReadOnlySpan<int> steps, Action between)
+    {
+        var output = new MemoryStream();
+        byte[] buffer = new byte[1 << 16];
+        byte dummy = 0;
+        Ret ret;
+        fixed (byte* src = data)
+        fixed (byte* dst = buffer)
+        {
+            byte* next = src == null ? &dummy : src;
+            int position = 0;
+            int step = 0;
+            while (true)
+            {
+                bool last = step >= steps.Length;
+                int length = last ? data.Length - position : Math.Min(steps[step], data.Length - position);
+                Action action = last ? Action.Finish : between;
+                stream->NextIn = next + position;
+                stream->AvailIn = (nuint)length;
+                position += length;
+                step++;
+                do
+                {
+                    stream->NextOut = dst;
+                    stream->AvailOut = (nuint)buffer.Length;
+                    ret = CodeFn(stream, action);
+                    output.Write(buffer, 0, buffer.Length - (int)stream->AvailOut);
+
+                    // A piece that brings nothing new makes no progress, which lzma_code reports.
+                    if (ret == Ret.BufError && action == Action.Run)
+                    {
+                        break;
+                    }
+
+                    if (ret != Ret.Ok && ret != Ret.StreamEnd)
+                    {
+                        throw new InvalidOperationException($"lzma_code: {ret}");
+                    }
+                }
+                while (stream->AvailIn > 0 || stream->AvailOut == 0 || (action != Action.Run && ret != Ret.StreamEnd));
+
+                if (last)
+                {
+                    return output.ToArray();
+                }
+            }
         }
     }
 

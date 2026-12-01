@@ -38,7 +38,7 @@ internal enum Lzma2Status
 /// </remarks>
 internal sealed unsafe class Lzma2Decoder
 {
-    private readonly LzmaDecoder _lzma = new();
+    private readonly LzmaSymbolDecoder _lzma = new();
     private bool _needDictionaryReset;
     private bool _needProperties;
 
@@ -157,7 +157,7 @@ internal sealed unsafe class Lzma2Decoder
     /// <summary>A size of 16 bits, less one, big-endian: a stored chunk's, an LZMA chunk's compressed size.</summary>
     public static int Size16(byte high, byte low) => ((high << 8) | low) + 1;
 
-    /// <inheritdoc cref="LzmaDecoder.DecodeChunk"/>
+    /// <inheritdoc cref="LzmaSymbolDecoder.DecodeChunk"/>
     public LzmaStatus DecodeChunk(
         byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd) =>
         _lzma.DecodeChunk(input, inputEnd, out consumed, sinceReset, dictionarySize, ref position, chunkEnd, outputEnd);

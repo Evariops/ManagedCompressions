@@ -1,7 +1,7 @@
 namespace ManagedCompressions.Xz;
 
 /// <summary>
-/// Why an <see cref="XzDecompressor"/> refused its input: the check that failed, which
+/// Why an <see cref="XzDecompressor"/>, or a <c>.lzma</c> decoder, refused its input: the check that failed, which
 /// <see cref="XzDecompressor.LastError"/> reports after a call that did not return
 /// <see cref="System.Buffers.OperationStatus.Done"/>. The status says what to do next; this says why.
 /// Each value notes the <c>lzma_ret</c> liblzma returns for the same input. New checks may add values.
@@ -115,4 +115,18 @@ public enum XzError
     /// allows an <see cref="XzDecoder"/>: liblzma's <c>LZMA_MEMLIMIT_ERROR</c>.
     /// </summary>
     DictionaryTooLarge,
+
+    // ---- .lzma files
+
+    /// <summary>
+    /// The source does not start as a <c>.lzma</c> file: its properties byte is over 224, or sets
+    /// <c>lc + lp</c> over 4 (<c>LZMA_FORMAT_ERROR</c>).
+    /// </summary>
+    NotLzma,
+
+    /// <summary>
+    /// Data follows the end of the <c>.lzma</c> file, which the <c>xz</c> program refuses; liblzma's
+    /// <c>lzma_alone_decoder</c> leaves it unread.
+    /// </summary>
+    TrailingData,
 }

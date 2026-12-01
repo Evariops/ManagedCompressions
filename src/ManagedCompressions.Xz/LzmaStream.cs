@@ -1,0 +1,469 @@
+using System;
+using System.Buffers;
+using System.IO;
+using System.IO.Compression;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace ManagedCompressions.Xz;
+
+/// <summary>
+/// A <see cref="Stream"/> that compresses into, or decompresses from, another one in the <c>.lzma</c>
+/// format (LZMA_Alone): compression through an <see cref="LzmaEncoder"/>, the bytes of liblzma's
+/// <c>lzma_alone_encoder</c>; decompression through an <see cref="LzmaDecoder"/>, as the <c>xz</c>
+/// program reads a <c>.lzma</c> file.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Compressing, the stream writes one <c>.lzma</c> file, which disposing ends (<c>LZMA_FINISH</c>),
+/// even when nothing was written. The format has no flush: <see cref="Flush()"/> flushes the underlying
+/// stream with what the encoder has handed out. <see cref="CompressionLevel.Fastest"/> and
+/// <see cref="CompressionLevel.NoCompression"/> are preset 0, <see cref="CompressionLevel.Optimal"/>
+/// preset 6 and <see cref="CompressionLevel.SmallestSize"/> preset 9, as <see cref="XzStream"/>'s.
+/// </para>
+/// <para>
+/// Decompressing, a read returns as soon as it has content, rather than wait for more of the
+/// underlying stream. The underlying stream must end with the file: anywhere else, or with data after
+/// it, the read throws <see cref="InvalidDataException"/>, as for any data that is not <c>.lzma</c>.
+/// </para>
+/// <para>
+/// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
+/// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
+/// <see cref="InvalidOperationException"/>.
+/// </para>
+/// </remarks>
+public sealed class LzmaStream : Stream
+{
+    /// <summary>The input read from the underlying stream at a time.</summary>
+    private const int InputSize = (64 * 1024) + 64;
+
+    /// <summary>The output handed to the underlying stream at a time.</summary>
+    private const int OutputSize = 64 * 1024;
+
+    private readonly LzmaDecoder? _decoder;
+    private readonly LzmaEncoder? _encoder;
+    private readonly bool _leaveOpen;
+    private Stream? _stream;
+    private byte[]? _buffer;
+    private int _inputStart;
+    private int _inputEnd;
+    private bool _ended;
+
+    /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
+    private int _asyncOperation;
+
+    /// <summary>
+    /// Compresses into <paramref name="stream"/> at preset 6, or decompresses from it; the
+    /// stream disposes of <paramref name="stream"/> with itself.
+    /// </summary>
+    /// <param name="stream">Where the compressed data goes, or comes from.</param>
+    /// <param name="mode">Whether the stream compresses or decompresses.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written, or read, as the mode needs.</exception>
+    public LzmaStream(Stream stream, CompressionMode mode)
+        : this(stream, mode, leaveOpen: false)
+    {
+    }
+
+    /// <summary>Compresses into <paramref name="stream"/> at preset 6, or decompresses from it.</summary>
+    /// <param name="stream">Where the compressed data goes, or comes from.</param>
+    /// <param name="mode">Whether the stream compresses or decompresses.</param>
+    /// <param name="leaveOpen">Whether <paramref name="stream"/> stays open once this stream is disposed of.</param>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written, or read, as the mode needs.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> is not a compression mode.</exception>
+    public LzmaStream(Stream stream, CompressionMode mode, bool leaveOpen)
+        : this(stream, mode switch
+        {
+            CompressionMode.Decompress => new LzmaDecoder(),
+            CompressionMode.Compress => null,
+            _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a compression mode."),
+        }, mode == CompressionMode.Compress ? new LzmaEncoder() : null, leaveOpen)
+    {
+    }
+
+    /// <summary>Compresses into <paramref name="stream"/> at <paramref name="level"/>.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> is not a level.</exception>
+    public LzmaStream(Stream stream, CompressionLevel level, bool leaveOpen = false)
+        : this(stream, null, new LzmaEncoder(Preset(level)), leaveOpen)
+    {
+    }
+
+    /// <summary>Compresses into <paramref name="stream"/> with <paramref name="options"/>.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written, or the options are invalid.</exception>
+    public LzmaStream(Stream stream, LzmaOptions options, bool leaveOpen = false)
+        : this(stream, null, new LzmaEncoder(options ?? throw new ArgumentNullException(nameof(options))), leaveOpen)
+    {
+    }
+
+    /// <summary>
+    /// Compresses into <paramref name="stream"/> with <paramref name="encoder"/>, which the stream resets
+    /// and then uses, and which must not serve anything else meanwhile.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="encoder"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
+    public LzmaStream(Stream stream, LzmaEncoder encoder, bool leaveOpen = false)
+        : this(stream, null, encoder ?? throw new ArgumentNullException(nameof(encoder)), leaveOpen)
+    {
+    }
+
+    /// <summary>Decompresses from <paramref name="stream"/> with <paramref name="options"/>.</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
+    public LzmaStream(Stream stream, XzDecompressionOptions options, bool leaveOpen = false)
+        : this(stream, new LzmaDecoder(options ?? throw new ArgumentNullException(nameof(options))), null, leaveOpen)
+    {
+    }
+
+    /// <summary>
+    /// Decompresses from <paramref name="stream"/> with <paramref name="decoder"/>, which the stream
+    /// resets and then uses, and which must not serve anything else meanwhile.
+    /// </summary>
+    /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="decoder"/> is null.</exception>
+    /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
+    public LzmaStream(Stream stream, LzmaDecoder decoder, bool leaveOpen = false)
+        : this(stream, decoder ?? throw new ArgumentNullException(nameof(decoder)), null, leaveOpen)
+    {
+    }
+
+    private LzmaStream(Stream stream, LzmaDecoder? decoder, LzmaEncoder? encoder, bool leaveOpen)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        if (decoder is not null && !stream.CanRead)
+        {
+            throw new ArgumentException("The stream cannot be read.", nameof(stream));
+        }
+
+        if (encoder is not null && !stream.CanWrite)
+        {
+            throw new ArgumentException("The stream cannot be written.", nameof(stream));
+        }
+
+        _stream = stream;
+        _decoder = decoder;
+        _encoder = encoder;
+        _decoder?.Reset();
+        _encoder?.Reset();
+        _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>The underlying stream.</summary>
+    /// <exception cref="ObjectDisposedException">The stream is disposed of.</exception>
+    public Stream BaseStream => _stream ?? throw new ObjectDisposedException(nameof(LzmaStream));
+
+    /// <inheritdoc/>
+    public override bool CanRead => _stream is not null && _decoder is not null;
+
+    /// <inheritdoc/>
+    public override bool CanWrite => _stream is not null && _encoder is not null;
+
+    /// <inheritdoc/>
+    public override bool CanSeek => false;
+
+    /// <inheritdoc/>
+    public override long Length => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override long Position
+    {
+        get => throw new NotSupportedException();
+        set => throw new NotSupportedException();
+    }
+
+    /// <inheritdoc/>
+    public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override void SetLength(long value) => throw new NotSupportedException();
+
+    /// <inheritdoc/>
+    public override int Read(byte[] buffer, int offset, int count)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return Read(buffer.AsSpan(offset, count));
+    }
+
+    /// <inheritdoc/>
+    /// <exception cref="InvalidDataException">The data is not valid <c>.lzma</c>, ends inside the file, or goes on after it.</exception>
+    public override int Read(Span<byte> buffer)
+    {
+        EnsureNoAsync();
+        Stream stream = EnsureOpen();
+        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        if (buffer.IsEmpty)
+        {
+            return 0;
+        }
+
+        while (true)
+        {
+            if (_inputStart == _inputEnd && !_ended)
+            {
+                _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                Filled(stream.Read(_buffer, 0, InputSize));
+            }
+
+            if (Decode(decoder, buffer, out int written))
+            {
+                return written;
+            }
+        }
+    }
+
+    /// <inheritdoc/>
+    public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <inheritdoc/>
+    /// <exception cref="InvalidDataException">The data is not valid <c>.lzma</c>, ends inside the file, or goes on after it.</exception>
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Stream stream = EnsureOpen();
+        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        BeginAsync();
+        try
+        {
+            if (buffer.IsEmpty)
+            {
+                return 0;
+            }
+
+            while (true)
+            {
+                if (_inputStart == _inputEnd && !_ended)
+                {
+                    _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                    Filled(await stream.ReadAsync(_buffer.AsMemory(0, InputSize), cancellationToken).ConfigureAwait(false));
+                }
+
+                if (Decode(decoder, buffer.Span, out int written))
+                {
+                    return written;
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _asyncOperation, 0);
+        }
+    }
+
+    /// <inheritdoc/>
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        Write(buffer.AsSpan(offset, count));
+    }
+
+    /// <inheritdoc/>
+    public override void Write(ReadOnlySpan<byte> buffer)
+    {
+        EnsureNoAsync();
+        Stream stream = EnsureOpen();
+        LzmaEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
+        _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+        while (!buffer.IsEmpty)
+        {
+            encoder.Compress(buffer, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
+            buffer = buffer[consumed..];
+            stream.Write(_buffer, 0, written);
+        }
+    }
+
+    /// <inheritdoc/>
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+    {
+        ValidateBufferArguments(buffer, offset, count);
+        return WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    /// <inheritdoc/>
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Stream stream = EnsureOpen();
+        LzmaEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
+        BeginAsync();
+        try
+        {
+            _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            while (!buffer.IsEmpty)
+            {
+                encoder.Compress(buffer.Span, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
+                buffer = buffer[consumed..];
+                await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _asyncOperation, 0);
+        }
+    }
+
+    /// <summary>
+    /// Flushes the underlying stream with what the encoder has handed out: <c>.lzma</c> has no flush, and
+    /// the encoder holds the last bytes it has taken until more come or the file ends.
+    /// </summary>
+    public override void Flush()
+    {
+        EnsureNoAsync();
+        if (_encoder is not null)
+        {
+            _stream?.Flush();
+        }
+    }
+
+    /// <inheritdoc cref="Flush()"/>
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+    {
+        if (_encoder is null || _stream is null)
+        {
+            return;
+        }
+
+        BeginAsync();
+        try
+        {
+            await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Volatile.Write(ref _asyncOperation, 0);
+        }
+    }
+
+    /// <inheritdoc/>
+    protected override void Dispose(bool disposing)
+    {
+        try
+        {
+            if (disposing && _stream is not null)
+            {
+                if (_encoder is not null)
+                {
+                    // The file's end: the last symbols, the end of payload marker.
+                    _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                    OperationStatus status;
+                    do
+                    {
+                        status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
+                        _stream.Write(_buffer, 0, written);
+                    }
+                    while (status == OperationStatus.DestinationTooSmall);
+                }
+
+                if (!_leaveOpen)
+                {
+                    _stream.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            _stream = null;
+            if (_buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(_buffer);
+                _buffer = null;
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    /// <inheritdoc/>
+    public override async ValueTask DisposeAsync()
+    {
+        if (_stream is not null)
+        {
+            if (_encoder is not null)
+            {
+                _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                OperationStatus status;
+                do
+                {
+                    status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
+                    await _stream.WriteAsync(_buffer.AsMemory(0, written)).ConfigureAwait(false);
+                }
+                while (status == OperationStatus.DestinationTooSmall);
+            }
+
+            if (!_leaveOpen)
+            {
+                await _stream.DisposeAsync().ConfigureAwait(false);
+            }
+
+            _stream = null;
+        }
+
+        Dispose(false);
+        GC.SuppressFinalize(this);
+    }
+
+    private static int Preset(CompressionLevel level) => level switch
+    {
+        CompressionLevel.Optimal => 6,
+        CompressionLevel.Fastest or CompressionLevel.NoCompression => 0,
+        CompressionLevel.SmallestSize => 9,
+        _ => throw new ArgumentOutOfRangeException(nameof(level), level, "Not a compression level."),
+    };
+
+    private void Filled(int read)
+    {
+        _inputStart = 0;
+        _inputEnd = read;
+        _ended = read == 0;
+    }
+
+    /// <summary>Decodes what input there is into <paramref name="buffer"/>: whether the read is over, with what it wrote.</summary>
+    private bool Decode(LzmaDecoder decoder, Span<byte> buffer, out int written)
+    {
+        OperationStatus status = decoder.Decompress(_buffer.AsSpan(_inputStart, _inputEnd - _inputStart), buffer, out int consumed, out written);
+        _inputStart += consumed;
+        if (status == OperationStatus.InvalidData)
+        {
+            throw new InvalidDataException($"The data is not valid .lzma: {decoder.LastError}.");
+        }
+
+        if (written > 0)
+        {
+            return true;
+        }
+
+        if (_inputStart < _inputEnd || !_ended)
+        {
+            return false;
+        }
+
+        // The end of the underlying stream: the file's, or a verdict.
+        XzError error = decoder.EndOfInput();
+        return error == XzError.None
+            ? true
+            : throw new InvalidDataException(error == XzError.Truncated
+                ? "The .lzma data ends inside the file."
+                : $"The data is not valid .lzma: {error}.");
+    }
+
+    private Stream EnsureOpen() => _stream ?? throw new ObjectDisposedException(nameof(LzmaStream));
+
+    private void BeginAsync()
+    {
+        if (Interlocked.Exchange(ref _asyncOperation, 1) != 0)
+        {
+            throw new InvalidOperationException("Another operation is in progress on the stream.");
+        }
+    }
+
+    private void EnsureNoAsync()
+    {
+        if (Volatile.Read(ref _asyncOperation) != 0)
+        {
+            throw new InvalidOperationException("Another operation is in progress on the stream.");
+        }
+    }
+}
