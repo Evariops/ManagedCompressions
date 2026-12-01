@@ -21,6 +21,12 @@ public sealed unsafe class Lz4FrameCompressor
     private readonly Lz4FrameWriter _writer = new();
     private byte[] _buffer = [];
 
+    /// <summary>The content checksum on a thread of the pool (<see cref="Lz4FrameCompressionOptions.MaxDegreeOfParallelism"/>); made by the first frame that uses it.</summary>
+    private ParallelContentHash? _parallelHash;
+
+    /// <summary>The least content whose checksum goes to another thread: below, handing the work over costs more than the hash.</summary>
+    private const int ParallelHashMin = 4 << 20;
+
     /// <summary>Creates a compressor at <paramref name="level"/>, lz4frame's other preferences at their defaults.</summary>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
     public Lz4FrameCompressor(int level = 0)
@@ -74,7 +80,27 @@ public sealed unsafe class Lz4FrameCompressor
             p += _writer.Begin(p, o.Level, blockSize, independent, o.BlockChecksum, o.ContentChecksum, autoFlush: true, o.FavorDecompressionSpeed, o.WriteContentSize ? (ulong)source.Length : 0, o.DictionaryId, _dictionary);
             if (!source.IsEmpty)
             {
-                p += _writer.Update(p, src, source.Length, stableSrc: true);
+                int degree = o.MaxDegreeOfParallelism > 0 ? o.MaxDegreeOfParallelism : Environment.ProcessorCount;
+                bool parallelHash = o.ContentChecksum && degree > 1 && source.Length >= ParallelHashMin;
+                if (parallelHash)
+                {
+                    // The whole content hashed on another thread while its blocks compress here.
+                    ParallelContentHash helper = _parallelHash ??= new ParallelContentHash();
+                    helper.Start(_writer.ContentHash, src);
+                    helper.Publish(source.Length);
+                }
+
+                try
+                {
+                    p += _writer.Update(p, src, source.Length, stableSrc: true, hashContent: !parallelHash);
+                }
+                finally
+                {
+                    if (parallelHash)
+                    {
+                        _parallelHash!.Complete();
+                    }
+                }
             }
 
             p += _writer.End(p);

@@ -24,4 +24,14 @@ public sealed class Lz4FrameDecompressionOptions
     /// zero. Off by default.
     /// </summary>
     public bool LegacyFrames { get; set; }
+
+    /// <summary>
+    /// The most threads a call of <see cref="Lz4FrameDecoder.Decompress"/> uses: 1 by default, the
+    /// calling thread alone; 0 or less for <see cref="Environment.ProcessorCount"/>. Above 1, the
+    /// checksum of a frame's content is computed on a thread of the pool while the blocks decode, in
+    /// calls that decode at least 4 MiB straight into their destination: the checksum costs as much as
+    /// the decoding, and moves off the decoding thread. The call waits for it before it returns, and the
+    /// calling thread hashes what no thread of the pool has taken up.
+    /// </summary>
+    public int MaxDegreeOfParallelism { get; set; } = 1;
 }
