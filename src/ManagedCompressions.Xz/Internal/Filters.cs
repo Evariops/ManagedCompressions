@@ -186,13 +186,16 @@ internal struct BranchFilter
         int i = 0;
         while (i <= limit)
         {
-            uint b = buffer[i];
-            if (b != 0xE8 && b != 0xE9)
+            // The next call or jump opcode, searched for many bytes at a time: the bytes before it change
+            // nothing, of the buffer or of the state.
+            int found = buffer[i..(limit + 1)].IndexOfAny((byte)0xE8, (byte)0xE9);
+            if (found < 0)
             {
-                i++;
-                continue;
+                i = limit + 1;
+                break;
             }
 
+            i += found;
             uint offset = position + (uint)i - prevPos;
             prevPos = position + (uint)i;
             if (offset > 5)
@@ -208,7 +211,7 @@ internal struct BranchFilter
                 }
             }
 
-            b = buffer[i + 4];
+            uint b = buffer[i + 4];
             if (Test86MSByte(b) && (prevMask >> 1) <= 4 && (prevMask >> 1) != 3)
             {
                 uint src = (b << 24) | ((uint)buffer[i + 3] << 16) | ((uint)buffer[i + 2] << 8) | buffer[i + 1];
