@@ -111,6 +111,28 @@ public sealed class XzCompressorTests
         Assert.Throws<ArgumentException>(() => new XzCompressor(new XzCompressionOptions { Lzma2 = new LzmaOptions { LiteralContextBits = 4, LiteralPositionBits = 1 } }));
     }
 
+    /// <summary>
+    /// Small contents one after the other from one compressor, which starts each past the positions the
+    /// last one left in its hash tables rather than clear them, until it clears them, past half their range:
+    /// liblzma's bytes every time.
+    /// </summary>
+    [Fact]
+    public void ManySmallContentsWriteLiblzmasFiles()
+    {
+        var random = new Random(29);
+        var compressor = new XzCompressor(6);
+        byte[] output = new byte[XzCompressor.GetMaxCompressedLength(5_000)];
+        for (int round = 0; round < 300; round++)
+        {
+            byte[] data = Shapes.Make(random, random.Next(5_000), random.Next(Shapes.Count));
+            Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out int written));
+            if (round % 23 == 0 || round > 250)
+            {
+                Lzma2EncoderTests.AssertSame(StreamEncode(data, Preset(6), Check.Crc64), output.AsSpan(0, written).ToArray(), $"round {round}");
+            }
+        }
+    }
+
     [Fact]
     public void AWarmCompressorAllocatesNothing()
     {

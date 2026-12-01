@@ -153,21 +153,29 @@ internal sealed unsafe class LzWindow
             _buffer = GC.AllocateUninitializedArray<byte>((int)(size + CompareExtra), pinned: true);
         }
 
+        // The hash tables keep the last stream's positions. Rather than clear them, the positions start
+        // past them by the cyclic size: every old one is then as far as an empty one, a zero, is from
+        // the first position, the cyclic size, and is passed over as it is. Normalizing (MovePos) only
+        // ever zeroes positions that far. The tables are cleared once the positions near half their range.
+        long next = (long)ReadPos + Offset + CyclicSize;
+        if (_hash.Length < HashCount)
+        {
+            _hash = GC.AllocateArray<uint>((int)HashCount, pinned: true);
+            next = CyclicSize;
+        }
+        else if (next > uint.MaxValue / 2)
+        {
+            _hash.AsSpan(0, (int)HashCount).Clear();
+            next = CyclicSize;
+        }
+
         Size = size;
-        Offset = CyclicSize;
+        Offset = (uint)next;
         ReadPos = 0;
         ReadAhead = 0;
         ReadLimit = 0;
         WritePos = 0;
         Pending = 0;
-        if (_hash.Length < HashCount)
-        {
-            _hash = GC.AllocateArray<uint>((int)HashCount, pinned: true);
-        }
-        else
-        {
-            _hash.AsSpan(0, (int)HashCount).Clear();
-        }
 
         if (_son.Length < SonsCount)
         {

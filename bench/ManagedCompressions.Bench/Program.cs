@@ -51,6 +51,7 @@ internal static class Program
         ["zstd"] = [1, 3, 5, 7, 9, 13, 16, 19],
         ["lz4"] = [1, 2, 3, 6, 9, 12],
         ["brotli"] = [1, 4, 5, 9, 11],
+        ["xz"] = [0, 1, 3, 6, 9],
     };
 
     private static readonly Dictionary<string, string[]> DefaultSets = new()
@@ -58,6 +59,7 @@ internal static class Program
         ["zstd"] = ["silesia", "silesia-64k", "github", "github-dict"],
         ["lz4"] = ["silesia", "silesia-64k", "github"],
         ["brotli"] = ["silesia", "silesia-64k", "github"],
+        ["xz"] = ["silesia", "silesia-64k", "github"],
     };
 
     public static int Main(string[] args)
