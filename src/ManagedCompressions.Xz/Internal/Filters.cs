@@ -71,6 +71,99 @@ internal struct BranchFilter
         return done;
     }
 
+    /// <summary>Converts the instructions of <paramref name="buffer"/> for compression; the bytes converted.</summary>
+    public int Encode(Span<byte> buffer)
+    {
+        int done = _id switch
+        {
+            FilterId.X86 => X86(buffer, _position, ref _prevMask, ref _prevPos, true),
+            FilterId.PowerPC => PowerPC(buffer, _position, true),
+            FilterId.IA64 => IA64(buffer, _position, true),
+            FilterId.Arm => Arm(buffer, _position, true),
+            FilterId.ArmThumb => ArmThumb(buffer, _position, true),
+            FilterId.Sparc => Sparc(buffer, _position, true),
+            FilterId.Arm64 => Arm64(buffer, _position, true),
+            _ => RiscVEncode(buffer, _position),
+        };
+        _position += (uint)done;
+        return done;
+    }
+
+    private static int RiscVEncode(Span<byte> buffer, uint position)
+    {
+        if (buffer.Length < 8)
+        {
+            return 0;
+        }
+
+        int size = buffer.Length - 8;
+        int i;
+        for (i = 0; i <= size; i += 2)
+        {
+            uint inst = buffer[i];
+            if (inst == 0xEF)
+            {
+                uint b1 = buffer[i + 1];
+                if ((b1 & 0x0D) != 0)
+                {
+                    continue;
+                }
+
+                uint b2 = buffer[i + 2];
+                uint b3 = buffer[i + 3];
+                uint pc = position + (uint)i;
+                uint addr = ((b1 & 0xF0) << 8) | ((b2 & 0x0F) << 16) | ((b2 & 0x10) << 7) | ((b2 & 0xE0) >> 4)
+                    | ((b3 & 0x7F) << 4) | ((b3 & 0x80) << 13);
+                addr += pc;
+                buffer[i + 1] = (byte)((b1 & 0x0F) | ((addr >> 13) & 0xF0));
+                buffer[i + 2] = (byte)(addr >> 9);
+                buffer[i + 3] = (byte)(addr >> 1);
+                i += 4 - 2;
+            }
+            else if ((inst & 0x7F) == 0x17)
+            {
+                inst |= (uint)buffer[i + 1] << 8;
+                inst |= (uint)buffer[i + 2] << 16;
+                inst |= (uint)buffer[i + 3] << 24;
+                if ((inst & 0xE80) != 0)
+                {
+                    uint inst2 = BinaryPrimitives.ReadUInt32LittleEndian(buffer[(i + 4)..]);
+                    if ((((inst << 8) ^ (inst2 - 3)) & 0xF8003) != 0)
+                    {
+                        i += 6 - 2;
+                        continue;
+                    }
+
+                    uint addr = inst & 0xFFFFF000;
+                    addr += (inst2 >> 20) - ((inst2 >> 19) & 0x1000);
+                    addr += position + (uint)i;
+                    inst = 0x17 | (2 << 7) | (inst2 << 12);
+                    BinaryPrimitives.WriteUInt32LittleEndian(buffer[i..], inst);
+                    BinaryPrimitives.WriteUInt32BigEndian(buffer[(i + 4)..], addr);
+                }
+                else
+                {
+                    uint fakeRs1 = inst >> 27;
+                    if ((uint)((inst - 0x3117) << 18) >= (fakeRs1 & 0x1D))
+                    {
+                        i += 4 - 2;
+                        continue;
+                    }
+
+                    uint fakeAddr = BinaryPrimitives.ReadUInt32LittleEndian(buffer[(i + 4)..]);
+                    uint fakeInst2 = (inst >> 12) | (fakeAddr << 20);
+                    inst = 0x17 | (fakeRs1 << 7) | (fakeAddr & 0xFFFFF000);
+                    BinaryPrimitives.WriteUInt32LittleEndian(buffer[i..], inst);
+                    BinaryPrimitives.WriteUInt32LittleEndian(buffer[(i + 4)..], fakeInst2);
+                }
+
+                i += 8 - 2;
+            }
+        }
+
+        return i;
+    }
+
     private static bool Test86MSByte(uint b) => b == 0 || b == 0xFF;
 
     private static ReadOnlySpan<byte> MaskToBitNumber => [0, 1, 2, 2, 3];
@@ -599,5 +692,18 @@ internal sealed class DeltaState
         }
 
         _position = position;
+    }
+}
+
+/// <summary>The delta filter at compression: each byte, less the one <c>distance</c> bytes before it.</summary>
+internal static class DeltaEncoder
+{
+    /// <summary>Encodes <paramref name="buffer"/> in place, from a history of zeros: <c>encode_in_place</c>.</summary>
+    public static void Encode(Span<byte> buffer, int distance)
+    {
+        for (int i = buffer.Length - 1; i >= distance; i--)
+        {
+            buffer[i] -= buffer[i - distance];
+        }
     }
 }

@@ -21,6 +21,10 @@ public sealed class XzCompressor
     private readonly Lzma2Encoder _encoder = new();
     private readonly LzmaEncoderOptions _options;
     private readonly int _check;
+    private readonly XzFilter[] _filters;
+
+    /// <summary>The content through the filters, when there are any: grown, never shrunk.</summary>
+    private byte[] _filtered = [];
 
     /// <summary>Creates a compressor at <paramref name="preset"/>, 0 to 9, with a CRC64 check.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="preset"/> is not 0 to 9.</exception>
@@ -32,7 +36,7 @@ public sealed class XzCompressor
 
     /// <summary>Creates a compressor with <paramref name="options"/>, which are read once, here.</summary>
     /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
-    /// <exception cref="ArgumentException">The LZMA2 options set <c>lc + lp</c> over 4.</exception>
+    /// <exception cref="ArgumentException">The LZMA2 options set <c>lc + lp</c> over 4, or more than three filters come before LZMA2.</exception>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
     public XzCompressor(XzCompressionOptions options)
     {
@@ -40,6 +44,11 @@ public sealed class XzCompressor
         LittleEndian.Require();
         _options = options.EncoderOptions();
         _check = (int)options.Check;
+        _filters = [.. options.Filters];
+        if (_filters.Length > 3 || Array.IndexOf(_filters, null) >= 0)
+        {
+            throw new ArgumentException("At most three filters, none of them null, come before LZMA2.", nameof(options));
+        }
     }
 
     /// <summary>
@@ -158,23 +167,48 @@ public sealed class XzCompressor
 
     /// <summary>
     /// The block, as <c>lzma_block_buffer_encode</c> writes it: its header sized for LZMA2's bound, the
-    /// LZMA2 data, or the content in stored chunks when that would not fit the bound, padding, check.
-    /// The block's bytes, or -1 when they do not fit.
+    /// data through the filters and LZMA2, or the content in stored chunks, LZMA2 alone in the header,
+    /// when that would not fit the bound; padding, check. The block's bytes, or -1 when they do not fit.
     /// </summary>
     private int EncodeBlock(ReadOnlySpan<byte> source, Span<byte> destination, int checkSize, out ulong unpadded)
     {
         unpadded = 0;
         long bound = Lzma2Bound(source.Length);
-        int headerSize = BlockHeaderSize((ulong)bound, (ulong)source.Length);
+        int headerSize = BlockHeaderSize((ulong)bound, (ulong)source.Length, _filters);
         int available = destination.Length - checkSize;
         if (available <= headerSize)
         {
             return -1;
         }
 
+        // The filters first, over a copy of the content, from the first to the last.
+        ReadOnlySpan<byte> input = source;
+        if (_filters.Length > 0)
+        {
+            if (_filtered.Length < source.Length)
+            {
+                _filtered = GC.AllocateUninitializedArray<byte>(source.Length);
+            }
+
+            Span<byte> filtered = _filtered.AsSpan(0, source.Length);
+            source.CopyTo(filtered);
+            foreach (XzFilter filter in _filters)
+            {
+                if (filter.Id == FilterId.Delta)
+                {
+                    DeltaEncoder.Encode(filtered, (int)filter.Value);
+                }
+                else
+                {
+                    new BranchFilter(filter.Id, filter.Value).Encode(filtered);
+                }
+            }
+
+            input = filtered;
+        }
+
         // The LZMA2 data, held to the bound: past it, stored chunks are written instead.
         int dataLimit = (int)Math.Min(bound, available - headerSize);
-        Span<byte> data = destination.Slice(headerSize, dataLimit);
         if (!_encoder.Start(_options, (uint)Math.Min((long)source.Length + 1, uint.MaxValue)))
         {
             throw new ArgumentException("The LZMA2 options are invalid.");
@@ -182,16 +216,19 @@ public sealed class XzCompressor
 
         int inPos = 0;
         int outPos = 0;
-        bool done = _encoder.Code(source, ref inPos, data, ref outPos, LzWindow.ActionFinish);
+        bool done = _encoder.Code(input, ref inPos, destination.Slice(headerSize, dataLimit), ref outPos, LzWindow.ActionFinish);
+        ReadOnlySpan<XzFilter> filters = _filters;
         byte properties = Lzma2Encoder.PropertiesByte(_options.DictSize);
         if (!done)
         {
+            headerSize = BlockHeaderSize((ulong)bound, (ulong)source.Length, []);
             if (bound > available - headerSize)
             {
                 return -1;
             }
 
-            outPos = WriteStored(source, data);
+            outPos = WriteStored(source, destination.Slice(headerSize, (int)bound));
+            filters = [];
             properties = 0;
         }
 
@@ -202,7 +239,7 @@ public sealed class XzCompressor
             return -1;
         }
 
-        WriteBlockHeader(destination[..headerSize], (ulong)compressed, (ulong)source.Length, properties);
+        WriteBlockHeader(destination[..headerSize], (ulong)compressed, (ulong)source.Length, filters, properties);
         int pos = headerSize + compressed;
         while ((compressed & 3) != 0)
         {
@@ -237,18 +274,41 @@ public sealed class XzCompressor
         return pos;
     }
 
-    /// <summary>A block header's size, both sizes in it and LZMA2 alone: <c>lzma_block_header_size</c>.</summary>
-    private static int BlockHeaderSize(ulong compressed, ulong uncompressed) =>
-        (1 + 1 + 4 + XzFormat.VliSize(compressed) + XzFormat.VliSize(uncompressed) + 3 + 3) & ~3;
+    /// <summary>A block header's size, both sizes in it, the filters, then LZMA2: <c>lzma_block_header_size</c>.</summary>
+    private static int BlockHeaderSize(ulong compressed, ulong uncompressed, ReadOnlySpan<XzFilter> filters)
+    {
+        int size = 1 + 1 + 4 + XzFormat.VliSize(compressed) + XzFormat.VliSize(uncompressed) + 3;
+        foreach (XzFilter filter in filters)
+        {
+            size += XzFormat.VliSize(filter.Id) + XzFormat.VliSize((ulong)filter.PropertiesSize) + filter.PropertiesSize;
+        }
 
-    private static void WriteBlockHeader(Span<byte> header, ulong compressed, ulong uncompressed, byte properties)
+        return (size + 3) & ~3;
+    }
+
+    private static void WriteBlockHeader(Span<byte> header, ulong compressed, ulong uncompressed, ReadOnlySpan<XzFilter> filters, byte properties)
     {
         int size = header.Length - 4;
         header[0] = (byte)(size / 4);
-        header[1] = 0x40 | 0x80;
+        header[1] = (byte)(0x40 | 0x80 | filters.Length);
         int pos = 2;
         pos += WriteVli(header[pos..], compressed);
         pos += WriteVli(header[pos..], uncompressed);
+        foreach (XzFilter filter in filters)
+        {
+            pos += WriteVli(header[pos..], filter.Id);
+            pos += WriteVli(header[pos..], (ulong)filter.PropertiesSize);
+            if (filter.Id == FilterId.Delta)
+            {
+                header[pos++] = (byte)(filter.Value - 1);
+            }
+            else if (filter.Value != 0)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(header[pos..], filter.Value);
+                pos += 4;
+            }
+        }
+
         header[pos++] = (byte)FilterId.Lzma2;
         header[pos++] = 1;
         header[pos++] = properties;
