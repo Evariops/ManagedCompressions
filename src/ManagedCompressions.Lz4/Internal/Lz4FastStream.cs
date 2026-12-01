@@ -51,6 +51,9 @@ internal sealed unsafe class Lz4FastStream
     private readonly uint[] _tableArray = GC.AllocateArray<uint>(HashSizeU32, pinned: true);
     private readonly uint* _hashTable;
 
+    /// <summary>The one-shot loop's cold state, for <see cref="CompressFastReset"/>'s large blocks.</summary>
+    private readonly Lz4FastEncoder.Cold[] _cold = GC.AllocateArray<Lz4FastEncoder.Cold>(1, pinned: true);
+
     // LZ4_stream_t_internal.
     private uint _currentOffset;
     private TableKind _tableType;
@@ -181,7 +184,24 @@ internal sealed unsafe class Lz4FastStream
         }
 
         PrepareTable(srcSize, TableKind.ByU32);
-        return Generic<ByU32, NoDict, NoIssue>(src, dst, srcSize, notLimited ? CompressBound(srcSize) : dstCapacity, acceleration);
+        if ((uint)srcSize > MaxInputSize)
+        {
+            return 0;
+        }
+
+        // An input this large leaves the table cleared and numbered from zero: lz4 compresses it as a
+        // single block, so the one-shot compressor's tuned loop serves, on this table. The state after it
+        // is Validated's.
+        Debug.Assert(_tableType == TableKind.Cleared && _currentOffset == 0 && _dictSize == 0, "a cleared table");
+        _dictSize = (uint)srcSize;
+        _currentOffset = (uint)srcSize;
+        _tableType = TableKind.ByU32;
+        fixed (Lz4FastEncoder.Cold* cold = _cold)
+        {
+            int result = Lz4FastEncoder.CompressLarge(cold, _hashTable, src, srcSize, dst, notLimited ? CompressBound(srcSize) : dstCapacity, acceleration);
+            GC.KeepAlive(this);
+            return result;
+        }
     }
 
     /// <summary><c>LZ4_compress_fast_continue</c>.</summary>

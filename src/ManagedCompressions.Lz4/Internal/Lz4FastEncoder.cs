@@ -134,10 +134,25 @@ internal sealed unsafe class Lz4FastEncoder
     }
 
     /// <summary>
+    /// A block of at least 64 KiB plus 11 bytes on lz4's own 32-bit table of 4096 entries,
+    /// <paramref name="table"/>, cleared by the caller and numbered from zero: what lz4 computes for
+    /// such a block from a cleared table, as <see cref="Lz4FastStream"/> starts each independent block.
+    /// The caller keeps <paramref name="table"/> and <paramref name="cold"/> pinned and alive.
+    /// </summary>
+    internal static int CompressLarge(Cold* cold, uint* table, byte* source, int length, byte* destination, int capacity, int acceleration)
+    {
+        Debug.Assert(length >= Limit64K && (uint)length <= MaxInputSize, "a block for the 32-bit table");
+        Debug.Assert(new ReadOnlySpan<uint>(table, 1 << LargeHashLog).IndexOfAnyExcept(0u) < 0, "a cleared table");
+        return capacity < CompressBound(length)
+            ? Compress<Large32, Limited>(cold, table, 0, source, length, destination, capacity, acceleration)
+            : Compress<Large32, Unlimited>(cold, table, 0, source, length, destination, capacity, acceleration);
+    }
+
+    /// <summary>
     /// What the search loop does not touch, behind a pointer, in memory the JIT does not promote (stack
     /// allocated): in registers, these pushed the loop's own out.
     /// </summary>
-    private struct Cold
+    internal struct Cold
     {
         public byte* Anchor;
         public byte* Op;
