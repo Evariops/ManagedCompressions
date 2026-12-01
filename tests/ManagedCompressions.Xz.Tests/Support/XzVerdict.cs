@@ -13,6 +13,7 @@ internal static class XzVerdict
         XzError.None => NativeLzma.Ret.StreamEnd,
         XzError.Truncated or XzError.DestinationTooSmall => NativeLzma.Ret.BufError,
         XzError.NotXz => NativeLzma.Ret.FormatError,
+        XzError.DictionaryTooLarge => NativeLzma.Ret.MemlimitError,
         XzError.UnsupportedStreamFlags or XzError.UnsupportedBlockHeader or XzError.UnsupportedFilter
             or XzError.InvalidFilterProperties or XzError.InvalidFilterChain => NativeLzma.Ret.OptionsError,
         _ => NativeLzma.Ret.DataError,

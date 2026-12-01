@@ -39,12 +39,128 @@ internal enum Lzma2Status
 internal sealed unsafe class Lzma2Decoder
 {
     private readonly LzmaDecoder _lzma = new();
+    private bool _needDictionaryReset;
+    private bool _needProperties;
 
     /// <summary>
     /// The dictionary size liblzma's LZ decoder works with: at least 4 KiB, rounded up to a multiple of
     /// 16 (<c>lzma_lz_decoder_init</c>). A distance reaches at most this far back.
     /// </summary>
     public static nint RoundDictionarySize(uint size) => (nint)((Math.Max(size, 4096u) + 15L) & ~15L);
+
+    /// <summary>What a control byte starts.</summary>
+    public enum Chunk
+    {
+        /// <summary>Nothing: the end marker.</summary>
+        End,
+
+        /// <summary>Stored bytes, behind their size (2 bytes).</summary>
+        Stored,
+
+        /// <summary>LZMA data, behind its sizes (4 bytes).</summary>
+        Lzma,
+
+        /// <summary>LZMA data, behind its sizes and new properties (5 bytes).</summary>
+        LzmaWithProperties,
+
+        /// <summary>A control byte the state does not allow: the data is corrupt.</summary>
+        Corrupt,
+    }
+
+    /// <summary>Starts new data: the first chunk must reset the dictionary.</summary>
+    public void Reset()
+    {
+        _needDictionaryReset = true;
+        _needProperties = true;
+    }
+
+    /// <summary>
+    /// Reads a control byte, as liblzma's <c>SEQ_CONTROL</c> does: checks it against the resets the
+    /// data needs and applies a state reset. <paramref name="dictionaryReset"/> says whether it resets
+    /// the dictionary, which the caller does.
+    /// </summary>
+    public Chunk Control(uint control, out bool dictionaryReset)
+    {
+        dictionaryReset = false;
+        if (control == 0)
+        {
+            return Chunk.End;
+        }
+
+        if (control >= 0xE0 || control == 1)
+        {
+            _needProperties = true;
+            _needDictionaryReset = true;
+        }
+        else if (_needDictionaryReset)
+        {
+            return Chunk.Corrupt;
+        }
+
+        if (control >= 0x80)
+        {
+            if (control < 0xC0)
+            {
+                if (_needProperties)
+                {
+                    return Chunk.Corrupt;
+                }
+
+                if (control >= 0xA0)
+                {
+                    _lzma.ResetState();
+                }
+            }
+        }
+        else if (control > 2)
+        {
+            return Chunk.Corrupt;
+        }
+
+        if (_needDictionaryReset)
+        {
+            _needDictionaryReset = false;
+            dictionaryReset = true;
+        }
+
+        return control < 0x80 ? Chunk.Stored : control >= 0xC0 ? Chunk.LzmaWithProperties : Chunk.Lzma;
+    }
+
+    /// <summary>
+    /// Takes the properties an LZMA chunk brings, <c>(pb * 5 + lp) * 9 + lc</c> with <c>lc + lp</c> at
+    /// most 4 (<c>lzma_lzma_lclppb_decode</c>), and resets the state with them; false when they are invalid.
+    /// </summary>
+    public bool Properties(int properties)
+    {
+        if (properties > ((4 * 5) + 4) * 9 + 8)
+        {
+            return false;
+        }
+
+        int pb = properties / (9 * 5);
+        properties -= pb * 9 * 5;
+        int lp = properties / 9;
+        int lc = properties - (lp * 9);
+        if (lc + lp > 4)
+        {
+            return false;
+        }
+
+        _lzma.Reset(lc, lp, pb);
+        _needProperties = false;
+        return true;
+    }
+
+    /// <summary>An LZMA chunk's content size: bits 16-20 of it, less one, in the control byte, then the low 16 bits, big-endian.</summary>
+    public static int ContentSize(uint control, byte high, byte low) => (int)(((control & 0x1F) << 16) | ((uint)high << 8) | low) + 1;
+
+    /// <summary>A size of 16 bits, less one, big-endian: a stored chunk's, an LZMA chunk's compressed size.</summary>
+    public static int Size16(byte high, byte low) => ((high << 8) | low) + 1;
+
+    /// <inheritdoc cref="LzmaDecoder.DecodeChunk"/>
+    public LzmaStatus DecodeChunk(
+        byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd) =>
+        _lzma.DecodeChunk(input, inputEnd, out consumed, sinceReset, dictionarySize, ref position, chunkEnd, outputEnd);
 
     /// <summary>
     /// Decodes LZMA2 data from the start of <paramref name="source"/> into
@@ -57,8 +173,7 @@ internal sealed unsafe class Lzma2Decoder
     /// <param name="dictionarySize">The dictionary's size, as <see cref="RoundDictionarySize"/> rounds it.</param>
     public Lzma2Status Decode(ReadOnlySpan<byte> source, out int consumed, Span<byte> destination, ref int position, nint dictionarySize)
     {
-        bool needDictionaryReset = true;
-        bool needProperties = true;
+        Reset();
         int inPos = 0;
         int sourceLength = source.Length;
         Lzma2Status status;
@@ -78,50 +193,23 @@ internal sealed unsafe class Lzma2Decoder
                 }
 
                 uint control = src[inPos++];
-                if (control == 0)
+                Chunk chunk = Control(control, out bool dictionaryReset);
+                if (chunk == Chunk.End)
                 {
                     status = Lzma2Status.End;
                     break;
                 }
 
-                if (control >= 0xE0 || control == 1)
-                {
-                    needProperties = true;
-                    needDictionaryReset = true;
-                }
-                else if (needDictionaryReset)
+                if (chunk == Chunk.Corrupt)
                 {
                     status = Lzma2Status.Corrupt;
                     break;
                 }
 
-                if (control >= 0x80)
-                {
-                    if (control < 0xC0)
-                    {
-                        if (needProperties)
-                        {
-                            status = Lzma2Status.Corrupt;
-                            break;
-                        }
-
-                        if (control >= 0xA0)
-                        {
-                            _lzma.ResetState();
-                        }
-                    }
-                }
-                else if (control > 2)
-                {
-                    status = Lzma2Status.Corrupt;
-                    break;
-                }
-
-                if (needDictionaryReset)
+                if (dictionaryReset)
                 {
                     // liblzma returns to its caller to reset the dictionary, and stops there when
                     // its output is full.
-                    needDictionaryReset = false;
                     dictionary = pos;
                     if (pos == outputEnd)
                     {
@@ -130,16 +218,15 @@ internal sealed unsafe class Lzma2Decoder
                     }
                 }
 
-                if (control < 0x80)
+                if (chunk == Chunk.Stored)
                 {
-                    // Stored bytes: their size - 1, big-endian, then the bytes.
                     if (sourceLength - inPos < 2)
                     {
                         status = Lzma2Status.Truncated;
                         break;
                     }
 
-                    int size = ((src[inPos] << 8) | src[inPos + 1]) + 1;
+                    int size = Size16(src[inPos], src[inPos + 1]);
                     inPos += 2;
 
                     // As many as both ends allow, as liblzma copies them: what a container counts of
@@ -161,18 +248,16 @@ internal sealed unsafe class Lzma2Decoder
                     continue;
                 }
 
-                // An LZMA chunk: bits 16-20 of its content's size - 1 in the control byte, then the
-                // low 16 bits and its compressed size - 1, big-endian, then properties when it brings them.
-                int headerLeft = control >= 0xC0 ? 5 : 4;
+                int headerLength = chunk == Chunk.LzmaWithProperties ? 5 : 4;
                 if (sourceLength - inPos < 4)
                 {
                     status = Lzma2Status.Truncated;
                     break;
                 }
 
-                int contentSize = (int)(((control & 0x1F) << 16) | ((uint)src[inPos] << 8) | src[inPos + 1]) + 1;
-                int compressedSize = ((src[inPos + 2] << 8) | src[inPos + 3]) + 1;
-                if (headerLeft == 5)
+                int contentSize = ContentSize(control, src[inPos], src[inPos + 1]);
+                int compressedSize = Size16(src[inPos + 2], src[inPos + 3]);
+                if (headerLength == 5)
                 {
                     if (sourceLength - inPos < 5)
                     {
@@ -180,32 +265,17 @@ internal sealed unsafe class Lzma2Decoder
                         break;
                     }
 
-                    // lzma_lzma_lclppb_decode: (pb * 5 + lp) * 9 + lc, with lc + lp at most 4.
-                    int properties = src[inPos + 4];
-                    if (properties > ((4 * 5) + 4) * 9 + 8)
+                    if (!Properties(src[inPos + 4]))
                     {
                         status = Lzma2Status.Corrupt;
                         break;
                     }
-
-                    int pb = properties / (9 * 5);
-                    properties -= pb * 9 * 5;
-                    int lp = properties / 9;
-                    int lc = properties - (lp * 9);
-                    if (lc + lp > 4)
-                    {
-                        status = Lzma2Status.Corrupt;
-                        break;
-                    }
-
-                    _lzma.Reset(lc, lp, pb);
-                    needProperties = false;
                 }
 
-                inPos += headerLeft;
+                inPos += headerLength;
                 int inputEnd = (int)Math.Min(sourceLength, (long)inPos + compressedSize + 1);
-                LzmaStatus chunk = _lzma.DecodeChunk(
-                    src + inPos, src + inputEnd, out nint chunkConsumed, dictionary, dictionarySize, ref pos, pos + contentSize, outputEnd);
+                LzmaStatus lzma = _lzma.DecodeChunk(
+                    src + inPos, src + inputEnd, out nint chunkConsumed, pos - dictionary, dictionarySize, ref pos, pos + contentSize, outputEnd);
 
                 // Read past its compressed size, the chunk is corrupt, whatever else stopped it.
                 if (chunkConsumed > compressedSize)
@@ -216,7 +286,7 @@ internal sealed unsafe class Lzma2Decoder
                 }
 
                 inPos += (int)chunkConsumed;
-                if (chunk == LzmaStatus.Done)
+                if (lzma == LzmaStatus.Done)
                 {
                     if (chunkConsumed != compressedSize)
                     {
@@ -227,7 +297,7 @@ internal sealed unsafe class Lzma2Decoder
                     continue;
                 }
 
-                status = chunk switch
+                status = lzma switch
                 {
                     LzmaStatus.InputEnd => Lzma2Status.Truncated,
                     LzmaStatus.OutputFull => Lzma2Status.OutputFull,

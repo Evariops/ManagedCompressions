@@ -205,6 +205,13 @@ internal static class Program
             failures.Add("xz: the length its indexes declare");
         }
 
+        using (var xzStream = new XzStream(new MemoryStream(xz), CompressionMode.Decompress))
+        {
+            var streamed = new MemoryStream();
+            xzStream.CopyTo(streamed, 1000);
+            Expect(failures, "xz stream", [.. xzText, .. xzText.AsSpan(0, 4000)], streamed.ToArray());
+        }
+
         string where = $"{RuntimeInformation.ProcessArchitecture}, {RuntimeInformation.FrameworkDescription}";
         if (failures.Count > 0)
         {

@@ -441,3 +441,163 @@ internal static class DeltaFilter
         }
     }
 }
+
+/// <summary>
+/// The filters before LZMA2, undone as LZMA2's output arrives, as liblzma chains them: each branch
+/// filter holds back the last bytes it cannot convert yet, until more arrive or the block ends, and
+/// the delta filter keeps its 256 bytes of history.
+/// </summary>
+internal sealed class FilterPipeline
+{
+    /// <summary>The most LZMA2 output pushed at once.</summary>
+    public const int PieceSize = 1 << 16;
+
+    /// <summary>Room past a piece for the bytes a branch filter holds back: IA-64's bundles are 16 bytes.</summary>
+    private const int Room = PieceSize + 64;
+
+    private readonly byte[][] _buffers = [new byte[Room], new byte[Room], new byte[Room]];
+    private readonly int[] _carry = new int[3];
+    private readonly int[] _done = new int[3];
+    private readonly int[] _total = new int[3];
+    private readonly BranchFilter[] _branch = new BranchFilter[3];
+    private readonly ulong[] _ids = new ulong[3];
+    private readonly DeltaState[] _delta = [new(), new(), new()];
+    private int _count;
+
+    /// <summary>The output not taken yet, in the last stage's buffer.</summary>
+    private int _outStart;
+    private int _outEnd;
+    private byte[] _out = [];
+
+    /// <summary>The filters of <paramref name="block"/>, in the order they are undone: the one before LZMA2 first.</summary>
+    public void Start(in BlockHeader block)
+    {
+        _count = block.FilterCount - 1;
+        for (int s = 0; s < _count; s++)
+        {
+            int i = block.FilterCount - 2 - s;
+            _ids[s] = block.Ids[i];
+            _carry[s] = 0;
+            if (block.Ids[i] == FilterId.Delta)
+            {
+                _delta[s].Start((int)block.Values[i]);
+            }
+            else
+            {
+                _branch[s] = new BranchFilter(block.Ids[i], block.Values[i]);
+            }
+        }
+
+        _outStart = _outEnd = 0;
+        _heldLast = 0;
+    }
+
+    /// <summary>The output not taken yet.</summary>
+    public ReadOnlySpan<byte> Output => _out.AsSpan(_outStart, _outEnd - _outStart);
+
+    /// <summary>Takes <paramref name="count"/> bytes of the output.</summary>
+    public void Take(int count) => _outStart += count;
+
+    /// <summary>
+    /// Undoes the filters over <paramref name="piece"/>, at most <see cref="PieceSize"/> bytes, once the
+    /// output before is taken; at the block's end, <paramref name="final"/>, with what each filter held back.
+    /// </summary>
+    public void Push(ReadOnlySpan<byte> piece, bool final)
+    {
+        Settle();
+        ReadOnlySpan<byte> input = piece;
+        for (int s = 0; s < _count; s++)
+        {
+            byte[] buffer = _buffers[s];
+            int carry = _carry[s];
+            input.CopyTo(buffer.AsSpan(carry));
+            int total = carry + input.Length;
+            int done;
+            if (_ids[s] == FilterId.Delta)
+            {
+                _delta[s].Decode(buffer.AsSpan(carry, input.Length));
+                done = total;
+            }
+            else
+            {
+                done = _branch[s].Decode(buffer.AsSpan(0, total));
+                if (final)
+                {
+                    done = total;
+                }
+            }
+
+            _done[s] = done;
+            _total[s] = total;
+            input = buffer.AsSpan(0, done);
+        }
+
+        // The last stage's output stays in its buffer until taken; the others' held-back bytes move
+        // to the start of theirs.
+        for (int s = 0; s < _count - 1; s++)
+        {
+            int held = _total[s] - _done[s];
+            _buffers[s].AsSpan(_done[s], held).CopyTo(_buffers[s]);
+            _carry[s] = held;
+        }
+
+        int last = _count - 1;
+        _out = _buffers[last];
+        _outStart = 0;
+        _outEnd = _done[last];
+        _carry[last] = 0;
+        _heldLast = _total[last] - _done[last];
+    }
+
+    /// <summary>The bytes the last stage held back, still after its output in its buffer.</summary>
+    private int _heldLast;
+
+    /// <summary>Once the output is taken, moves the last stage's held-back bytes to the start of its buffer.</summary>
+    public void Settle()
+    {
+        if (_count == 0 || _outStart < _outEnd)
+        {
+            return;
+        }
+
+        int last = _count - 1;
+        if (_heldLast > 0)
+        {
+            _buffers[last].AsSpan(_outEnd, _heldLast).CopyTo(_buffers[last]);
+        }
+
+        _carry[last] = _heldLast;
+        _heldLast = 0;
+        _outStart = _outEnd = 0;
+    }
+}
+
+/// <summary>The delta filter's state across pieces: liblzma's <c>lzma_delta_coder</c>.</summary>
+internal sealed class DeltaState
+{
+    private readonly byte[] _history = new byte[256];
+    private int _distance;
+    private byte _position;
+
+    public void Start(int distance)
+    {
+        _distance = distance;
+        _position = 0;
+        Array.Clear(_history);
+    }
+
+    /// <summary>Decodes <paramref name="buffer"/> in place: <c>decode_buffer</c>.</summary>
+    public void Decode(Span<byte> buffer)
+    {
+        byte[] history = _history;
+        int distance = _distance;
+        byte position = _position;
+        for (int i = 0; i < buffer.Length; i++)
+        {
+            buffer[i] += history[(distance + position) & 0xFF];
+            history[position--] = buffer[i];
+        }
+
+        _position = position;
+    }
+}

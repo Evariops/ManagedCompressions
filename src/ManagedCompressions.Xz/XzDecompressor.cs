@@ -33,6 +33,7 @@ public sealed class XzDecompressor
 {
     private readonly Lzma2Decoder _lzma2 = new();
     private readonly IndexHash _index = new();
+    private readonly IndexDecoder _indexDecoder;
     private readonly bool _ignoreChecks;
     private readonly bool _rejectUnsupportedChecks;
 
@@ -48,6 +49,7 @@ public sealed class XzDecompressor
     public XzDecompressor(XzDecompressionOptions? options)
     {
         LittleEndian.Require();
+        _indexDecoder = new IndexDecoder(_index);
         _ignoreChecks = options?.IgnoreChecks ?? false;
         _rejectUnsupportedChecks = options?.RejectUnsupportedChecks ?? false;
     }
@@ -60,7 +62,7 @@ public sealed class XzDecompressor
     public XzError LastError { get; private set; }
 
     /// <summary>
-    /// Whether the last block the last call read the header of has a branch filter: out of room in
+    /// Whether the last block whose header the last call read has a branch filter: out of room in
     /// such a block, liblzma decodes on, up to 32 bytes, into the filter's buffer, where it may find the
     /// data invalid before it finds no room. For the tests.
     /// </summary>
@@ -226,26 +228,10 @@ public sealed class XzDecompressor
                 return XzError.Truncated;
             }
 
-            ReadOnlySpan<byte> header = source.Slice(pos, XzFormat.StreamHeaderSize);
-            if (!header[..6].SequenceEqual(XzFormat.HeaderMagic))
+            XzError error = XzHeaders.ReadStreamHeader(source.Slice(pos, XzFormat.StreamHeaderSize), first, _rejectUnsupportedChecks, out int check);
+            if (error != XzError.None)
             {
-                return first ? XzError.NotXz : XzError.StreamHeaderMagic;
-            }
-
-            if (Crc32.HashToUInt32(header.Slice(6, 2)) != BinaryPrimitives.ReadUInt32LittleEndian(header[8..]))
-            {
-                return XzError.StreamHeaderChecksum;
-            }
-
-            if (header[6] != 0 || (header[7] & 0xF0) != 0)
-            {
-                return XzError.UnsupportedStreamFlags;
-            }
-
-            int check = header[7] & 0x0F;
-            if (_rejectUnsupportedChecks && !XzFormat.IsCheckSupported(check))
-            {
-                return XzError.UnsupportedCheck;
+                return error;
             }
 
             first = false;
@@ -265,17 +251,24 @@ public sealed class XzDecompressor
                     break;
                 }
 
-                XzError blockError = DecodeBlock(source, ref pos, destination, ref outPos, check);
-                if (blockError != XzError.None)
+                error = DecodeBlock(source, ref pos, destination, ref outPos, check);
+                if (error != XzError.None)
                 {
-                    return blockError;
+                    return error;
                 }
             }
 
-            XzError indexError = DecodeIndex(source, ref pos);
-            if (indexError != XzError.None)
+            pos++;
+            _indexDecoder.Start();
+            error = _indexDecoder.Decode(source, ref pos);
+            if (error != XzError.None)
             {
-                return indexError;
+                return error;
+            }
+
+            if (!_indexDecoder.IsDone)
+            {
+                return XzError.Truncated;
             }
 
             // The stream footer, read whole before any of it is checked.
@@ -284,31 +277,11 @@ public sealed class XzDecompressor
                 return XzError.Truncated;
             }
 
-            ReadOnlySpan<byte> footer = source.Slice(pos, XzFormat.StreamHeaderSize);
-            if (footer[10] != 0x59 || footer[11] != 0x5A)
+            error = XzHeaders.ReadStreamFooter(
+                source.Slice(pos, XzFormat.StreamHeaderSize), XzFormat.IndexSize(_index.Blocks.Count, _index.Blocks.ListSize), check);
+            if (error != XzError.None)
             {
-                return XzError.StreamFooterMagic;
-            }
-
-            if (Crc32.HashToUInt32(footer.Slice(4, 6)) != BinaryPrimitives.ReadUInt32LittleEndian(footer))
-            {
-                return XzError.StreamFooterChecksum;
-            }
-
-            if (footer[8] != 0 || (footer[9] & 0xF0) != 0)
-            {
-                return XzError.UnsupportedStreamFlags;
-            }
-
-            ulong backwardSize = ((ulong)BinaryPrimitives.ReadUInt32LittleEndian(footer[4..]) + 1) * 4;
-            if (backwardSize != XzFormat.IndexSize(_index.Blocks.Count, _index.Blocks.ListSize))
-            {
-                return XzError.BackwardSizeMismatch;
-            }
-
-            if ((footer[9] & 0x0F) != check)
-            {
-                return XzError.StreamFlagsMismatch;
+                return error;
             }
 
             pos += XzFormat.StreamHeaderSize;
@@ -344,145 +317,40 @@ public sealed class XzDecompressor
             return XzError.Truncated;
         }
 
-        ReadOnlySpan<byte> fields = source.Slice(pos, headerSize - 4);
-        if (Crc32.HashToUInt32(fields) != BinaryPrimitives.ReadUInt32LittleEndian(source[(pos + headerSize - 4)..]))
+        XzError error = XzHeaders.ReadBlockHeader(source.Slice(pos, headerSize), check, out BlockHeader block);
+        LastBlockHasBranchFilter = block.HasBranchFilter;
+        if (error != XzError.None)
         {
-            return XzError.BlockHeaderChecksum;
-        }
-
-        byte flags = fields[1];
-        if ((flags & 0x3C) != 0)
-        {
-            return XzError.UnsupportedBlockHeader;
-        }
-
-        int checkSize = XzFormat.CheckSizes[check];
-        int hp = 2;
-        ulong compressedSize = ulong.MaxValue;
-        ulong uncompressedSize = ulong.MaxValue;
-        if ((flags & 0x40) != 0)
-        {
-            if (XzFormat.ReadVli(fields, ref hp, out compressedSize) != XzFormat.Vli.Ok
-                || compressedSize == 0
-                || compressedSize + (ulong)headerSize + (ulong)checkSize > XzFormat.UnpaddedSizeMax)
-            {
-                return XzError.BlockHeaderInvalid;
-            }
-        }
-
-        if ((flags & 0x80) != 0 && XzFormat.ReadVli(fields, ref hp, out uncompressedSize) != XzFormat.Vli.Ok)
-        {
-            return XzError.BlockHeaderInvalid;
-        }
-
-        // The filter flags: an ID, the size of its properties, the properties.
-        int filterCount = (flags & 3) + 1;
-        Span<ulong> ids = stackalloc ulong[4];
-        Span<uint> values = stackalloc uint[4];
-        for (int i = 0; i < filterCount; i++)
-        {
-            if (XzFormat.ReadVli(fields, ref hp, out ulong id) != XzFormat.Vli.Ok
-                || id >= FilterId.ReservedStart
-                || XzFormat.ReadVli(fields, ref hp, out ulong propertiesSize) != XzFormat.Vli.Ok
-                || (ulong)(fields.Length - hp) < propertiesSize)
-            {
-                return XzError.BlockHeaderInvalid;
-            }
-
-            ReadOnlySpan<byte> properties = fields.Slice(hp, (int)propertiesSize);
-            hp += (int)propertiesSize;
-            ids[i] = id;
-            if (id == FilterId.Lzma2)
-            {
-                if (properties.Length != 1 || (properties[0] & 0xC0) != 0 || properties[0] > 40)
-                {
-                    return XzError.InvalidFilterProperties;
-                }
-
-                values[i] = XzFormat.Lzma2DictionarySize(properties[0]);
-            }
-            else if (FilterId.IsBranch(id))
-            {
-                if (properties.Length != 0 && properties.Length != 4)
-                {
-                    return XzError.InvalidFilterProperties;
-                }
-
-                values[i] = properties.Length == 4 ? BinaryPrimitives.ReadUInt32LittleEndian(properties) : 0;
-            }
-            else if (id == FilterId.Delta)
-            {
-                if (properties.Length != 1)
-                {
-                    return XzError.InvalidFilterProperties;
-                }
-
-                values[i] = properties[0] + 1u;
-            }
-            else
-            {
-                return XzError.UnsupportedFilter;
-            }
-        }
-
-        while (hp < fields.Length)
-        {
-            if (fields[hp++] != 0)
-            {
-                return XzError.UnsupportedBlockHeader;
-            }
-        }
-
-        // The chain: LZMA2 last, and only there (lzma_validate_chain); then the filters' own checks.
-        LastBlockHasBranchFilter = false;
-        for (int i = 0; i < filterCount - 1; i++)
-        {
-            LastBlockHasBranchFilter |= FilterId.IsBranch(ids[i]);
-            if (ids[i] == FilterId.Lzma2)
-            {
-                return XzError.InvalidFilterChain;
-            }
-        }
-
-        if (ids[filterCount - 1] != FilterId.Lzma2)
-        {
-            return XzError.InvalidFilterChain;
-        }
-
-        for (int i = 0; i < filterCount - 1; i++)
-        {
-            if (FilterId.IsBranch(ids[i]) && (values[i] & (FilterId.Alignment(ids[i]) - 1)) != 0)
-            {
-                return XzError.InvalidFilterProperties;
-            }
+            return error;
         }
 
         // The data, read up to its declared compressed size and written up to its declared
         // uncompressed size, as liblzma's block decoder bounds them.
+        int checkSize = XzFormat.CheckSizes[check];
         pos += headerSize;
         int dataStart = pos;
         int blockStart = outPos;
         int inputLength = source.Length - dataStart;
-        if (compressedSize <= (ulong)inputLength)
+        if (block.CompressedSize <= (ulong)inputLength)
         {
-            inputLength = (int)compressedSize;
+            inputLength = (int)block.CompressedSize;
         }
 
         int outputEnd = destination.Length;
-        if (uncompressedSize <= (ulong)(destination.Length - outPos))
+        if (block.UncompressedSize <= (ulong)(destination.Length - outPos))
         {
-            outputEnd = outPos + (int)uncompressedSize;
+            outputEnd = outPos + (int)block.UncompressedSize;
         }
 
         int position = outPos;
         Lzma2Status status = _lzma2.Decode(
-            source.Slice(dataStart, inputLength), out int consumed, destination[..outputEnd], ref position, Lzma2Decoder.RoundDictionarySize(values[filterCount - 1]));
+            source.Slice(dataStart, inputLength), out int consumed, destination[..outputEnd], ref position, Lzma2Decoder.RoundDictionarySize(block.DictionarySize));
         ulong produced = (ulong)(position - blockStart);
         switch (status)
         {
             case Lzma2Status.End:
-                if ((compressedSize != ulong.MaxValue && (ulong)consumed != compressedSize)
-                    || (uncompressedSize != ulong.MaxValue && produced != uncompressedSize))
+                if ((block.CompressedSize != ulong.MaxValue && (ulong)consumed != block.CompressedSize)
+                    || (block.UncompressedSize != ulong.MaxValue && produced != block.UncompressedSize))
                 {
                     return XzError.BlockSizeMismatch;
                 }
@@ -494,8 +362,8 @@ public sealed class XzDecompressor
             {
                 // liblzma's LZMA_OK: the data goes on past both declared sizes, or past one of them
                 // with room or input to spare for the other, or the source or the destination ends.
-                bool compressedDone = (ulong)consumed == compressedSize;
-                bool uncompressedDone = produced == uncompressedSize;
+                bool compressedDone = (ulong)consumed == block.CompressedSize;
+                bool uncompressedDone = produced == block.UncompressedSize;
                 if ((compressedDone && uncompressedDone)
                     || (compressedDone && position < destination.Length)
                     || (uncompressedDone && dataStart + consumed < source.Length))
@@ -512,15 +380,15 @@ public sealed class XzDecompressor
         Span<byte> content = destination[blockStart..outPos];
 
         // The filters before LZMA2, undone from the last to the first.
-        for (int i = filterCount - 2; i >= 0; i--)
+        for (int i = block.FilterCount - 2; i >= 0; i--)
         {
-            if (ids[i] == FilterId.Delta)
+            if (block.Ids[i] == FilterId.Delta)
             {
-                DeltaFilter.Decode(content, (int)values[i]);
+                DeltaFilter.Decode(content, (int)block.Values[i]);
             }
             else
             {
-                new BranchFilter(ids[i], values[i]).Decode(content);
+                new BranchFilter(block.Ids[i], block.Values[i]).Decode(content);
             }
         }
 
@@ -545,7 +413,7 @@ public sealed class XzDecompressor
                 return XzError.Truncated;
             }
 
-            if (!_ignoreChecks && !CheckMatches(check, content, source.Slice(pos, checkSize)))
+            if (!_ignoreChecks && !XzCheckState.Matches(check, content, source.Slice(pos, checkSize)))
             {
                 return XzError.CheckMismatch;
             }
@@ -554,109 +422,6 @@ public sealed class XzDecompressor
         }
 
         _index.AppendBlock((ulong)(headerSize + consumed + checkSize), produced);
-        return XzError.None;
-    }
-
-    /// <summary>Whether the content matches the check that follows it; a check the format reserves matches anything.</summary>
-    private static bool CheckMatches(int check, ReadOnlySpan<byte> content, ReadOnlySpan<byte> expected)
-    {
-        switch (check)
-        {
-            case 1:
-                return Crc32.HashToUInt32(content) == BinaryPrimitives.ReadUInt32LittleEndian(expected);
-            case 4:
-                return Internal.Crc64.Append(0, content) == BinaryPrimitives.ReadUInt64LittleEndian(expected);
-            case 10:
-                Span<byte> digest = stackalloc byte[32];
-                SHA256.HashData(content, digest);
-                return digest.SequenceEqual(expected);
-            default:
-                return true;
-        }
-    }
-
-    /// <summary>Decodes the index and verifies it against the blocks: <c>lzma_index_hash_decode</c>.</summary>
-    private XzError DecodeIndex(ReadOnlySpan<byte> source, ref int pos)
-    {
-        int start = pos;
-        pos++;
-        XzFormat.Vli vli = XzFormat.ReadVli(source, ref pos, out ulong count);
-        if (vli != XzFormat.Vli.Ok)
-        {
-            return vli == XzFormat.Vli.Truncated ? XzError.Truncated : XzError.IndexInvalid;
-        }
-
-        if (count != _index.Blocks.Count)
-        {
-            return XzError.IndexInvalid;
-        }
-
-        for (ulong r = 0; r < count; r++)
-        {
-            vli = XzFormat.ReadVli(source, ref pos, out ulong unpadded);
-            if (vli != XzFormat.Vli.Ok)
-            {
-                return vli == XzFormat.Vli.Truncated ? XzError.Truncated : XzError.IndexInvalid;
-            }
-
-            if (unpadded < XzFormat.UnpaddedSizeMin || unpadded > XzFormat.UnpaddedSizeMax)
-            {
-                return XzError.IndexInvalid;
-            }
-
-            vli = XzFormat.ReadVli(source, ref pos, out ulong uncompressed);
-            if (vli != XzFormat.Vli.Ok)
-            {
-                return vli == XzFormat.Vli.Truncated ? XzError.Truncated : XzError.IndexInvalid;
-            }
-
-            _index.AppendRecord(unpadded, uncompressed);
-            if (!_index.RecordsWithinBlocks)
-            {
-                return XzError.IndexInvalid;
-            }
-        }
-
-        // Index padding, then the comparison, which liblzma makes once a byte follows.
-        ulong unpaddedSize = 1 + (ulong)XzFormat.VliSize(count) + _index.Records.ListSize + 4;
-        for (int padding = (int)((4 - (unpaddedSize & 3)) & 3); padding > 0; padding--)
-        {
-            if (pos >= source.Length)
-            {
-                return XzError.Truncated;
-            }
-
-            if (source[pos++] != 0)
-            {
-                return XzError.IndexInvalid;
-            }
-        }
-
-        if (pos >= source.Length)
-        {
-            return XzError.Truncated;
-        }
-
-        if (!_index.RecordsMatchBlocks())
-        {
-            return XzError.IndexInvalid;
-        }
-
-        // The CRC32, byte by byte as it arrives.
-        uint crc = Crc32.HashToUInt32(source[start..pos]);
-        for (int b = 0; b < 4; b++)
-        {
-            if (pos >= source.Length)
-            {
-                return XzError.Truncated;
-            }
-
-            if (source[pos++] != (byte)(crc >> (8 * b)))
-            {
-                return XzError.IndexChecksum;
-            }
-        }
-
         return XzError.None;
     }
 }
