@@ -40,6 +40,9 @@ public sealed class LzmaStream : Stream
     /// <summary>The output handed to the underlying stream at a time.</summary>
     private const int OutputSize = 64 * 1024;
 
+    /// <summary>The content <see cref="CopyTo(Stream, int)"/> decodes at a time.</summary>
+    private const int CopySize = 1 << 20;
+
     private readonly LzmaDecoder? _decoder;
     private readonly LzmaEncoder? _encoder;
     private readonly bool _leaveOpen;
@@ -48,6 +51,9 @@ public sealed class LzmaStream : Stream
     private int _inputStart;
     private int _inputEnd;
     private bool _ended;
+
+    /// <summary>Compressing, the output gathered in <see cref="_buffer"/> and not written yet.</summary>
+    private int _outputLength;
 
     /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
     private int _asyncOperation;
@@ -255,6 +261,86 @@ public sealed class LzmaStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <exception cref="InvalidDataException">The data is not valid <c>.lzma</c>, or does not end with the underlying stream.</exception>
+    public override int ReadByte()
+    {
+        Span<byte> one = stackalloc byte[1];
+        return Read(one) == 0 ? -1 : one[0];
+    }
+
+    /// <summary>Decompresses the rest of the file into <paramref name="destination"/>, a megabyte of content at a time.</summary>
+    /// <exception cref="InvalidDataException">The data is not valid <c>.lzma</c>, or does not end with the underlying stream.</exception>
+    public override void CopyTo(Stream destination, int bufferSize)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        EnsureNoAsync();
+        Stream stream = EnsureOpen();
+        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        try
+        {
+            while (true)
+            {
+                if (_inputStart == _inputEnd && !_ended)
+                {
+                    _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                    Filled(stream.Read(_buffer, 0, InputSize));
+                }
+
+                if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
+                {
+                    if (written == 0)
+                    {
+                        return;
+                    }
+
+                    destination.Write(content, 0, written);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(content);
+        }
+    }
+
+    /// <inheritdoc cref="CopyTo(Stream, int)"/>
+    public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
+    {
+        ValidateCopyToArguments(destination, bufferSize);
+        Stream stream = EnsureOpen();
+        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        BeginAsync();
+        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        try
+        {
+            while (true)
+            {
+                if (_inputStart == _inputEnd && !_ended)
+                {
+                    _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                    Filled(await stream.ReadAsync(_buffer.AsMemory(0, InputSize), cancellationToken).ConfigureAwait(false));
+                }
+
+                if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
+                {
+                    if (written == 0)
+                    {
+                        return;
+                    }
+
+                    await destination.WriteAsync(content.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(content);
+            Volatile.Write(ref _asyncOperation, 0);
+        }
+    }
+
+    /// <inheritdoc/>
     public override void Write(byte[] buffer, int offset, int count)
     {
         ValidateBufferArguments(buffer, offset, count);
@@ -270,10 +356,27 @@ public sealed class LzmaStream : Stream
         _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
         while (!buffer.IsEmpty)
         {
-            encoder.Compress(buffer, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
-            buffer = buffer[consumed..];
-            stream.Write(_buffer, 0, written);
+            buffer = buffer[Encode(encoder, buffer, isFinalBlock: false, out _)..];
+            if (_outputLength == OutputSize)
+            {
+                stream.Write(_buffer, 0, OutputSize);
+                _outputLength = 0;
+            }
         }
+    }
+
+    /// <inheritdoc/>
+    public override void WriteByte(byte value) => Write([value]);
+
+    /// <summary>
+    /// Compresses into the room left in the output buffer, the output gathered there until it is full:
+    /// the encoder hands out a little at each call, which would be as many small writes.
+    /// </summary>
+    private int Encode(LzmaEncoder encoder, ReadOnlySpan<byte> source, bool isFinalBlock, out OperationStatus status)
+    {
+        status = encoder.Compress(source, _buffer.AsSpan(_outputLength, OutputSize - _outputLength), out int consumed, out int written, isFinalBlock);
+        _outputLength += written;
+        return consumed;
     }
 
     /// <inheritdoc/>
@@ -294,9 +397,12 @@ public sealed class LzmaStream : Stream
             _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
             while (!buffer.IsEmpty)
             {
-                encoder.Compress(buffer.Span, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
-                buffer = buffer[consumed..];
-                await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                buffer = buffer[Encode(encoder, buffer.Span, isFinalBlock: false, out _)..];
+                if (_outputLength == OutputSize)
+                {
+                    await stream.WriteAsync(_buffer.AsMemory(0, OutputSize), cancellationToken).ConfigureAwait(false);
+                    _outputLength = 0;
+                }
             }
         }
         finally
@@ -312,9 +418,15 @@ public sealed class LzmaStream : Stream
     public override void Flush()
     {
         EnsureNoAsync();
-        if (_encoder is not null)
+        if (_encoder is not null && _stream is not null)
         {
-            _stream?.Flush();
+            if (_outputLength > 0)
+            {
+                _stream.Write(_buffer!, 0, _outputLength);
+                _outputLength = 0;
+            }
+
+            _stream.Flush();
         }
     }
 
@@ -329,6 +441,12 @@ public sealed class LzmaStream : Stream
         BeginAsync();
         try
         {
+            if (_outputLength > 0)
+            {
+                await _stream.WriteAsync(_buffer.AsMemory(0, _outputLength), cancellationToken).ConfigureAwait(false);
+                _outputLength = 0;
+            }
+
             await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -351,8 +469,12 @@ public sealed class LzmaStream : Stream
                     OperationStatus status;
                     do
                     {
-                        status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
-                        _stream.Write(_buffer, 0, written);
+                        Encode(_encoder, [], isFinalBlock: true, out status);
+                        if (_outputLength > 0)
+                        {
+                            _stream.Write(_buffer, 0, _outputLength);
+                            _outputLength = 0;
+                        }
                     }
                     while (status == OperationStatus.DestinationTooSmall);
                 }
@@ -387,8 +509,12 @@ public sealed class LzmaStream : Stream
                 OperationStatus status;
                 do
                 {
-                    status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
-                    await _stream.WriteAsync(_buffer.AsMemory(0, written)).ConfigureAwait(false);
+                    Encode(_encoder, [], isFinalBlock: true, out status);
+                    if (_outputLength > 0)
+                    {
+                        await _stream.WriteAsync(_buffer.AsMemory(0, _outputLength)).ConfigureAwait(false);
+                        _outputLength = 0;
+                    }
                 }
                 while (status == OperationStatus.DestinationTooSmall);
             }
