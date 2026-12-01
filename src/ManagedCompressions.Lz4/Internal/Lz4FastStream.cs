@@ -79,6 +79,20 @@ internal sealed unsafe class Lz4FastStream
         _dictCtx = null;
     }
 
+    /// <summary>
+    /// The <c>memcpy</c> of an <c>LZ4_stream_t</c>: another state's table and history, which this one then
+    /// goes on from as the other would.
+    /// </summary>
+    public void CopyStateFrom(Lz4FastStream other)
+    {
+        other._tableArray.CopyTo(_tableArray, 0);
+        _currentOffset = other._currentOffset;
+        _tableType = other._tableType;
+        _dictionary = other._dictionary;
+        _dictSize = other._dictSize;
+        _dictCtx = other._dictCtx;
+    }
+
     /// <summary><c>LZ4_resetStream_fast</c>.</summary>
     public void ResetFast() => PrepareTable(0, TableKind.ByU32);
 

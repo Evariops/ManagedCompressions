@@ -225,7 +225,7 @@ internal sealed unsafe class Lz4HighEncoder
     };
 
     /// <summary>The <c>memcpy</c> of <c>LZ4HC_CCtx_internal</c>: another state's tables and positions, this one's parameters kept.</summary>
-    private void CopyStateFrom(Lz4HighEncoder other)
+    public void CopyStateFrom(Lz4HighEncoder other)
     {
         Array.Copy(other._hashArray, _hashArray, HashTableSize);
         Array.Copy(other._chainArray, _chainArray, ChainTableSize);

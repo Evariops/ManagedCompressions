@@ -57,6 +57,28 @@ internal sealed unsafe class Lz4FrameWriter
     private Lz4HighEncoder? _cdictHigh;
     private int _cdictHighLevel = -1;
 
+    /// <summary>The dictionary and level the digested dictionary is of: the frames of both reuse it.</summary>
+    private byte[]? _cdictSource;
+    private int _cdictLevel = int.MinValue;
+
+    /// <summary>
+    /// Linked blocks: the dictionary whose last 64 KiB start the input buffer, at that address, until
+    /// history moves over them (<see cref="LocalSaveDict"/>).
+    /// </summary>
+    private byte[]? _tmpDictionary;
+    private byte* _tmpDictionaryAt;
+
+    /// <summary>
+    /// Linked blocks: the compressor's state once it has loaded the dictionary at the buffer's start,
+    /// which the next frames of the dictionary copy rather than load it again.
+    /// </summary>
+    private byte[]? _loadedDictionary;
+    private byte* _loadedAt;
+    private Lz4FastStream? _loadedFast;
+    private Lz4HighEncoder? _loadedHigh;
+    private int _loadedHighLevel = -1;
+    private bool _loadedHighFavor;
+
     private readonly XxHash32 _hash = new();
     private ulong _contentSize;
     private ulong _totalIn;
@@ -72,7 +94,7 @@ internal sealed unsafe class Lz4FrameWriter
     /// <c>LZ4F_compressBegin_internal</c> with a raw dictionary or none: the context set for the frame,
     /// its header written to <paramref name="dst"/>. The header's length.
     /// </summary>
-    public int Begin(byte* dst, int level, Lz4BlockSize blockSize, bool independent, bool blockChecksum, bool contentChecksum, bool autoFlush, bool favorDecSpeed, ulong contentSize, uint dictionaryId, ReadOnlySpan<byte> dictionary)
+    public int Begin(byte* dst, int level, Lz4BlockSize blockSize, bool independent, bool blockChecksum, bool contentChecksum, bool autoFlush, bool favorDecSpeed, ulong contentSize, uint dictionaryId, byte[] dictionary)
     {
         _level = level;
         _linked = !independent;
@@ -126,42 +148,57 @@ internal sealed unsafe class Lz4FrameWriter
         _tmpInSize = 0;
         int dictSize = 0;
         _hasCdict = false;
-        if (!dictionary.IsEmpty && independent)
+        if (dictionary.Length > 0 && independent)
         {
-            // Independent blocks: the dictionary digested once for the frame, at its level, and attached
-            // to each block (LZ4F_digestRawDict).
-            ReadOnlySpan<byte> tail = dictionary[Math.Max(0, dictionary.Length - Kb64)..];
-            if (_cdictBuffer.Length < tail.Length)
+            // Independent blocks: the dictionary digested at its level and attached to each block
+            // (LZ4F_digestRawDict); its state is only read, so digested once for every frame of the
+            // same dictionary and level.
+            int digestLevel = level < 2 ? 1 : level;
+            if (!ReferenceEquals(_cdictSource, dictionary) || _cdictLevel != digestLevel)
             {
-                _cdictBuffer = GC.AllocateUninitializedArray<byte>(Kb64, pinned: true);
-            }
-
-            tail.CopyTo(_cdictBuffer);
-            byte* cdict = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(_cdictBuffer));
-            if (level < 2)
-            {
-                _cdictFast ??= new Lz4FastStream();
-                _cdictFast.Init();
-                _cdictFast.LoadDict(cdict, tail.Length);
-            }
-            else
-            {
-                if (_cdictHigh is null || _cdictHighLevel != level)
+                ReadOnlySpan<byte> tail = dictionary.AsSpan(Math.Max(0, dictionary.Length - Kb64));
+                if (_cdictBuffer.Length < tail.Length)
                 {
-                    _cdictHigh = new Lz4HighEncoder(level);
-                    _cdictHighLevel = level;
+                    _cdictBuffer = GC.AllocateUninitializedArray<byte>(Kb64, pinned: true);
                 }
 
-                _cdictHigh.LoadDict(cdict, tail.Length);
+                tail.CopyTo(_cdictBuffer);
+                byte* cdict = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(_cdictBuffer));
+                if (level < 2)
+                {
+                    _cdictFast ??= new Lz4FastStream();
+                    _cdictFast.Init();
+                    _cdictFast.LoadDict(cdict, tail.Length);
+                }
+                else
+                {
+                    if (_cdictHigh is null || _cdictHighLevel != level)
+                    {
+                        _cdictHigh = new Lz4HighEncoder(level);
+                        _cdictHighLevel = level;
+                    }
+
+                    _cdictHigh.LoadDict(cdict, tail.Length);
+                }
+
+                _cdictSource = dictionary;
+                _cdictLevel = digestLevel;
             }
 
             _hasCdict = true;
         }
-        else if (!dictionary.IsEmpty)
+        else if (dictionary.Length > 0)
         {
-            // Linked blocks: the dictionary copied into the buffer, as saved history.
-            ReadOnlySpan<byte> tail = dictionary[Math.Max(0, dictionary.Length - Kb64)..];
-            tail.CopyTo(_tmpBuff);
+            // Linked blocks: the dictionary copied into the buffer, as saved history; still there from the
+            // frame before when nothing has moved history over it since.
+            ReadOnlySpan<byte> tail = dictionary.AsSpan(Math.Max(0, dictionary.Length - Kb64));
+            if (!ReferenceEquals(_tmpDictionary, dictionary) || _tmpDictionaryAt != _tmp)
+            {
+                tail.CopyTo(_tmpBuff);
+                _tmpDictionary = dictionary;
+                _tmpDictionaryAt = _tmp;
+            }
+
             dictSize = tail.Length;
             _tmpIn = dictSize;
         }
@@ -183,14 +220,40 @@ internal sealed unsafe class Lz4FrameWriter
 
         if (dictSize > 0)
         {
+            // The state the dictionary loads into depends on nothing else: loaded once, copied after.
+            bool loaded = ReferenceEquals(_loadedDictionary, dictionary) && _loadedAt == _tmp
+                && (level < 2 ? _loadedFast is not null : _loadedHigh is not null && _loadedHighLevel == level && _loadedHighFavor == favorDecSpeed);
             if (level < 2)
             {
-                _fast!.LoadDict(_tmp, dictSize);
+                if (loaded)
+                {
+                    _fast!.CopyStateFrom(_loadedFast!);
+                }
+                else
+                {
+                    _fast!.LoadDict(_tmp, dictSize);
+                    (_loadedFast ??= new Lz4FastStream()).CopyStateFrom(_fast);
+                }
+            }
+            else if (loaded)
+            {
+                _high!.CopyStateFrom(_loadedHigh!);
             }
             else
             {
                 _high!.LoadDict(_tmp, dictSize);
+                if (_loadedHigh is null || _loadedHighLevel != level || _loadedHighFavor != favorDecSpeed)
+                {
+                    _loadedHigh = new Lz4HighEncoder(level, favorDecSpeed);
+                    _loadedHighLevel = level;
+                    _loadedHighFavor = favorDecSpeed;
+                }
+
+                _loadedHigh.CopyStateFrom(_high);
             }
+
+            _loadedDictionary = dictionary;
+            _loadedAt = _tmp;
         }
 
         // The header.
@@ -409,6 +472,9 @@ internal sealed unsafe class Lz4FrameWriter
     {
         int dictSize = _level < 2 ? _fast!.SaveDict(_tmp, Kb64) : _high!.SaveDict(_tmp, Kb64);
         _tmpIn = dictSize;
+
+        // The history moved over the dictionary at the buffer's start.
+        _tmpDictionary = null;
     }
 
     /// <summary>
