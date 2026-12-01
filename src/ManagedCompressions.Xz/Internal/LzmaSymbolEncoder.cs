@@ -362,16 +362,21 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             uint matchByte = buffer[at - _rep0 - 1];
             uint offset = 0x100;
             uint symbol = curByte + (1u << 8);
+            uint range = _range;
+            ulong low = _low;
             do
             {
                 matchByte <<= 1;
                 uint matchBit = matchByte & offset;
                 uint index = offset + matchBit + (symbol >> 8);
-                Bit(subcoder + index, (symbol >> 7) & 1);
+                Bit(ref range, ref low, subcoder + index, (symbol >> 7) & 1);
                 symbol <<= 1;
                 offset &= ~(matchByte ^ symbol);
             }
             while (symbol < (1u << 16));
+
+            _range = range;
+            _low = low;
         }
     }
 
@@ -497,14 +502,17 @@ internal sealed unsafe partial class LzmaSymbolEncoder
         return i + i + ((dist >> (int)(i - 1)) & 1);
     }
 
-    // ---- The range encoder.
+    // ---- The range encoder. A method that encodes several bits holds its range and low in locals,
+    // which the steps below take by reference once inlined: in fields, every store of a probability,
+    // through a pointer, would have the JIT read them back from memory for the next bit.
 
+    /// <summary><c>rc_shift_low</c> on <paramref name="low"/>: the byte it completes cached, those before it written out; the low after.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void ShiftLow()
+    private ulong ShiftLow(ulong low)
     {
-        if ((uint)_low < 0xFF000000u || (uint)(_low >> 32) != 0)
+        if ((uint)low < 0xFF000000u || (uint)(low >> 32) != 0)
         {
-            byte carry = (byte)(_low >> 32);
+            byte carry = (byte)(low >> 32);
             Bounds.Index(_outPos + (nint)_cacheSize - 1, ChunkMax + 64);
             do
             {
@@ -513,79 +521,101 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             }
             while (--_cacheSize != 0);
 
-            _cache = (byte)(_low >> 24);
+            _cache = (byte)(low >> 24);
         }
 
         ++_cacheSize;
-        _low = (_low & 0x00FFFFFF) << 8;
+        return (low & 0x00FFFFFF) << 8;
     }
 
+    /// <summary>
+    /// One bit in its probability, without a branch on its value: the encoder knows the bit, and a branch
+    /// on it, mispredicted as often as the bits of a literal go either way, costs more than both sides.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void Bit(ushort* prob, uint bit)
+    private void Bit(ref uint range, ref ulong low, ushort* prob, uint bit)
     {
-        if (_range < TopValue)
+        if (range < TopValue)
         {
-            ShiftLow();
-            _range <<= 8;
+            low = ShiftLow(low);
+            range <<= 8;
         }
 
         uint p = *prob;
-        if (bit == 0)
-        {
-            _range = (_range >> BitModelTotalBits) * p;
-            *prob = (ushort)(p + ((BitModelTotal - p) >> MoveBits));
-        }
-        else
-        {
-            uint bound = p * (_range >> BitModelTotalBits);
-            _low += bound;
-            _range -= bound;
-            *prob = (ushort)(p - (p >> MoveBits));
-        }
+        uint bound = (range >> BitModelTotalBits) * p;
+        uint mask = 0u - bit;
+        low += bound & mask;
+        range = (bound & ~mask) | ((range - bound) & mask);
+        uint p0 = p + ((BitModelTotal - p) >> MoveBits);
+        uint p1 = p - (p >> MoveBits);
+        *prob = (ushort)((p0 & ~mask) | (p1 & mask));
+    }
+
+    /// <summary>One bit, the range and low read from their fields and written back.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Bit(ushort* prob, uint bit)
+    {
+        uint range = _range;
+        ulong low = _low;
+        Bit(ref range, ref low, prob, bit);
+        _range = range;
+        _low = low;
     }
 
     private void BitTree(ushort* probs, int bitCount, uint symbol)
     {
+        uint range = _range;
+        ulong low = _low;
         uint index = 1;
         do
         {
             uint bit = (symbol >> --bitCount) & 1;
-            Bit(probs + index, bit);
+            Bit(ref range, ref low, probs + index, bit);
             index = (index << 1) + bit;
         }
         while (bitCount != 0);
+
+        _range = range;
+        _low = low;
     }
 
     private void ReverseBitTree(ushort* probs, int bitCount, uint symbol)
     {
+        uint range = _range;
+        ulong low = _low;
         uint index = 1;
         do
         {
             uint bit = symbol & 1;
             symbol >>= 1;
-            Bit(probs + index, bit);
+            Bit(ref range, ref low, probs + index, bit);
             index = (index << 1) + bit;
         }
         while (--bitCount != 0);
+
+        _range = range;
+        _low = low;
     }
 
     private void Direct(uint value, int bitCount)
     {
+        uint range = _range;
+        ulong low = _low;
         do
         {
-            if (_range < TopValue)
+            if (range < TopValue)
             {
-                ShiftLow();
-                _range <<= 8;
+                low = ShiftLow(low);
+                range <<= 8;
             }
 
-            _range >>= 1;
-            if (((value >> --bitCount) & 1) != 0)
-            {
-                _low += _range;
-            }
+            range >>= 1;
+            low += range & (0u - ((value >> --bitCount) & 1));
         }
         while (bitCount != 0);
+
+        _range = range;
+        _low = low;
     }
 
     /// <summary>The chunk's last bytes: <c>rc_flush</c>, as <c>rc_encode</c> runs it, then a reset.</summary>
@@ -593,14 +623,14 @@ internal sealed unsafe partial class LzmaSymbolEncoder
     {
         if (_range < TopValue)
         {
-            ShiftLow();
+            _low = ShiftLow(_low);
             _range <<= 8;
         }
 
         _range = uint.MaxValue;
         for (int i = 0; i < 5; i++)
         {
-            ShiftLow();
+            _low = ShiftLow(_low);
         }
 
         ResetRangeEncoder();
@@ -642,7 +672,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             for (uint i = 0; i < Reps; i++)
             {
                 byte* bufBack = buf - Rep(i) - 1;
-                if (buf[0] != bufBack[0] || buf[1] != bufBack[1])
+                if (Unsafe.ReadUnaligned<ushort>(buf) != Unsafe.ReadUnaligned<ushort>(bufBack))
                 {
                     continue;
                 }
@@ -733,7 +763,9 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             uint limit = Math.Max(2, lenMain - 1);
             for (uint i = 0; i < Reps; i++)
             {
-                if (new ReadOnlySpan<byte>(buf, (int)limit).SequenceEqual(new ReadOnlySpan<byte>(buf - Rep(i) - 1, (int)limit)))
+                // Nearly always different from the first two bytes: those compared in line, the rest only then.
+                byte* back = buf - Rep(i) - 1;
+                if (Unsafe.ReadUnaligned<ushort>(buf) == Unsafe.ReadUnaligned<ushort>(back) && LzWindow.CompareLength(buf, back, 2, limit) == limit)
                 {
                     backRes = uint.MaxValue;
                     lenRes = 1;

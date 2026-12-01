@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Xz.Internal;
@@ -525,6 +526,7 @@ internal sealed unsafe class LzWindow
             hash[hash2] = pos;
             hash[Fix3HashSize + hash3] = pos;
             hash[Fix4HashSize + hashValue] = pos;
+            PrefetchNext(cur, pos, hash, son, tree: false);
             uint lenBest = 1;
             uint count = 0;
             if (delta2 < CyclicSize && *(cur - delta2) == *cur)
@@ -586,6 +588,7 @@ internal sealed unsafe class LzWindow
                 hash[hash2] = pos;
                 hash[Fix3HashSize + hash3] = pos;
                 hash[Fix4HashSize + hashValue] = pos;
+                PrefetchNext(cur, pos, hash, son, tree: false);
                 son[CyclicPos] = curMatch;
                 MovePos();
             }
@@ -601,6 +604,37 @@ internal sealed unsafe class LzWindow
         uint t3 = temp ^ ((uint)cur[2] << 8);
         hash3 = t3 & Hash3Mask;
         hashValue = (t3 ^ (HashTable[cur[3]] << 5)) & HashMask;
+    }
+
+    /// <summary>
+    /// Prefetches what the next positions read first, the tables being larger than the caches from
+    /// preset 1 (bt4 at preset 6: 16 MiB of hashes, 64 MiB of trees): the head of the hash chain of the
+    /// position after next; for the next position, whose head was prefetched a step earlier and is read
+    /// now, its first candidate's link or tree node, and its bytes. Nothing on Arm64, where .NET has no
+    /// prefetch. Nothing it reads or prefetches changes a match.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void PrefetchNext(byte* cur, uint pos, uint* hash, uint* son, bool tree)
+    {
+        if (!Sse.IsSupported)
+        {
+            return;
+        }
+
+        // SAFETY: a position with four bytes to hash is followed by CompareExtra bytes in the buffer,
+        // which cur[4] and cur[5] may read; the hashes are masked into the table.
+        uint far = (HashTable[cur[2]] ^ cur[3] ^ ((uint)cur[4] << 8) ^ (HashTable[cur[5]] << 5)) & HashMask;
+        Sse.Prefetch0(hash + Fix4HashSize + far);
+        uint near = (HashTable[cur[1]] ^ cur[2] ^ ((uint)cur[3] << 8) ^ (HashTable[cur[4]] << 5)) & HashMask;
+        Bounds.Index((nint)(Fix4HashSize + near), _hash.Length);
+        uint delta = pos + 1 - hash[Fix4HashSize + near];
+        if (delta < CyclicSize)
+        {
+            uint cyclicPos = CyclicPos + 1;
+            uint link = cyclicPos - delta + (delta > cyclicPos ? CyclicSize : 0);
+            Sse.Prefetch0(son + (tree ? link << 1 : link));
+            Sse.Prefetch0(cur + 1 - delta);
+        }
     }
 
     /// <summary>The hash chain's matches: <c>hc_find_func</c>.</summary>
@@ -725,6 +759,7 @@ internal sealed unsafe class LzWindow
             hash[hash2] = pos;
             hash[Fix3HashSize + hash3] = pos;
             hash[Fix4HashSize + hashValue] = pos;
+            PrefetchNext(cur, pos, hash, son, tree: true);
             uint lenBest = 1;
             uint count = 0;
             if (delta2 < CyclicSize && *(cur - delta2) == *cur)
@@ -803,6 +838,7 @@ internal sealed unsafe class LzWindow
                     hash[hash2] = pos;
                     hash[Fix3HashSize + hash3] = pos;
                     hash[Fix4HashSize + hashValue] = pos;
+                    PrefetchNext(cur, pos, hash, son, tree: true);
                 }
 
                 BtSkipFunc(lenLimit, pos, cur, curMatch, son);
