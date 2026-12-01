@@ -520,7 +520,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             for (uint i = 0; i < Reps; ++i)
             {
                 byte* bufBack = buf - Rep(i) - 1;
-                if (buf[0] != bufBack[0] || buf[1] != bufBack[1])
+                if (Unsafe.ReadUnaligned<ushort>(buf) != Unsafe.ReadUnaligned<ushort>(bufBack))
                 {
                     repLens[i] = 0;
                     continue;
@@ -802,7 +802,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
         for (uint repIndex = 0; repIndex < Reps; ++repIndex)
         {
             byte* bufBack = buf - reps[repIndex] - 1;
-            if (buf[0] != bufBack[0] || buf[1] != bufBack[1])
+            if (Unsafe.ReadUnaligned<ushort>(buf) != Unsafe.ReadUnaligned<ushort>(bufBack))
             {
                 continue;
             }

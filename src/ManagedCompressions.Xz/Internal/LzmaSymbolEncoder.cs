@@ -672,7 +672,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             for (uint i = 0; i < Reps; i++)
             {
                 byte* bufBack = buf - Rep(i) - 1;
-                if (buf[0] != bufBack[0] || buf[1] != bufBack[1])
+                if (Unsafe.ReadUnaligned<ushort>(buf) != Unsafe.ReadUnaligned<ushort>(bufBack))
                 {
                     continue;
                 }
@@ -763,7 +763,9 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             uint limit = Math.Max(2, lenMain - 1);
             for (uint i = 0; i < Reps; i++)
             {
-                if (new ReadOnlySpan<byte>(buf, (int)limit).SequenceEqual(new ReadOnlySpan<byte>(buf - Rep(i) - 1, (int)limit)))
+                // Nearly always different from the first two bytes: those compared in line, the rest only then.
+                byte* back = buf - Rep(i) - 1;
+                if (Unsafe.ReadUnaligned<ushort>(buf) == Unsafe.ReadUnaligned<ushort>(back) && LzWindow.CompareLength(buf, back, 2, limit) == limit)
                 {
                     backRes = uint.MaxValue;
                     lenRes = 1;
