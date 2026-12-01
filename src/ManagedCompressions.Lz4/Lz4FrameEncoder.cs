@@ -20,7 +20,8 @@ namespace ManagedCompressions.Lz4;
 /// </para>
 /// <para>
 /// Like an lz4frame context reused from frame to frame, the encoder keeps its compressor's state across
-/// frames, which the blocks of independent frames at the fast levels depend on, as lz4's do.
+/// frames, and like lz4's, no block reaches what that state holds of earlier frames: each frame is the
+/// frame a new encoder writes, whatever the encoder wrote before.
 /// <see cref="Lz4FrameCompressor"/> writes <c>LZ4F_compressFrame</c>'s one-shot frames.
 /// </para>
 /// <para>An encoder is not thread-safe. Once warm, it allocates nothing.</para>
@@ -107,7 +108,7 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
         }
     }
 
-    /// <summary>A reset that also forgets the compressor's state from frame to frame: the next frame's bytes are a new encoder's.</summary>
+    /// <summary>A reset that also lets the compressor's state go, for the encoder's next stream from the pool.</summary>
     void IPooledCodec.Reset()
     {
         Reset();
@@ -115,8 +116,8 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     }
 
     /// <summary>
-    /// Forgets the frame in progress, its pledged size and any refusal: the next call begins a new frame.
-    /// The compressor's state is kept, as lz4frame keeps it.
+    /// Forgets the frame in progress, its pledged size and any refusal: the next call begins a new frame,
+    /// the frame a new encoder writes. The compressor's state is kept, as lz4frame keeps it.
     /// </summary>
     public void Reset()
     {

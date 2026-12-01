@@ -192,19 +192,20 @@ public sealed class Lz4FrameEncoderTests
             int written = compressor.Compress(data, actual);
             Assert.True(expected.AsSpan().SequenceEqual(actual.AsSpan(0, written)), $"frame {frame}, {length} bytes: {written} against lz4's {expected.Length}");
         }
+    }
 
-        static byte[] Record(Random random, int length)
+    /// <summary>JSON-like records, each starting as the ones before it: <paramref name="length"/> bytes of them.</summary>
+    internal static byte[] Record(Random random, int length)
+    {
+        var record = new List<byte>(length + 32);
+        while (record.Count < length)
         {
-            var record = new List<byte>(length + 32);
-            while (record.Count < length)
-            {
-                record.AddRange("{\"id\":"u8.ToArray());
-                record.AddRange(System.Text.Encoding.ASCII.GetBytes(random.Next(1000).ToString(System.Globalization.CultureInfo.InvariantCulture)));
-                record.AddRange(random.Next(3) == 0 ? ",\"tags\":[\"a\",\"b\"]}"u8.ToArray() : "}"u8.ToArray());
-            }
-
-            return record.GetRange(0, length).ToArray();
+            record.AddRange("{\"id\":"u8.ToArray());
+            record.AddRange(System.Text.Encoding.ASCII.GetBytes(random.Next(1000).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            record.AddRange(random.Next(3) == 0 ? ",\"tags\":[\"a\",\"b\"]}"u8.ToArray() : "}"u8.ToArray());
         }
+
+        return record.GetRange(0, length).ToArray();
     }
 
     [Theory]
@@ -213,25 +214,32 @@ public sealed class Lz4FrameEncoderTests
     [InlineData(0, false)]
     [InlineData(9, true)]
     [InlineData(2, false)]
-    public void AReusedEncoderWritesWhatAReusedContextWrites(int level, bool independent)
+    public void AReusedEncoderWritesWhatANewContextWrites(int level, bool independent)
     {
-        // lz4frame keeps its fast state from frame to frame, and the blocks under 1 KiB of independent
-        // frames depend on it: the encoder keeps it too.
+        // lz4frame keeps its fast state from frame to frame, a table it does not clear for blocks under
+        // 1 KiB, and rejects the entries earlier frames left there: a reused context writes a new one's
+        // frames, and so does the encoder, which keeps its state too. Half the frames are records that
+        // start as the ones before them, under 1 KiB most, where a stale entry would show.
         Random random = new(9000 + level);
         nint context = CreateCompressionContext();
         try
         {
             Preferences prefs = Lz4FrameDecoderTests.Prefs(4, independent, false, false, false, level);
             var encoder = new Lz4FrameEncoder(Options(prefs));
-            for (int frame = 0; frame < 25; frame++)
+            int otherwise = 0;
+            for (int frame = 0; frame < 60; frame++)
             {
-                int length = random.Next(3) switch { 0 => random.Next(0, 1000), 1 => random.Next(1000, 5000), _ => random.Next(5000, 150_000) };
-                byte[] data = Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes));
+                int length = random.Next(4) switch { 0 => random.Next(1000, 5000), 1 => random.Next(5000, 150_000), _ => random.Next(0, 1000) };
+                byte[] data = random.Next(2) == 0 ? Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes)) : Record(random, length);
                 (FrameStep, int)[] steps = Lz4FrameDecoderTests.Steps(random, length);
-                byte[] expected = CompressStream(context, data, prefs, steps);
+                byte[] expected = CompressStream(data, prefs, steps);
                 byte[] actual = Encode(encoder, data, steps, false, 1 << 23);
                 Assert.True(expected.AsSpan().SequenceEqual(actual), $"frame {frame}, {length} bytes in {steps.Length} steps");
+                otherwise += expected.AsSpan().SequenceEqual(CompressStream(context, data, prefs, steps)) ? 0 : 1;
             }
+
+            // And lz4 itself: what the encoder reproduces does not depend on the frames before.
+            Assert.True(otherwise == 0, $"{otherwise} frames of a reused context differ from a new one's");
         }
         finally
         {
@@ -260,8 +268,8 @@ public sealed class Lz4FrameEncoderTests
     /// <summary>
     /// The dictionary is digested or loaded once, the loaded state copied for the next frames, and its
     /// bytes left at the input buffer's start while no history moves over them: frames of every size one
-    /// after the other, from one encoder against lz4 with one context, and from one compressor against
-    /// a new compressor each time.
+    /// after the other, from one encoder against lz4 with a new context each time, and from one
+    /// compressor against a new compressor each time.
     /// </summary>
     [Theory]
     [InlineData(1, false)]
@@ -280,34 +288,26 @@ public sealed class Lz4FrameEncoderTests
         Lz4FrameCompressionOptions options = Options(prefs, dictionary);
         var encoder = new Lz4FrameEncoder(options);
         var compressor = new Lz4FrameCompressor(options);
-        nint context = CreateCompressionContext();
-        try
+        for (int frame = 0; frame < 12; frame++)
         {
-            for (int frame = 0; frame < 12; frame++)
+            int length = (frame % 3) switch { 0 => random.Next(0, 3000), 1 => random.Next(60_000, 200_000), _ => random.Next(3000, 30_000) };
+            byte[] data = new byte[length];
+            for (int i = 0; i < length; i++)
             {
-                int length = (frame % 3) switch { 0 => random.Next(0, 3000), 1 => random.Next(60_000, 200_000), _ => random.Next(3000, 30_000) };
-                byte[] data = new byte[length];
-                for (int i = 0; i < length; i++)
-                {
-                    data[i] = random.Next(10) == 0 ? (byte)random.Next(256) : dictionary[(i * 7) % dictionary.Length];
-                }
-
-                (FrameStep, int)[] steps = Lz4FrameDecoderTests.Steps(random, length);
-                byte[] expected = CompressStream(context, data, prefs, steps, dictionary);
-                byte[] actual = Encode(encoder, data, steps, false, 1 << 23);
-                Assert.True(expected.AsSpan().SequenceEqual(actual), $"frame {frame}: {length} bytes, {actual.Length} against lz4's {expected.Length}");
-
-                long bound = Lz4Frame.GetMaxCompressedLength(length, options);
-                byte[] reused = new byte[bound];
-                byte[] fresh = new byte[bound];
-                int reusedLength = compressor.Compress(data, reused);
-                int freshLength = new Lz4FrameCompressor(options).Compress(data, fresh);
-                Assert.True(fresh.AsSpan(0, freshLength).SequenceEqual(reused.AsSpan(0, reusedLength)), $"frame {frame}: the reused compressor's {reusedLength} bytes, a new one's {freshLength}");
+                data[i] = random.Next(10) == 0 ? (byte)random.Next(256) : dictionary[(i * 7) % dictionary.Length];
             }
-        }
-        finally
-        {
-            FreeCompressionContext(context);
+
+            (FrameStep, int)[] steps = Lz4FrameDecoderTests.Steps(random, length);
+            byte[] expected = CompressStream(data, prefs, steps, dictionary);
+            byte[] actual = Encode(encoder, data, steps, false, 1 << 23);
+            Assert.True(expected.AsSpan().SequenceEqual(actual), $"frame {frame}: {length} bytes, {actual.Length} against lz4's {expected.Length}");
+
+            long bound = Lz4Frame.GetMaxCompressedLength(length, options);
+            byte[] reused = new byte[bound];
+            byte[] fresh = new byte[bound];
+            int reusedLength = compressor.Compress(data, reused);
+            int freshLength = new Lz4FrameCompressor(options).Compress(data, fresh);
+            Assert.True(fresh.AsSpan(0, freshLength).SequenceEqual(reused.AsSpan(0, reusedLength)), $"frame {frame}: the reused compressor's {reusedLength} bytes, a new one's {freshLength}");
         }
     }
 

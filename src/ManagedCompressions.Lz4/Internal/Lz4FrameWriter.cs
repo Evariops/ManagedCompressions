@@ -14,9 +14,10 @@ namespace ManagedCompressions.Lz4.Internal;
 /// (<see cref="UpdateBound"/>): lz4 writes the same bytes into any room they fit in.
 /// </summary>
 /// <remarks>
-/// Like a context lz4frame reuses, it keeps from frame to frame its compressor's state, which the
-/// bytes of independent blocks at the fast levels depend on (a table kept for blocks under 1 KiB), and
-/// the capacity of its input buffer, which the place of the history depends on.
+/// Like a context lz4frame reuses, it keeps from frame to frame its compressor's state (a table kept
+/// for blocks under 1 KiB, whose entries of earlier frames every block rejects) and the capacity of its
+/// input buffer, which the place of the history depends on and which only the frame's preferences set:
+/// a frame's bytes are a new context's. <see cref="Fresh"/> lets the state go all the same.
 /// </remarks>
 internal sealed unsafe class Lz4FrameWriter
 {
