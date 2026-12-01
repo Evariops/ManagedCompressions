@@ -142,6 +142,44 @@ public sealed class Lz4FrameEncoderTests
     }
 
     [Theory]
+    [InlineData(1, 4)]
+    [InlineData(-2, 7)]
+    [InlineData(0, 5)]
+    public void ACompressorWritesLz4FCompressFramesBytesFrameAfterFrame(int level, int blockSizeId)
+    {
+        // A frame of one small block goes through a table numbered on from frame to frame, cleared
+        // only when the numbering passes 16 bits, which must write what LZ4F_compressFrame's cleared
+        // table writes: hundreds of frames through one compressor, the numbering passing 16 bits
+        // several times, larger frames between them. Half are records that start as the ones before
+        // them, whose matches with their own start are the ones a table of earlier frames could change.
+        Random random = new(9500 + level);
+        Preferences prefs = Lz4FrameDecoderTests.Prefs(blockSizeId, false, level == 0, false, level != 0, level);
+        var compressor = new Lz4FrameCompressor(Options(prefs));
+        for (int frame = 0; frame < 400; frame++)
+        {
+            int length = random.Next(10) switch { 0 => random.Next(65_000, 200_000), 1 => random.Next(4_000, 65_537), _ => random.Next(0, 1_500) };
+            byte[] data = random.Next(2) == 0 ? Lz4BlockTests.Shaped(random, length, random.Next(Lz4BlockTests.Shapes)) : Record(random, length);
+            byte[] expected = CompressFrame(data, prefs);
+            byte[] actual = new byte[compressor.GetMaxCompressedLength(length)];
+            int written = compressor.Compress(data, actual);
+            Assert.True(expected.AsSpan().SequenceEqual(actual.AsSpan(0, written)), $"frame {frame}, {length} bytes: {written} against lz4's {expected.Length}");
+        }
+
+        static byte[] Record(Random random, int length)
+        {
+            var record = new List<byte>(length + 32);
+            while (record.Count < length)
+            {
+                record.AddRange("{\"id\":"u8.ToArray());
+                record.AddRange(System.Text.Encoding.ASCII.GetBytes(random.Next(1000).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+                record.AddRange(random.Next(3) == 0 ? ",\"tags\":[\"a\",\"b\"]}"u8.ToArray() : "}"u8.ToArray());
+            }
+
+            return record.GetRange(0, length).ToArray();
+        }
+    }
+
+    [Theory]
     [InlineData(1, true)]
     [InlineData(-2, true)]
     [InlineData(0, false)]

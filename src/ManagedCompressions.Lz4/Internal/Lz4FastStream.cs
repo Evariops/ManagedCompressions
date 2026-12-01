@@ -46,6 +46,12 @@ internal sealed unsafe class Lz4FastStream
         ByPtr = 1,
         ByU32 = 2,
         ByU16 = 3,
+
+        /// <summary>
+        /// Not lz4's: the 16-bit table of <see cref="CompressFromCleared"/>, numbered on from block to
+        /// block. Every other compression clears it first, as a table of another kind.
+        /// </summary>
+        Tagged = 4,
     }
 
     private readonly uint[] _tableArray = GC.AllocateArray<uint>(HashSizeU32, pinned: true);
@@ -181,6 +187,37 @@ internal sealed unsafe class Lz4FastStream
         return dictSize;
     }
 
+    /// <summary>
+    /// A block under 64 KiB plus 11 bytes, as lz4 compresses it from a cleared state
+    /// (<c>LZ4_initStream</c>, then <c>LZ4_compress_fast_extState_fastReset</c>), without clearing the
+    /// table: positions are numbered on from the block before, and an entry below the block's first
+    /// position reads as that position, which is what a cleared entry reads as. The table is cleared
+    /// only when the numbering would pass 16 bits. The state left is not lz4's: anything else clears
+    /// the table before using it.
+    /// </summary>
+    public int CompressFromCleared(byte* src, int srcSize, byte* dst, int dstCapacity, int acceleration)
+    {
+        Debug.Assert((uint)srcSize < Limit64K, "a block for the 16-bit table");
+        acceleration = ClampAcceleration(acceleration);
+        int capacity = dstCapacity >= CompressBound(srcSize) ? CompressBound(srcSize) : dstCapacity;
+        if (_tableType != TableKind.Tagged || _currentOffset + (uint)srcSize >= 0xFFFF)
+        {
+            if (_tableType != TableKind.Cleared)
+            {
+                Array.Clear(_tableArray);
+            }
+
+            _currentOffset = 0;
+        }
+
+        _dictCtx = null;
+        _dictionary = null;
+        _dictSize = 0;
+        int result = Generic<ByU16, NoDict, TaggedTable>(src, dst, srcSize, capacity, acceleration);
+        _tableType = TableKind.Tagged;
+        return result;
+    }
+
     /// <summary><c>LZ4_compress_fast_extState_fastReset</c>, the output limited to <paramref name="dstCapacity"/>.</summary>
     public int CompressFastReset(byte* src, int srcSize, byte* dst, int dstCapacity, int acceleration)
     {
@@ -201,6 +238,7 @@ internal sealed unsafe class Lz4FastStream
     /// <summary><c>LZ4_compress_fast_continue</c>.</summary>
     public int CompressContinue(byte* source, int inputSize, byte* dest, int maxOutputSize, int acceleration)
     {
+        Debug.Assert(_tableType != TableKind.Tagged, "a stream reset or initialized after CompressFromCleared");
         byte* dictEnd = _dictSize != 0 ? _dictionary + _dictSize : null;
 
         // A new stream, no history: the table cleared from this size on.
@@ -439,17 +477,32 @@ internal sealed unsafe class Lz4FastStream
 
     private interface IIssue
     {
+        /// <summary>lz4's <c>dictSmall</c>: entries below the history's start are refused.</summary>
         static abstract bool Small { get; }
+
+        /// <summary>Not lz4's (<see cref="TableKind.Tagged"/>): entries below the block's start read as its start.</summary>
+        static abstract bool Tagged { get; }
     }
 
     private struct NoIssue : IIssue
     {
         public static bool Small => false;
+
+        public static bool Tagged => false;
     }
 
     private struct DictSmall : IIssue
     {
         public static bool Small => true;
+
+        public static bool Tagged => false;
+    }
+
+    private struct TaggedTable : IIssue
+    {
+        public static bool Small => false;
+
+        public static bool Tagged => true;
     }
 
     /// <summary>
@@ -582,6 +635,12 @@ internal sealed unsafe class Lz4FastStream
                     uint h = forwardH;
                     uint current = (uint)(forwardIp - @base);
                     uint matchIndex = TTable.Get(hashTable, h);
+                    if (TIssue.Tagged && matchIndex < startIndex)
+                    {
+                        // An earlier block's entry: what a cleared one reads as, the block's start.
+                        matchIndex = startIndex;
+                    }
+
                     ip = forwardIp;
                     forwardIp += step;
                     step = searchMatchNb++ >> SkipTrigger;
@@ -794,7 +853,7 @@ internal sealed unsafe class Lz4FastStream
                 }
 
                 {
-                    bool usedTable = dictDirective == Directive.NoDict && TIssue.Small;
+                    bool usedTable = dictDirective == Directive.NoDict && (TIssue.Small || TIssue.Tagged);
                     uint ctxIndex = (usedTable && prevIndex < startIndex ? startIndex : prevIndex) + 1;
                     bool inDict = dictDirective is Directive.ExtDict or Directive.DictCtx && ctxIndex < startIndex;
                     if ((!TIssue.Small || ctxIndex >= prefixIdxLimit)
@@ -810,6 +869,10 @@ internal sealed unsafe class Lz4FastStream
                         if (dictDirective == Directive.DictCtx && matchIndex < startIndex)
                         {
                             matchIndex = dictHashTable[h] + dictDelta;
+                        }
+                        else if (TIssue.Tagged && matchIndex < startIndex)
+                        {
+                            matchIndex = startIndex;
                         }
                     }
                 }

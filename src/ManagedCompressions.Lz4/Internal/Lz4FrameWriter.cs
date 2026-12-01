@@ -41,6 +41,15 @@ internal sealed unsafe class Lz4FrameWriter
     private bool _holdsFast;
     private bool _holdsHigh;
 
+    /// <summary>
+    /// The next frame is one small block from a fresh context (<see cref="Fresh"/>): compressed by
+    /// <see cref="Lz4FastStream.CompressFromCleared"/>, with no table to clear.
+    /// </summary>
+    private bool _freshSmall;
+
+    /// <summary>This frame's block goes through <see cref="Lz4FastStream.CompressFromCleared"/>.</summary>
+    private bool _fromCleared;
+
     /// <summary>The input buffer, pinned: the history the streams point into lives there between calls.</summary>
     private byte[] _tmpBuff = [];
     private byte* _tmp;
@@ -109,12 +118,24 @@ internal sealed unsafe class Lz4FrameWriter
         _maxBlockSize = BlockSize((int)blockSize);
 
         // The compressor's state, initialized when its kind changes (LZ4F_initLZ4State).
-        if (level < 2)
+        bool initialized = false;
+        _fromCleared = _freshSmall && level < 2 && independent && dictionary.Length == 0;
+        _freshSmall = false;
+        if (_fromCleared)
+        {
+            // A fresh context's one block, whose cleared table CompressFromCleared reads without
+            // clearing it. Not held as lz4's state: the next frame that is not such a block starts
+            // from a cleared table.
+            _fast ??= new Lz4FastStream();
+            _holdsHigh = false;
+        }
+        else if (level < 2)
         {
             if (!_holdsFast)
             {
                 _fast ??= new Lz4FastStream();
                 _fast.Init();
+                initialized = true;
                 _holdsFast = true;
                 _holdsHigh = false;
             }
@@ -208,12 +229,15 @@ internal sealed unsafe class Lz4FrameWriter
 
         _hash.Reset();
 
-        // LZ4F_startStream.
+        // LZ4F_startStream: a cleared table, unless it was cleared just above.
         if (_linked)
         {
             if (level < 2)
             {
-                _fast!.Init();
+                if (!initialized)
+                {
+                    _fast!.Init();
+                }
             }
             else
             {
@@ -514,6 +538,11 @@ internal sealed unsafe class Lz4FrameWriter
         if (_level < 2)
         {
             int acceleration = _level >= 0 ? 1 : _level < 1 - AccelerationMax ? AccelerationMax : -_level + 1;
+            if (_fromCleared)
+            {
+                return _fast!.CompressFromCleared(src, srcSize, dst, dstCapacity, acceleration);
+            }
+
             if (_linked)
             {
                 return _fast!.CompressContinue(src, srcSize, dst, dstCapacity, acceleration);
@@ -584,13 +613,15 @@ internal sealed unsafe class Lz4FrameWriter
 
     /// <summary>
     /// Forgets the compressor's state, as a fresh context: what <c>LZ4F_compressFrame</c> starts from,
-    /// with a context of its own each time.
+    /// with a context of its own each time. <paramref name="smallBlock"/>: the frame's content is one
+    /// block under 64 KiB plus 11 bytes, which needs no cleared table at the fast levels.
     /// </summary>
-    public void Fresh()
+    public void Fresh(bool smallBlock = false)
     {
         // The fast state's table decides the bytes of small independent blocks: cleared. The high
         // compression state's positions are left out of reach by each frame: kept, tables and all.
         _holdsFast = false;
         _tmpBuffCapacity = 0;
+        _freshSmall = smallBlock;
     }
 }

@@ -69,7 +69,7 @@ public sealed unsafe class Lz4FrameCompressor
         fixed (byte* buffer = _buffer)
         {
             byte* dst = direct ? dst0 : buffer;
-            _writer.Fresh();
+            _writer.Fresh(smallBlock: source.Length <= 64 * 1024);
             byte* p = dst;
             p += _writer.Begin(p, o.Level, blockSize, independent, o.BlockChecksum, o.ContentChecksum, autoFlush: true, o.FavorDecompressionSpeed, o.WriteContentSize ? (ulong)source.Length : 0, o.DictionaryId, _dictionary);
             if (!source.IsEmpty)
