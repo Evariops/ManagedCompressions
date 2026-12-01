@@ -161,17 +161,33 @@ internal static unsafe class Candidates
 
     /// <summary>
     /// lz4 1.11.1 as NativeCompressions ships it, the block format, its state allocated once: level 1
-    /// is <c>LZ4_compress_fast</c> at acceleration 1 (<c>LZ4_compress_default</c>), a level below 1
-    /// <c>LZ4_compress_fast</c> at acceleration 1 - level (lz4frame's convention), levels 2 to 12
-    /// <c>LZ4_compress_HC</c>.
+    /// is <c>LZ4_compress_fast_extState</c> at acceleration 1 (<c>LZ4_compress_default</c>), a level
+    /// below 1 at acceleration 1 - level (lz4frame's convention); levels 2 to 12
+    /// <c>LZ4_resetStreamHC_fast</c> then <c>LZ4_compress_HC_continue</c> on that state.
     /// </summary>
+    /// <remarks>
+    /// <c>LZ4_compress_HC</c> and <c>LZ4_compress_HC_extStateHC</c> clear 256 KiB of tables before
+    /// every block. On a state kept from block to block, <c>LZ4_resetStreamHC_fast</c> then
+    /// <c>LZ4_compress_HC_continue</c> is what <c>LZ4_compress_HC_extStateHC_fastReset</c> does, which
+    /// NativeCompressions' library does not export: the same bytes, the earlier positions left out of
+    /// reach instead of cleared, as the managed compressor does; one more call into the library per
+    /// block. The fast levels keep the call that clears 16 KiB: lz4's
+    /// <c>LZ4_compress_fast_extState_fastReset</c> is not the same compressor, since on small blocks it
+    /// refuses the entries a cleared table would read as the block's start, and writes other bytes.
+    /// </remarks>
     private static List<Candidate> Lz4(int level, List<Action> release)
     {
         bool fast = level <= 1;
         int acceleration = level < 1 ? 1 - level : 1;
         var compressor = new Lz4Compressor(level);
-        void* state = NativeMemory.AlignedAlloc((nuint)(fast ? LZ4NativeMethods.LZ4_sizeofState() : LZ4NativeMethods.LZ4_sizeofStateHC()), 64);
+        int stateSize = fast ? LZ4NativeMethods.LZ4_sizeofState() : LZ4NativeMethods.LZ4_sizeofStateHC();
+        void* state = NativeMemory.AlignedAlloc((nuint)stateSize, 64);
         release.Add(() => NativeMemory.AlignedFree(state));
+        if (!fast)
+        {
+            LZ4NativeMethods.LZ4_initStreamHC(state, (nuint)stateSize);
+        }
+
         return
         [
             new("native", $"lz4 {Ansi(LZ4NativeMethods.LZ4_versionString())} (NativeCompressions)", true,
@@ -180,9 +196,17 @@ internal static unsafe class Candidates
                     fixed (byte* src = s)
                     fixed (byte* dst = d)
                     {
-                        int r = fast
-                            ? LZ4NativeMethods.LZ4_compress_fast_extState(state, src, dst, s.Length, d.Length, acceleration)
-                            : LZ4NativeMethods.LZ4_compress_HC_extStateHC(state, src, dst, s.Length, d.Length, level);
+                        int r;
+                        if (fast)
+                        {
+                            r = LZ4NativeMethods.LZ4_compress_fast_extState(state, src, dst, s.Length, d.Length, acceleration);
+                        }
+                        else
+                        {
+                            LZ4NativeMethods.LZ4_resetStreamHC_fast((LZ4_streamHC_u*)state, level);
+                            r = LZ4NativeMethods.LZ4_compress_HC_continue((LZ4_streamHC_u*)state, src, dst, s.Length, d.Length);
+                        }
+
                         return r <= 0 && s.Length > 0 ? -1 : r;
                     }
                 },
