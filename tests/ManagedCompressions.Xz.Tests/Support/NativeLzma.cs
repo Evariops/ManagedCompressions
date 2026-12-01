@@ -207,6 +207,7 @@ internal static unsafe class NativeLzma
     private static readonly delegate* unmanaged<ulong*, uint, nint, byte*, nuint*, nuint, byte*, nuint*, nuint, Ret> StreamBufferDecodeFn =
         (delegate* unmanaged<ulong*, uint, nint, byte*, nuint*, nuint, byte*, nuint*, nuint, Ret>)Export("lzma_stream_buffer_decode");
     private static readonly delegate* unmanaged<Stream*, ulong, uint, Ret> StreamDecoderFn = (delegate* unmanaged<Stream*, ulong, uint, Ret>)Export("lzma_stream_decoder");
+    private static readonly delegate* unmanaged<Stream*, Filter*, Ret> RawEncoderFn = (delegate* unmanaged<Stream*, Filter*, Ret>)Export("lzma_raw_encoder");
     private static readonly delegate* unmanaged<Stream*, Filter*, Ret> RawDecoderFn = (delegate* unmanaged<Stream*, Filter*, Ret>)Export("lzma_raw_decoder");
     private static readonly delegate* unmanaged<Stream*, Filter*, Check, Ret> StreamEncoderFn = (delegate* unmanaged<Stream*, Filter*, Check, Ret>)Export("lzma_stream_encoder");
     private static readonly delegate* unmanaged<Stream*, Mt*, Ret> StreamEncoderMtFn = (delegate* unmanaged<Stream*, Mt*, Ret>)Export("lzma_stream_encoder_mt");
@@ -641,6 +642,68 @@ internal static unsafe class NativeLzma
         }
     }
 
+
+    /// <summary>
+    /// Raw LZMA1 (<c>LZMA_FILTER_LZMA1EXT</c>, the end of payload marker when <paramref name="endMarker"/>)
+    /// or LZMA2 as <c>lzma_raw_encoder</c> writes it, the input given in pieces of the lengths
+    /// <paramref name="steps"/> lists, each followed by <paramref name="between"/>, then the rest with
+    /// <see cref="Action.Finish"/>.
+    /// </summary>
+    public static byte[] RawEncodeInSteps(ReadOnlySpan<byte> data, OptionsLzma options, bool lzma2, bool endMarker, ReadOnlySpan<int> steps, Action between = Action.Run)
+    {
+        options.ExtFlags = endMarker ? 1u : 0u;
+        Filter* chain = stackalloc Filter[2];
+        chain[0] = new Filter { Id = lzma2 ? FilterId.Lzma2 : FilterId.Lzma1Ext, Options = &options };
+        chain[1] = new Filter { Id = FilterId.End };
+        Stream stream = default;
+        Ret ret = RawEncoderFn(&stream, chain);
+        if (ret != Ret.Ok)
+        {
+            throw new InvalidOperationException($"lzma_raw_encoder: {ret}");
+        }
+
+        try
+        {
+            return Drive(&stream, data, steps, between);
+        }
+        finally
+        {
+            EndFn(&stream);
+        }
+    }
+
+    /// <summary>
+    /// <c>lzma_raw_decoder</c> of LZMA1 (<c>LZMA_FILTER_LZMA1EXT</c>: <paramref name="size"/>, all ones
+    /// when unknown, the marker allowed after a known size) or of LZMA2, with <paramref name="options"/>'
+    /// properties, given the whole input with <see cref="Action.Finish"/>: its verdict, the content, the
+    /// input it left.
+    /// </summary>
+    public static Ret RawDecodeWhole(ReadOnlySpan<byte> raw, OptionsLzma options, bool lzma2, ulong size, out byte[] content, out int leftover, int room = int.MaxValue)
+    {
+        options.ExtFlags = 1;
+        options.ExtSizeLow = (uint)size;
+        options.ExtSizeHigh = (uint)(size >> 32);
+        Filter* chain = stackalloc Filter[2];
+        chain[0] = new Filter { Id = lzma2 ? FilterId.Lzma2 : FilterId.Lzma1Ext, Options = &options };
+        chain[1] = new Filter { Id = FilterId.End };
+        Stream stream = default;
+        Ret ret = RawDecoderFn(&stream, chain);
+        if (ret != Ret.Ok)
+        {
+            content = [];
+            leftover = raw.Length;
+            return ret;
+        }
+
+        try
+        {
+            return DecodeWhole(&stream, raw, out content, out leftover, room);
+        }
+        finally
+        {
+            EndFn(&stream);
+        }
+    }
     /// <summary>
     /// <c>lzma_raw_decoder</c> of LZMA2 with a dictionary of <paramref name="dictionarySize"/> bytes,
     /// fed the whole input with <see cref="Action.Finish"/> into an unbounded output.

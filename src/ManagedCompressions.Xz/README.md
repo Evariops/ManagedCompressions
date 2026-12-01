@@ -2,7 +2,8 @@
 
 XZ and LZMA compression and decompression for .NET, in fully managed C#: the
 [`.xz` format](https://tukaani.org/xz/xz-file-format.txt) 1.2.1, the files of the `xz` program and of
-`.tar.xz` archives, with LZMA2 and every filter the format defines; and the legacy `.lzma` files.
+`.tar.xz` archives, with LZMA2 and every filter the format defines; the legacy `.lzma` files; and raw
+LZMA1 and LZMA2, for 7z and ZIP.
 
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor, and it is compatible with trimming and Native AOT.
@@ -160,6 +161,25 @@ and half as much again, up to `MaxDictionarySize`, and decodes a symbol at a tim
 20 bytes of input; with fewer, it tries them as the file's end, and undoes the try when they are not.
 Prefer `.xz` for new files: it checks its content, and stores what does not compress.
 
+### Raw LZMA1 and LZMA2
+
+```csharp
+var encoder = new LzmaRawEncoder(LzmaRawFormat.Lzma1, LzmaOptions.FromPreset(6), endMarker: false);
+byte[] properties = encoder.Properties.ToArray();                  // 5 bytes, for the container
+encoder.Compress(data, output, out _, out int written, isFinalBlock: true);
+
+var decoder = new LzmaRawDecoder(LzmaRawFormat.Lzma1, properties, uncompressedSize: data.Length);
+decoder.Decompress(output.AsSpan(0, written), content, out int consumed, out int length);
+```
+
+For whoever writes or reads a container around them, 7z's LZMA and LZMA2 coders or ZIP's method 14:
+`LzmaRawEncoder` writes the bytes of liblzma's `lzma_raw_encoder`, and its `Properties` as
+`lzma_properties_encode` writes them (LZMA1: 5 bytes, LZMA2: 1); LZMA1 ends with the end of payload marker
+unless asked not to, LZMA2 with a zero, and LZMA2 flushes (`LZMA_SYNC_FLUSH`). `LzmaRawDecoder` accepts and
+refuses what `lzma_raw_decoder` does, piece by piece: LZMA1 of an unknown size, ended by the marker, or of a
+known size, the marker allowed after it; LZMA2. It takes nothing past the data's end, which the container
+reads on from `consumed`.
+
 ### Options
 
 ```csharp
@@ -184,7 +204,7 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 - **The index** of each stream, verified against the blocks in constant memory, as liblzma's
   `lzma_index_hash` does: the count, the sums of the sizes, and a SHA-256 of the records in order.
 
-Not read: lzip's `.lz`, raw LZMA streams; one-shot inputs over 2 GiB
+Not read: lzip's `.lz`; one-shot inputs over 2 GiB
 (`XzStream` and `LzmaStream` read them).
 
 ## Where it differs from liblzma
