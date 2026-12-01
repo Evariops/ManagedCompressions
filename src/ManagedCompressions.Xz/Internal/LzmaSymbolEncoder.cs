@@ -15,7 +15,7 @@ namespace ManagedCompressions.Xz.Internal;
 /// queues each symbol's bits and writes them out when there is room, which changes nothing of the
 /// bytes nor of when a chunk ends.
 /// </remarks>
-internal sealed unsafe partial class LzmaEncoder
+internal sealed unsafe partial class LzmaSymbolEncoder
 {
     // liblzma's lzma_common.h and range_common.h, as the decoder has them.
     private const int States = 12;
@@ -195,6 +195,89 @@ internal sealed unsafe partial class LzmaEncoder
 
                 EncodeSymbol(mf, back, len, (uint)_uncompSize);
                 _uncompSize += len;
+            }
+
+            Flush();
+            return true;
+        }
+        finally
+        {
+            outPos = _outPos;
+        }
+    }
+
+    /// <summary>The most a symbol, the end marker or the range encoder's flush adds to the output, with room to spare.</summary>
+    public const int SymbolBytesMax = 64;
+
+    /// <summary>
+    /// Encodes symbols from the window into <paramref name="output"/>, as <c>lzma_lzma_encode</c> does
+    /// for LZMA1, a stream without chunks: until the input to encode runs out or the output has less
+    /// than <see cref="SymbolBytesMax"/> left past what the range encoder holds (false: the caller
+    /// brings input or takes the output, then calls again), or, finishing, until the window is encoded:
+    /// then the end of payload marker when <paramref name="endMarker"/>, and the range encoder's
+    /// last bytes (true).
+    /// </summary>
+    /// <param name="mf">The window.</param>
+    /// <param name="output">Where the bytes go.</param>
+    /// <param name="outPos">The bytes in <paramref name="output"/> so far.</param>
+    /// <param name="capacity">The size of <paramref name="output"/>, more than <see cref="SymbolBytesMax"/>.</param>
+    /// <param name="endMarker">Whether the stream ends with the end of payload marker.</param>
+    public bool EncodeStream(LzWindow mf, byte* output, ref int outPos, int capacity, bool endMarker)
+    {
+        _out = output;
+        _outPos = outPos;
+        try
+        {
+            if (!_isInitialized && !EncodeInit(mf))
+            {
+                return false;
+            }
+
+            while (true)
+            {
+                if ((ulong)_outPos + Pending + SymbolBytesMax > (ulong)capacity)
+                {
+                    return false;
+                }
+
+                if (mf.ReadPos >= mf.ReadLimit)
+                {
+                    if (mf.Action == LzWindow.ActionRun)
+                    {
+                        return false;
+                    }
+
+                    if (mf.ReadAhead == 0)
+                    {
+                        break;
+                    }
+                }
+
+                uint len;
+                uint back;
+                if (_fastMode)
+                {
+                    OptimumFast(mf, out back, out len);
+                }
+                else
+                {
+                    OptimumNormal(mf, out back, out len, (uint)_uncompSize);
+                }
+
+                EncodeSymbol(mf, back, len, (uint)_uncompSize);
+                _uncompSize += len;
+            }
+
+            if (endMarker)
+            {
+                // encode_eopm: a match of the shortest length at the distance 2^32 - 1.
+                uint posState = (uint)_uncompSize & _posMask;
+                fixed (ushort* probs = _probs)
+                {
+                    Bit(probs + IsMatch + (_state << 4) + posState, 1);
+                    Bit(probs + IsRep + _state, 0);
+                    EncodeMatch(probs, posState, uint.MaxValue, MatchLenMin);
+                }
             }
 
             Flush();

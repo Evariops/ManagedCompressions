@@ -46,6 +46,7 @@ internal static class Program
         ["xz p6"] = "64e909b3ff169578",
         ["xz stream p1"] = "f2150e7e6a8031f8",
         ["xz p1 threads"] = "aa2eab50c1636ab6",
+        ["lzma p1"] = "ac4ef4576f778044",
     };
 
     private static int Main(string[] args)
@@ -248,6 +249,25 @@ internal static class Program
         int xzThreadedWritten = Task.Run(async () => await new XzDecompressor().DecompressAsync(xzThreaded.AsMemory(0, xzThreadedLength), xzThreadedBack, 4))
             .GetAwaiter().GetResult();
         Expect(failures, "xz p1 threads", large, xzThreadedWritten == large.Length ? xzThreadedBack : []);
+
+        // A .lzma file written through LzmaStream, as lzma_alone_encoder writes it, and read back whole and
+        // in pieces.
+        var lzmaWritten = new MemoryStream();
+        using (var lzmaWriter = new LzmaStream(lzmaWritten, LzmaOptions.FromPreset(1), leaveOpen: true))
+        {
+            lzmaWriter.Write(text);
+        }
+
+        Check("lzma p1", lzmaWritten.ToArray());
+        byte[] lzmaBack = new byte[text.Length];
+        OperationStatus lzmaStatus = new LzmaDecompressor().Decompress(lzmaWritten.ToArray(), lzmaBack, out _, out _);
+        Expect(failures, "lzma p1", text, lzmaStatus == OperationStatus.Done ? lzmaBack : []);
+        using (var lzmaReader = new LzmaStream(new MemoryStream(lzmaWritten.ToArray()), CompressionMode.Decompress))
+        {
+            var lzmaRead = new MemoryStream();
+            lzmaReader.CopyTo(lzmaRead, 1000);
+            Expect(failures, "lzma stream p1", text, lzmaRead.ToArray());
+        }
 
         using (var xzStream = new XzStream(new MemoryStream(xz), CompressionMode.Decompress))
         {

@@ -29,7 +29,7 @@ internal struct LzmaOptimal
 }
 
 /// <summary>The normal mode's parser and its prices: <c>lzma_encoder_optimum_normal.c</c>.</summary>
-internal sealed unsafe partial class LzmaEncoder
+internal sealed unsafe partial class LzmaSymbolEncoder
 {
     private const int MoveReducingBits = 4;
     private const int BitPriceShiftBits = 4;

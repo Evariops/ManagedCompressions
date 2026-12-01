@@ -30,4 +30,33 @@ internal static class XzVerdict
         NativeLzma.Ret.DataError => error == XzError.Truncated || Kind(error) == NativeLzma.Ret.DataError,
         _ => Kind(error) == oracle,
     };
+
+    /// <summary>
+    /// What a <c>.lzma</c> decoder must say into <paramref name="room"/> bytes, from liblzma's
+    /// <c>lzma_alone_decoder</c> given the whole file and room to spare: its verdict, data it left
+    /// unread refused as the <c>xz</c> program refuses it, unless the content it gave does not fit;
+    /// null when liblzma ran out of memory for the dictionary the header declares.
+    /// </summary>
+    public static XzError? Alone(NativeLzma.Ret ret, int leftover, byte[] content, int room)
+    {
+        XzError full;
+        switch (ret)
+        {
+            case NativeLzma.Ret.StreamEnd:
+                full = leftover > 0 ? XzError.TrailingData : XzError.None;
+                break;
+            case NativeLzma.Ret.BufError:
+                full = XzError.Truncated;
+                break;
+            case NativeLzma.Ret.DataError:
+                full = XzError.CorruptData;
+                break;
+            case NativeLzma.Ret.FormatError:
+                return XzError.NotLzma;
+            default:
+                return null;
+        }
+
+        return room < content.Length ? XzError.DestinationTooSmall : full;
+    }
 }

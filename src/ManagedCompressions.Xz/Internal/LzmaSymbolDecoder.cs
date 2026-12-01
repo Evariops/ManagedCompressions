@@ -19,6 +19,34 @@ internal enum LzmaStatus
 
     /// <summary>The chunk is corrupt: a distance past the dictionary, a match past the chunk's end, a range coder that does not end at zero.</summary>
     Corrupt,
+
+    /// <summary>
+    /// Streaming, the decoding stopped between two symbols, for want of input (<see cref="LzmaFlags.MoreInput"/>)
+    /// or of room (<see cref="LzmaFlags.KeepRoom"/>): it resumes there with <see cref="LzmaFlags.Resume"/>.
+    /// </summary>
+    Paused,
+}
+
+/// <summary>How <see cref="LzmaSymbolDecoder.DecodeChunk"/> decodes: an LZMA2 chunk by default.</summary>
+[Flags]
+internal enum LzmaFlags
+{
+    None = 0,
+
+    /// <summary>The range decoder goes on from where the last call left it, rather than start on the input's first five bytes.</summary>
+    Resume = 1,
+
+    /// <summary>More input may follow: the decoding stops between two symbols when fewer than 20 bytes are left.</summary>
+    MoreInput = 2,
+
+    /// <summary>The decoding stops between two symbols when less room than the longest match is left, the end of the content aside.</summary>
+    KeepRoom = 4,
+
+    /// <summary>LZMA1 with a known size: past it, the end of payload marker may come, as <c>LZMA_LZMA1EXT_ALLOW_EOPM</c> allows.</summary>
+    EndMarkerAllowed = 8,
+
+    /// <summary>LZMA1 of an unknown size: the end of payload marker ends it.</summary>
+    EndMarkerRequired = 16,
 }
 
 /// <summary>
@@ -39,7 +67,7 @@ internal enum LzmaStatus
 /// input, which it reports before anything it decoded from the zeros, an invalid distance included.
 /// </para>
 /// </remarks>
-internal sealed unsafe class LzmaDecoder
+internal sealed unsafe class LzmaSymbolDecoder
 {
     // liblzma's lzma_common.h and range_common.h.
     private const int States = 12;
@@ -94,6 +122,10 @@ internal sealed unsafe class LzmaDecoder
     private uint _rep1;
     private uint _rep2;
     private uint _rep3;
+
+    /// <summary>The range decoder between two calls, for <see cref="LzmaFlags.Resume"/>.</summary>
+    private uint _range;
+    private uint _code;
     private int _lc;
     private int _lp;
     private int _pb;
@@ -120,6 +152,37 @@ internal sealed unsafe class LzmaDecoder
     /// <summary>Resets the state with the properties it has.</summary>
     public void ResetState() => Reset(_lc, _lp, _pb);
 
+    /// <summary>What <see cref="Save"/> keeps: the probabilities in use.</summary>
+    private ushort[]? _savedProbabilities;
+    private uint _savedState;
+    private uint _savedRep0;
+    private uint _savedRep1;
+    private uint _savedRep2;
+    private uint _savedRep3;
+    private uint _savedRange;
+    private uint _savedCode;
+
+    /// <summary>
+    /// Keeps the state between two symbols, for a decoding that may run out of input to be undone
+    /// (<see cref="Restore"/>): the streaming decoders try the last bytes of what they hold as if the
+    /// input ended there.
+    /// </summary>
+    public void Save()
+    {
+        int count = Literal + (LiteralCoderSize << (_lc + _lp));
+        _savedProbabilities ??= new ushort[ProbabilityCount];
+        _probabilities.AsSpan(0, count).CopyTo(_savedProbabilities);
+        (_savedState, _savedRep0, _savedRep1, _savedRep2, _savedRep3, _savedRange, _savedCode) = (_state, _rep0, _rep1, _rep2, _rep3, _range, _code);
+    }
+
+    /// <summary>Goes back to the state <see cref="Save"/> kept.</summary>
+    public void Restore()
+    {
+        int count = Literal + (LiteralCoderSize << (_lc + _lp));
+        _savedProbabilities.AsSpan(0, count).CopyTo(_probabilities);
+        (_state, _rep0, _rep1, _rep2, _rep3, _range, _code) = (_savedState, _savedRep0, _savedRep1, _savedRep2, _savedRep3, _savedRange, _savedCode);
+    }
+
     /// <summary>
     /// Decodes an LZMA chunk: a range coder started afresh, then symbols until
     /// <paramref name="chunkEnd"/>, or <paramref name="outputEnd"/> before it.
@@ -130,37 +193,59 @@ internal sealed unsafe class LzmaDecoder
     /// <param name="sinceReset">The content decoded since the last dictionary reset, up to <paramref name="position"/>: the positions' low bits, and the reach of distances. The output holds at least as much of it as the dictionary's size before <paramref name="position"/>.</param>
     /// <param name="dictionarySize">The dictionary's size, as liblzma rounds it: no distance reaches farther.</param>
     /// <param name="position">Where the chunk's content starts; on return, where decoding stopped.</param>
-    /// <param name="chunkEnd">Where the chunk's content ends.</param>
+    /// <param name="chunkEnd">Where the chunk's content ends; past the output's end when it is unknown.</param>
     /// <param name="outputEnd">Where the output ends.</param>
+    /// <param name="flags">LZMA1 and streaming: how the range decoder starts, where the decoding pauses, how the data ends.</param>
     public LzmaStatus DecodeChunk(
-        byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd)
+        byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd,
+        LzmaFlags flags = LzmaFlags.None)
     {
         consumed = 0;
-
-        // rc_read_init: five bytes, the first of them zero; the code is the next four, big-endian.
-        if (inputEnd - input < 5)
+        uint range;
+        uint code;
+        byte* inp;
+        if ((flags & LzmaFlags.Resume) != 0)
         {
-            if (inputEnd > input && input[0] != 0)
+            range = _range;
+            code = _code;
+            inp = input;
+        }
+        else
+        {
+            // rc_read_init: five bytes, the first of them zero; the code is the next four, big-endian.
+            if (inputEnd - input < 5)
+            {
+                if (inputEnd > input && input[0] != 0)
+                {
+                    return LzmaStatus.Corrupt;
+                }
+
+                consumed = (nint)(inputEnd - input);
+                return LzmaStatus.InputEnd;
+            }
+
+            if (input[0] != 0)
             {
                 return LzmaStatus.Corrupt;
             }
 
-            consumed = (nint)(inputEnd - input);
-            return LzmaStatus.InputEnd;
+            range = uint.MaxValue;
+            code = (uint)((input[1] << 24) | (input[2] << 16) | (input[3] << 8) | input[4]);
+            inp = input + 5;
         }
-
-        if (input[0] != 0)
-        {
-            return LzmaStatus.Corrupt;
-        }
-
-        uint range = uint.MaxValue;
-        uint code = (uint)((input[1] << 24) | (input[2] << 16) | (input[3] << 8) | input[4]);
-        byte* inp = input + 5;
 
         bool finishing = chunkEnd <= outputEnd;
         byte* limit = finishing ? chunkEnd : outputEnd;
         byte* pos = position;
+
+        // Streaming: the decoding pauses between symbols short of input or of room for the longest match.
+        bool moreInput = (flags & LzmaFlags.MoreInput) != 0;
+        byte* roomEnd = (flags & LzmaFlags.KeepRoom) != 0 ? outputEnd - LzmaSymbolEncoder.MatchLenMax : null;
+
+        // LZMA1: the end of payload marker, a match at the distance 2^32 - 1, ends data of an unknown
+        // size, or may come once a known size is decoded; once it is, any symbol but the marker is corrupt.
+        bool endMarkerValid = (flags & LzmaFlags.EndMarkerRequired) != 0;
+        bool sizeEnded = false;
 
         // The input runs without checks up to fastEnd; past it, from the tail's copy of the last bytes.
         byte* realEnd = inputEnd;
@@ -192,6 +277,12 @@ internal sealed unsafe class LzmaDecoder
             {
                 if (inp >= fastEnd)
                 {
+                    if (moreInput)
+                    {
+                        status = LzmaStatus.Paused;
+                        break;
+                    }
+
                     if (!inTail)
                     {
                         // The last bytes, then zeros: the loop runs on, and stops when a symbol has read past them.
@@ -228,10 +319,25 @@ internal sealed unsafe class LzmaDecoder
                             break;
                         }
 
+                        range <<= 8;
                         code = (code << 8) | *inp++;
                     }
 
-                    status = code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
+                    if (code == 0 || (flags & LzmaFlags.EndMarkerAllowed) == 0)
+                    {
+                        status = code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
+                        break;
+                    }
+
+                    // The known size decoded and the range decoder not at its end: the next symbol
+                    // must be the end of payload marker.
+                    endMarkerValid = true;
+                    sizeEnded = true;
+                    finishing = false;
+                }
+                else if (pos > roomEnd && roomEnd != null && !finishing)
+                {
+                    status = LzmaStatus.Paused;
                     break;
                 }
 
@@ -285,7 +391,7 @@ internal sealed unsafe class LzmaDecoder
 
                     if (extra)
                     {
-                        status = LzmaStatus.OutputFull;
+                        status = sizeEnded ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
                         break;
                     }
 
@@ -367,12 +473,30 @@ internal sealed unsafe class LzmaDecoder
                     }
 
                     // dict_is_distance_valid: within what the dictionary holds. The end of payload
-                    // marker, a distance of 2^32 - 1, is refused here too, as LZMA2 refuses it.
+                    // marker, a distance of 2^32 - 1, is refused here too unless it may end the data:
+                    // then the range decoder ends there, its code at zero.
                     long since = originSince + (long)(nint)pos;
                     nint full = since < dictionarySize ? (nint)since : dictionarySize;
                     if (rep0 >= (nuint)full)
                     {
                         status = LzmaStatus.Corrupt;
+                        if (rep0 == uint.MaxValue && endMarkerValid)
+                        {
+                            if (range < TopValue)
+                            {
+                                if (inp >= realEnd)
+                                {
+                                    status = LzmaStatus.InputEnd;
+                                    break;
+                                }
+
+                                range <<= 8;
+                                code = (code << 8) | *inp++;
+                            }
+
+                            status = code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
+                        }
+
                         break;
                     }
                 }
@@ -399,7 +523,7 @@ internal sealed unsafe class LzmaDecoder
 
                             if (extra)
                             {
-                                status = LzmaStatus.OutputFull;
+                                status = sizeEnded ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
                                 break;
                             }
 
@@ -466,7 +590,7 @@ internal sealed unsafe class LzmaDecoder
                 pos += count;
                 if (count < length)
                 {
-                    status = finishing ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
+                    status = finishing || sizeEnded ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
                     break;
                 }
             }
@@ -479,6 +603,8 @@ internal sealed unsafe class LzmaDecoder
         _rep1 = rep1;
         _rep2 = rep2;
         _rep3 = rep3;
+        _range = range;
+        _code = code;
         position = pos;
         return status;
     }

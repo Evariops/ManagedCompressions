@@ -17,7 +17,7 @@ internal static class XzWriter
     public const int BlockHeadersBound = (1 + 1 + (2 * XzFormat.VliBytesMax) + 3 + 4 + 64 + 3) & ~3;
 
     /// <summary>LZMA2's most for <paramref name="length"/> bytes, all stored: <c>lzma2_bound</c>.</summary>
-    public static long Lzma2Bound(long length) => length + (((length + LzmaEncoder.ChunkMax - 1) / LzmaEncoder.ChunkMax) * 3) + 1;
+    public static long Lzma2Bound(long length) => length + (((length + LzmaSymbolEncoder.ChunkMax - 1) / LzmaSymbolEncoder.ChunkMax) * 3) + 1;
 
     /// <summary>A block's most for <paramref name="length"/> bytes: <c>lzma_block_buffer_bound64</c>.</summary>
     public static long BlockBound(long length) => BlockHeadersBound + ((Lzma2Bound(length) + 3) & ~3L);
@@ -105,7 +105,7 @@ internal static class XzWriter
         byte control = 0x01;
         for (int inPos = 0; inPos < source.Length;)
         {
-            int size = Math.Min(source.Length - inPos, LzmaEncoder.ChunkMax);
+            int size = Math.Min(source.Length - inPos, LzmaSymbolEncoder.ChunkMax);
             data[pos++] = control;
             control = 0x02;
             data[pos++] = (byte)((size - 1) >> 8);
