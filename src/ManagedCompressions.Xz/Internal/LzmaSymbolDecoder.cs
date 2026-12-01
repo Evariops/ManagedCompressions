@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Xz.Internal;
@@ -575,7 +576,16 @@ internal sealed unsafe class LzmaSymbolDecoder
                 byte* from = pos - rep0 - 1;
                 Bounds.Within(from, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
                 Bounds.Within(pos, count, pos, limit);
-                if (rep0 + 1 >= (nuint)count)
+                if (room - count >= 16)
+                {
+                    // A match is a few bytes: copied in wide steps, each read after the step before it is
+                    // written, up to 15 bytes past its end, which the output has room for below its limit
+                    // and which the next symbols write over.
+                    Bounds.Within(pos, count + 15, pos, limit);
+                    Bounds.Within(from, count + 15, HistoryStart(position, sinceReset, dictionarySize), limit);
+                    CopyMatch(pos, from, count, rep0);
+                }
+                else if (rep0 + 1 >= (nuint)count)
                 {
                     Buffer.MemoryCopy(from, pos, count, count);
                 }
@@ -607,6 +617,50 @@ internal sealed unsafe class LzmaSymbolDecoder
         _code = code;
         position = pos;
         return status;
+    }
+
+    /// <summary>
+    /// A match of <paramref name="count"/> bytes from <paramref name="from"/>, <paramref name="distance"/> + 1
+    /// bytes back: 16 bytes a step from a distance of 16, 8 from 8, one byte repeated at the distance of 1,
+    /// a byte at a time below. Each step reads what the steps before it wrote, as the format means; the
+    /// steps write up to 15 bytes past the match, which the caller has room for.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CopyMatch(byte* pos, byte* from, nint count, uint distance)
+    {
+        byte* end = pos + count;
+        if (distance >= 15)
+        {
+            do
+            {
+                Vector128.Store(Vector128.Load(from), pos);
+                pos += 16;
+                from += 16;
+            }
+            while (pos < end);
+        }
+        else if (distance >= 7)
+        {
+            do
+            {
+                Unsafe.WriteUnaligned(pos, Unsafe.ReadUnaligned<ulong>(from));
+                pos += 8;
+                from += 8;
+            }
+            while (pos < end);
+        }
+        else if (distance == 0)
+        {
+            Unsafe.InitBlockUnaligned(pos, *from, (uint)count);
+        }
+        else
+        {
+            do
+            {
+                *pos++ = *from++;
+            }
+            while (pos < end);
+        }
     }
 
     /// <summary>The first byte a distance may reach, for the assertions: the dictionary before the chunk.</summary>
