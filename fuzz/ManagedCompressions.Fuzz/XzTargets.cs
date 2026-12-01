@@ -156,11 +156,16 @@ internal static class XzStreamTargets
     private static readonly GuardedBuffer Destination = new(1 << 17);
     private static readonly XzDecoder Decoder = new();
     private static readonly XzDecoder Unchecked = new(new XzDecompressionOptions { IgnoreChecks = true });
+    private static readonly XzDecoder Parallel = new(new XzDecompressionOptions { MaxDegreeOfParallelism = 2, MaxParallelMemory = 1 << 16 }) { InlineJobs = true };
+    private static readonly XzDecoder ParallelUnchecked = new(new XzDecompressionOptions { IgnoreChecks = true, MaxDegreeOfParallelism = 2, MaxParallelMemory = 1 << 16 }) { InlineJobs = true };
     private static readonly System.IO.MemoryStream Content = new();
 
     /// <summary>
-    /// <c>[flags][seed][file]</c>. Flags: bit 0, the checks not verified (by both). The seed draws the
-    /// pieces the file arrives in, from a byte to all of it, and the destinations, from nothing to 128 KiB.
+    /// <c>[flags][seed][file]</c>. Flags: bit 0, the checks not verified (by both); bit 1, the decoder on
+    /// several threads (its blocks decoded in line, in order, so that the coverage stays readable), the
+    /// blocks with both sizes left to workers, those over 64 KiB with their content decoded on the calling
+    /// thread. The seed draws the pieces the file arrives in, from a byte to all of it, and the
+    /// destinations, from nothing to 128 KiB.
     /// </summary>
     /// <remarks>
     /// <see cref="XzDecoder"/>, reused after <see cref="XzDecoder.Reset"/>: every call within its spans,
@@ -190,7 +195,8 @@ internal static class XzStreamTargets
             return;
         }
 
-        XzDecoder decoder = ignoreChecks ? Unchecked : Decoder;
+        bool parallel = (input[0] & 2) != 0;
+        XzDecoder decoder = parallel ? (ignoreChecks ? ParallelUnchecked : Parallel) : ignoreChecks ? Unchecked : Decoder;
         decoder.Reset();
         Content.SetLength(0);
         int position = 0;
@@ -246,7 +252,7 @@ internal static class XzStreamTargets
         var random = new Random(43);
         foreach (byte[] seed in XzTargets.DecompressSeeds())
         {
-            yield return [(byte)random.Next(2), (byte)random.Next(256), .. seed.AsSpan(1)];
+            yield return [(byte)random.Next(4), (byte)random.Next(256), .. seed.AsSpan(1)];
         }
     }
 }

@@ -32,7 +32,9 @@ namespace ManagedCompressions.Xz;
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the
 /// underlying stream. The end of the underlying stream ends this one between streams, after padding of
 /// a multiple of four bytes; anywhere else, the read throws <see cref="InvalidDataException"/>, as for
-/// any data that is not <c>.xz</c>, with the verdict liblzma gives at the end of its input.
+/// any data that is not <c>.xz</c>, with the verdict liblzma gives at the end of its input. With a
+/// <see cref="XzDecompressionOptions.MaxDegreeOfParallelism"/> above 1, the blocks of <c>xz -T</c>
+/// decode on the thread pool while the next ones are read (<see cref="XzDecoder"/>).
 /// </para>
 /// <para>
 /// A stream created without an encoder or a decoder of the caller's, nor compression options, takes one
@@ -607,13 +609,23 @@ public sealed class XzStream : Stream
     }
 
     /// <summary>A decoder's settings, those of <see cref="XzDecompressionOptions"/>: the key of the decoders kept for streams.</summary>
-    private readonly record struct DecoderKey(long MaxDictionarySize, bool IgnoreChecks, bool RejectUnsupportedChecks)
+    private readonly record struct DecoderKey(long MaxDictionarySize, bool IgnoreChecks, bool RejectUnsupportedChecks, int Degree, long MaxParallelMemory)
     {
         public static DecoderKey? Of(XzDecompressionOptions? options) => new DecoderKey(
-            options?.MaxDictionarySize ?? XzDecompressionOptions.DefaultMaxDictionarySize, options?.IgnoreChecks ?? false, options?.RejectUnsupportedChecks ?? false);
+            options?.MaxDictionarySize ?? XzDecompressionOptions.DefaultMaxDictionarySize,
+            options?.IgnoreChecks ?? false,
+            options?.RejectUnsupportedChecks ?? false,
+            options?.Degree ?? 1,
+            options?.MaxParallelMemory ?? XzDecompressionOptions.DefaultMaxParallelMemory);
 
-        public XzDecompressionOptions Options() =>
-            new() { MaxDictionarySize = MaxDictionarySize, IgnoreChecks = IgnoreChecks, RejectUnsupportedChecks = RejectUnsupportedChecks };
+        public XzDecompressionOptions Options() => new()
+        {
+            MaxDictionarySize = MaxDictionarySize,
+            IgnoreChecks = IgnoreChecks,
+            RejectUnsupportedChecks = RejectUnsupportedChecks,
+            MaxDegreeOfParallelism = Degree,
+            MaxParallelMemory = MaxParallelMemory,
+        };
     }
 
     private static int Preset(CompressionLevel level) => level switch
