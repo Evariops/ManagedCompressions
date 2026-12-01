@@ -28,7 +28,7 @@ namespace ManagedCompressions.Xz;
 /// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing.
 /// </para>
 /// </remarks>
-public sealed unsafe class XzDecoder
+public sealed unsafe class XzDecoder : IPooledCodec
 {
     /// <summary>The most an LZMA2 chunk decodes to: 2 MiB.</summary>
     private const int ChunkContentMax = 1 << 21;
@@ -171,6 +171,17 @@ public sealed unsafe class XzDecoder
 
     /// <summary>The memory the decoder holds on to, its window and buffers, roughly.</summary>
     internal long RetainedBytes => (long)_window.Length + _chunk.Length;
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
+    /// <summary>Between streams, lets go of the window when it holds more than <paramref name="limit"/>: it grows again with the next stream.</summary>
+    void IPooledCodec.Trim(long limit)
+    {
+        if (_window.Length > limit)
+        {
+            _window = [];
+        }
+    }
 
     /// <summary>
     /// Decodes as much of <paramref name="source"/> as it can into <paramref name="destination"/>, up to

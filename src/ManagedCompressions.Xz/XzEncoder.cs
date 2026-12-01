@@ -32,7 +32,7 @@ namespace ManagedCompressions.Xz;
 /// allocates nothing. It is not thread-safe.
 /// </para>
 /// </remarks>
-public sealed class XzEncoder
+public sealed class XzEncoder : IPooledCodec
 {
     private enum Stage
     {
@@ -123,6 +123,18 @@ public sealed class XzEncoder
     /// <summary>The memory the encoder holds on to, roughly.</summary>
     internal long RetainedBytes =>
         _lzma2.RetainedBytes + _pending.Length + (_blockCompressor?.RetainedBytes ?? 0) + _blockInput.Length + _blockOutput.Length;
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
+    void IPooledCodec.Trim(long limit)
+    {
+        _lzma2.Trim(limit);
+        if (_blockInput.Length + _blockOutput.Length > limit)
+        {
+            _blockInput = [];
+            _blockOutput = [];
+        }
+    }
 
     /// <summary>Forgets the stream in progress: the next call begins a new one.</summary>
     public void Reset()

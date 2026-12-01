@@ -26,7 +26,7 @@ namespace ManagedCompressions.Xz;
 /// </para>
 /// <para>A decoder serves one file at a time, and is not thread-safe. Once warm, it allocates nothing.</para>
 /// </remarks>
-public sealed unsafe class LzmaDecoder
+public sealed unsafe class LzmaDecoder : IPooledCodec
 {
     /// <summary>The least room the window keeps past the decoding position: 64 KiB, far over a symbol's 273 bytes.</summary>
     private const int Room = 1 << 16;
@@ -115,6 +115,17 @@ public sealed unsafe class LzmaDecoder
 
     /// <summary>The memory the decoder holds on to, its window, roughly.</summary>
     internal long RetainedBytes => _window.Length;
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
+    /// <summary>Between files, lets go of the window when it holds more than <paramref name="limit"/>: it grows again with the next file.</summary>
+    void IPooledCodec.Trim(long limit)
+    {
+        if (_window.Length > limit)
+        {
+            _window = [];
+        }
+    }
 
     /// <summary>
     /// Decodes as much of <paramref name="source"/> as it can into <paramref name="destination"/>.

@@ -4,6 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
+using ManagedCompressions.Xz.Internal;
 
 namespace ManagedCompressions.Xz;
 
@@ -49,6 +50,10 @@ public sealed class XzStream : Stream
 
     private readonly XzDecoder? _decoder;
     private readonly XzEncoder? _encoder;
+
+    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did.</summary>
+    private readonly DecoderKey? _pooledDecoder;
+    private readonly int? _pooledEncoder;
     private readonly bool _leaveOpen;
     private Stream? _stream;
     private byte[]? _buffer;
@@ -82,10 +87,10 @@ public sealed class XzStream : Stream
     public XzStream(Stream stream, CompressionMode mode, bool leaveOpen)
         : this(stream, mode switch
         {
-            CompressionMode.Decompress => new XzDecoder(),
+            CompressionMode.Decompress => DecoderKey.Of(null),
             CompressionMode.Compress => null,
             _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a compression mode."),
-        }, mode == CompressionMode.Compress ? new XzEncoder() : null, leaveOpen)
+        }, mode == CompressionMode.Compress ? 6 : null, leaveOpen)
     {
     }
 
@@ -94,7 +99,7 @@ public sealed class XzStream : Stream
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> is not a level.</exception>
     public XzStream(Stream stream, CompressionLevel level, bool leaveOpen = false)
-        : this(stream, null, new XzEncoder(Preset(level)), leaveOpen)
+        : this(stream, null, Preset(level), leaveOpen)
     {
     }
 
@@ -121,7 +126,7 @@ public sealed class XzStream : Stream
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
     public XzStream(Stream stream, XzDecompressionOptions options, bool leaveOpen = false)
-        : this(stream, new XzDecoder(options ?? throw new ArgumentNullException(nameof(options))), null, leaveOpen)
+        : this(stream, DecoderKey.Of(options ?? throw new ArgumentNullException(nameof(options))), null, leaveOpen)
     {
     }
 
@@ -134,6 +139,18 @@ public sealed class XzStream : Stream
     public XzStream(Stream stream, XzDecoder decoder, bool leaveOpen = false)
         : this(stream, decoder ?? throw new ArgumentNullException(nameof(decoder)), null, leaveOpen)
     {
+    }
+
+    /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
+    private XzStream(Stream stream, DecoderKey? decoderKey, int? preset, bool leaveOpen)
+        : this(
+            stream,
+            decoderKey is { } key ? CodecPool<DecoderKey, XzDecoder>.Rent(key) ?? new XzDecoder(key.Options()) : null,
+            preset is int p ? CodecPool<int, XzEncoder>.Rent(p) ?? new XzEncoder(p) : null,
+            leaveOpen)
+    {
+        _pooledDecoder = decoderKey;
+        _pooledEncoder = preset;
     }
 
     private XzStream(Stream stream, XzDecoder? decoder, XzEncoder? encoder, bool leaveOpen)
@@ -247,6 +264,7 @@ public sealed class XzStream : Stream
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
                     Filled(await stream.ReadAsync(_buffer.AsMemory(0, InputSize), cancellationToken).ConfigureAwait(false));
+                    ThrowIfDisposed();
                 }
 
                 if (Decode(decoder, buffer.Span, out int written))
@@ -321,6 +339,7 @@ public sealed class XzStream : Stream
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
                     Filled(await stream.ReadAsync(_buffer.AsMemory(0, InputSize), cancellationToken).ConfigureAwait(false));
+                    ThrowIfDisposed();
                 }
 
                 if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
@@ -331,6 +350,7 @@ public sealed class XzStream : Stream
                     }
 
                     await destination.WriteAsync(content.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
                 }
             }
         }
@@ -392,6 +412,7 @@ public sealed class XzStream : Stream
                 if (written > 0)
                 {
                     await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
                 }
             }
         }
@@ -428,7 +449,7 @@ public sealed class XzStream : Stream
     /// <inheritdoc/>
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
-        if (_encoder is null || _stream is null)
+        if (_encoder is null || _stream is not { } stream)
         {
             return;
         }
@@ -443,12 +464,13 @@ public sealed class XzStream : Stream
                 status = _encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
                 if (written > 0)
                 {
-                    await _stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    ThrowIfDisposed();
                 }
             }
             while (status == OperationStatus.DestinationTooSmall);
 
-            await _stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -457,53 +479,53 @@ public sealed class XzStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Disposed of while an asynchronous operation runs, the stream leaves that operation its buffer
+    /// and its codec, which the garbage collector then takes, rather than return them to their pools,
+    /// where the underlying stream could still be filling or sending the buffer; nor does it end the
+    /// stream, whose bytes would go through the same buffer.
+    /// </remarks>
     protected override void Dispose(bool disposing)
     {
+        bool ended = false;
         try
         {
-            if (disposing && _stream is not null)
+            if (disposing && _stream is { } stream && _encoder is not null && Volatile.Read(ref _asyncOperation) == 0)
             {
-                if (_encoder is not null)
+                // The stream's end: its last block, index and footer.
+                _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                OperationStatus status;
+                do
                 {
-                    // The stream's end: its last block, index and footer.
-                    _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
-                    OperationStatus status;
-                    do
+                    status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
+                    if (written > 0)
                     {
-                        status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
-                        if (written > 0)
-                        {
-                            _stream.Write(_buffer, 0, written);
-                        }
+                        stream.Write(_buffer, 0, written);
                     }
-                    while (status == OperationStatus.DestinationTooSmall);
                 }
-
-                if (!_leaveOpen)
-                {
-                    _stream.Dispose();
-                }
+                while (status == OperationStatus.DestinationTooSmall);
             }
+
+            ended = true;
         }
         finally
         {
-            _stream = null;
-            if (_buffer is not null)
+            if (disposing)
             {
-                ArrayPool<byte>.Shared.Return(_buffer);
-                _buffer = null;
+                Release(ended)?.Dispose();
             }
 
             base.Dispose(disposing);
         }
     }
 
-    /// <inheritdoc/>
+    /// <inheritdoc cref="Dispose(bool)"/>
     public override async ValueTask DisposeAsync()
     {
-        if (_stream is not null)
+        bool ended = false;
+        try
         {
-            if (_encoder is not null)
+            if (_stream is { } stream && _encoder is not null && Volatile.Read(ref _asyncOperation) == 0)
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
@@ -512,22 +534,74 @@ public sealed class XzStream : Stream
                     status = _encoder.Compress([], _buffer.AsSpan(0, OutputSize), out _, out int written, isFinalBlock: true);
                     if (written > 0)
                     {
-                        await _stream.WriteAsync(_buffer.AsMemory(0, written)).ConfigureAwait(false);
+                        await stream.WriteAsync(_buffer.AsMemory(0, written)).ConfigureAwait(false);
                     }
                 }
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            if (!_leaveOpen)
+            ended = true;
+        }
+        finally
+        {
+            if (Release(ended) is { } stream)
             {
-                await _stream.DisposeAsync().ConfigureAwait(false);
+                await stream.DisposeAsync().ConfigureAwait(false);
             }
 
-            _stream = null;
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The stream, let go of: returned to be disposed of unless left open; the buffer returned, and the
+    /// codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, when it <paramref name="ended"/>
+    /// cleanly. Once only. Disposed of during an asynchronous operation, the stream leaves that operation
+    /// its buffer and its codec.
+    /// </summary>
+    private Stream? Release(bool ended)
+    {
+        Stream? stream = _stream;
+        if (stream is null)
+        {
+            return null;
         }
 
-        Dispose(false);
-        GC.SuppressFinalize(this);
+        _stream = null;
+        if (Volatile.Read(ref _asyncOperation) != 0)
+        {
+            return _leaveOpen ? null : stream;
+        }
+
+        if (_buffer is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_buffer);
+            _buffer = null;
+        }
+
+        if (ended)
+        {
+            if (_pooledEncoder is int preset)
+            {
+                CodecPool<int, XzEncoder>.Return(preset, _encoder!);
+            }
+            else if (_pooledDecoder is { } key)
+            {
+                CodecPool<DecoderKey, XzDecoder>.Return(key, _decoder!);
+            }
+        }
+
+        return _leaveOpen ? null : stream;
+    }
+
+    /// <summary>A decoder's settings, those of <see cref="XzDecompressionOptions"/>: the key of the decoders kept for streams.</summary>
+    private readonly record struct DecoderKey(long MaxDictionarySize, bool IgnoreChecks, bool RejectUnsupportedChecks)
+    {
+        public static DecoderKey? Of(XzDecompressionOptions? options) => new DecoderKey(
+            options?.MaxDictionarySize ?? XzDecompressionOptions.DefaultMaxDictionarySize, options?.IgnoreChecks ?? false, options?.RejectUnsupportedChecks ?? false);
+
+        public XzDecompressionOptions Options() =>
+            new() { MaxDictionarySize = MaxDictionarySize, IgnoreChecks = IgnoreChecks, RejectUnsupportedChecks = RejectUnsupportedChecks };
     }
 
     private static int Preset(CompressionLevel level) => level switch
@@ -575,6 +649,9 @@ public sealed class XzStream : Stream
     }
 
     private Stream EnsureOpen() => _stream ?? throw new ObjectDisposedException(nameof(XzStream));
+
+    /// <summary>After an await: the stream disposed of meanwhile fails the operation, whose buffer and codec it left to it.</summary>
+    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_stream is null, this);
 
     private void BeginAsync()
     {
