@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.IO;
 using System.Collections.Generic;
 using System.Linq;
 using Xunit;
@@ -265,6 +266,91 @@ public sealed class XzDecompressorTests
     /// <c>LZMA_CONCATENATED</c>, given all of it with <c>LZMA_FINISH</c>; when it decodes, the content
     /// is the same.
     /// </summary>
+    /// <summary>
+    /// An index that lists the blocks in another order: the sums agree, the pairs do not. Up to sixteen
+    /// blocks the pairs are compared as they are, past them hashed: liblzma's verdict either way, from the
+    /// decompressor and from the streaming decoder, and the file in order decodes.
+    /// </summary>
+    [Theory]
+    [InlineData(5, 1)]
+    [InlineData(17, 15)]
+    [InlineData(24, 2)]
+    [InlineData(24, 20)]
+    public void AnIndexOutOfOrderIsRefused(int blocks, int swapped)
+    {
+        var random = new Random(61 + blocks);
+        var encoder = new XzEncoder(0);
+        var output = new MemoryStream();
+        var content = new MemoryStream();
+        byte[] buffer = new byte[1 << 16];
+        for (int b = 0; b < blocks; b++)
+        {
+            byte[] piece = Shapes.Make(random, 100 + (b * 37), 2);
+            content.Write(piece);
+            Assert.Equal(OperationStatus.Done, encoder.Compress(piece, buffer, out _, out int written, isFinalBlock: false));
+            output.Write(buffer, 0, written);
+            Assert.Equal(OperationStatus.Done, encoder.FlushBlock(buffer, out written));
+            output.Write(buffer, 0, written);
+        }
+
+        Assert.Equal(OperationStatus.Done, encoder.Compress([], buffer, out _, out int last, isFinalBlock: true));
+        output.Write(buffer, 0, last);
+        byte[] file = output.ToArray();
+        AssertDecodes(file, content.ToArray(), "in order");
+
+        // The index: its indicator, the count, the records, the padding, the CRC32; rewritten with two
+        // records swapped, of the same total size, its CRC32 made right.
+        int indexStart = file.Length - XzFormatEnd(file);
+        int position = indexStart + 1;
+        ulong count = ReadVli(file, ref position);
+        Assert.Equal((ulong)blocks, count);
+        var records = new (ulong Unpadded, ulong Uncompressed)[blocks];
+        for (int r = 0; r < blocks; r++)
+        {
+            records[r] = (ReadVli(file, ref position), ReadVli(file, ref position));
+        }
+
+        (records[swapped], records[swapped + 1]) = (records[swapped + 1], records[swapped]);
+        position = indexStart + 1;
+        WriteVli(file, ref position, count);
+        foreach ((ulong unpadded, ulong uncompressed) in records)
+        {
+            WriteVli(file, ref position, unpadded);
+            WriteVli(file, ref position, uncompressed);
+        }
+
+        int crcAt = file.Length - 12 - 4;
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(crcAt), System.IO.Hashing.Crc32.HashToUInt32(file.AsSpan(indexStart, crcAt - indexStart)));
+        Assert.Equal(XzError.IndexInvalid, AssertAsOracle(file, $"records {swapped} and {swapped + 1} of {blocks} swapped"));
+        var decoder = new XzDecoder();
+        Assert.Equal(OperationStatus.InvalidData, decoder.Decompress(file, new byte[content.Length + 64], out _, out _));
+        Assert.Equal(XzError.IndexInvalid, decoder.LastError);
+
+        static ulong ReadVli(byte[] bytes, ref int at)
+        {
+            ulong value = 0;
+            for (int shift = 0; ; shift += 7)
+            {
+                byte b = bytes[at++];
+                value |= (ulong)(b & 0x7F) << shift;
+                if (b < 0x80)
+                {
+                    return value;
+                }
+            }
+        }
+
+        static void WriteVli(byte[] bytes, ref int at, ulong value)
+        {
+            for (; value >= 0x80; value >>= 7)
+            {
+                bytes[at++] = (byte)(value | 0x80);
+            }
+
+            bytes[at++] = (byte)value;
+        }
+    }
+
     internal static XzError AssertAsOracle(byte[] file, string because)
     {
         Ret oracle = StreamDecode(file, Concatenated, out byte[] content);
