@@ -193,28 +193,24 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 
 ## Performance
 
-Measured on an AMD Ryzen 9 7950X (x64, Windows 11, .NET 10) against liblzma 5.8.4 built with MSVC from
-its sources (the tests' oracle), best of a few runs on one thread, the same bytes on both sides. The
-arm64 machine has yet to measure them, and the level-by-level benchmark of the repository's README does
-not run XZ yet.
+On an AMD Ryzen 9 7950X (x64, .NET 11), against liblzma 5.8.4 built from xz-utils' sources through its
+buffer calls, the same bytes on both sides
+([`bench/results/x64/xz-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/xz-levels.md)).
+The arm64 machine has yet to measure them.
 
-| silesia.tar, first 20 MB, one block | Preset 0 | 1 | 3 | 4 | 6 | 9 |
-|:--|--:|--:|--:|--:|--:|--:|
-| `Compress`, MB/s | 31.6 | 24.7 | 9.2 | 4.8 | 3.8 | 3.8 |
-| against liblzma | **1.18×** | 1.07× | 1.05× | 0.96× | 0.95× | 0.96× |
-
-| silesia.tar, first 50 MB | Preset 1 | Preset 6 |
-|:--|--:|--:|
-| `XzDecompressor.Decompress`, MB/s (CRC64) | 108 | 121 |
-| against `lzma_stream_buffer_decode` | 0.95× | 0.95× |
-| `LzmaDecompressor.Decompress`, MB/s | 109 | 123 |
-| against `lzma_alone_decoder` | 1.00× | 1.00× |
+| | Preset 0 | 1 | 3 | 6 | 9 |
+|:--|--:|--:|--:|--:|--:|
+| Compression, silesia.tar | 1.01× | 0.99× | 1.04× | 0.98× | 0.97× |
+| Compression, 64 KiB pages | 1.08× | **1.67×** | **2.15×** | **1.36×** | **1.73×** |
+| Decompression, silesia.tar | 0.90× | 0.92× | 0.91× | 0.92× | 0.93× |
+| Decompression, 64 KiB pages | 0.92× | 0.96× | 0.97× | 0.95× | 0.96× |
 
 A compressor keeps its tables from one input to the next, where `lzma_stream_buffer_encode` makes and
-clears them at every call: on small inputs, 1 KB of silesia takes 46 µs at preset 1 and 97 µs at preset
-6, 11× and 8× as fast as liblzma; 16 KB, 2.2× to 2.4×; 100 KB, 1.2× to 1.4×. The decoder decodes a
-literal's bits without branches, and the CRC-64 folds 64 bytes a step by carry-less multiplications
-(PCLMULQDQ, PMULL).
+clears them at every call, and a decompressor decodes into the destination, where liblzma allocates its
+dictionary: on records of 800 bytes, compression runs 2× to 22× as fast and decompression up to 2.8×. The
+decoder decodes a literal's bits without branches, and the CRC-64 folds 64 bytes a step by carry-less
+multiplications (PCLMULQDQ, PMULL). `.lzma` decodes at liblzma's speed on silesia (1.00× at presets 1 and
+6, first 50 MB).
 
 ## What it reads
 

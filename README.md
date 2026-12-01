@@ -312,6 +312,26 @@ has every quality).
 | silesia.tar, 64 KiB pages | **1.34×** | **1.27×** | **1.25×** | **1.24×** | 1.08× |
 | JSON records | **1.10×** | 1.10× | 1.10× | 1.08× | 1.06× |
 
+### XZ
+
+On x64 (AMD Ryzen 9 7950X) so far, against liblzma 5.8.4 built from xz-utils' sources, through its buffer
+calls (`lzma_easy_buffer_encode` with a CRC64 check, `lzma_stream_buffer_decode`), which build and free
+their coder at every call where the managed compressor and decompressor keep theirs
+([`bench/results/x64/xz-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/xz-levels.md)).
+The arm64 machine has yet to measure them.
+
+| Compression | 0 | 1 | 3 | 6 | 9 |
+|:--|--:|--:|--:|--:|--:|
+| silesia.tar, one stream | 1.01× | 0.99× | 1.04× | 0.98× | 0.97× |
+| silesia.tar, 64 KiB pages | 1.08× | **1.67×** | **2.15×** | **1.36×** | **1.73×** |
+| JSON records | **2.14×** | **18.6×** | **21.6×** | **6.89×** | **6.79×** |
+
+| Decompression | 0 | 1 | 3 | 6 | 9 |
+|:--|--:|--:|--:|--:|--:|
+| silesia.tar, one stream | 0.90× | 0.92× | 0.91× | 0.92× | 0.93× |
+| silesia.tar, 64 KiB pages | 0.92× | 0.96× | 0.97× | 0.95× | 0.96× |
+| JSON records | 0.86× | **1.91×** | **2.73×** | **2.73×** | **2.79×** |
+
 ### Compression ratios
 
 The managed compressors write the native bytes, so the ratios below hold for both sides, on arm64 and
@@ -330,6 +350,11 @@ x64 alike.
 |:--|--:|--:|--:|--:|--:|--:|--:|--:|
 | silesia.tar, 1 MiB every 16 MiB | 2.25 | 2.44 | 2.60 | 2.66 | 2.88 | 2.95 | 3.21 | 3.31 |
 | JSON records | 2.43 | 2.78 | 2.86 | 3.05 | 3.31 | 3.33 | 3.33 | 3.47 |
+
+| XZ preset | 0 | 1 | 3 | 6 | 9 |
+|:--|--:|--:|--:|--:|--:|
+| silesia.tar | 3.39 | 3.63 | 3.80 | 4.31 | 4.35 |
+| JSON records | 2.38 | 2.39 | 2.39 | 2.41 | 2.41 |
 
 ## What it supports
 
