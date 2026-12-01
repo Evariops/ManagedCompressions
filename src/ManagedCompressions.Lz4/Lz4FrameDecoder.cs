@@ -64,6 +64,9 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     /// </summary>
     private const int ParallelHashMin = 4 << 20;
 
+    /// <summary>The first room for a block gathered: it doubles from there as the block's bytes arrive.</summary>
+    private const int MinBlockBuffer = 64 << 10;
+
     /// <summary>The frame header, gathered across calls.</summary>
     private readonly byte[] _header = new byte[MaxHeaderSize];
 
@@ -86,7 +89,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     private ulong _remaining;
     private long _skip;
 
-    /// <summary>The compressed block being gathered, its checksum included; grown, never shrunk.</summary>
+    /// <summary>The compressed block being gathered, its checksum included; grown as its bytes arrive, never shrunk.</summary>
     private byte[] _block = [];
     private int _blockLength;
     private int _blockTarget;
@@ -471,9 +474,15 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                     }
                     else
                     {
-                        if (_block.Length < _blockTarget)
+                        // Room for the bytes that arrived, not for the size the block header claims: a
+                        // frame that declares 4 MiB blocks and sends a few bytes holds a few bytes.
+                        int arrived = (int)Math.Min(_blockTarget, (long)_blockLength + (source.Length - consumed));
+                        if (_block.Length < arrived)
                         {
-                            _block = GC.AllocateUninitializedArray<byte>(Math.Max(_blockTarget, _legacy ? LegacyMaxCompressedSize : _maxBlockSize + ChecksumSize));
+                            int size = (int)Math.Min(_blockTarget, Math.Max(arrived, Math.Max(2L * _block.Length, MinBlockBuffer)));
+                            byte[] grown = GC.AllocateUninitializedArray<byte>(size);
+                            _block.AsSpan(0, _blockLength).CopyTo(grown);
+                            _block = grown;
                         }
 
                         if (!Gather(source, ref consumed, _block, ref _blockLength, _blockTarget))
@@ -809,12 +818,15 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                 MaterializeDictionary();
             }
 
-            EnsureWindow();
+            // Room for what the block can decode to: its block size, or less for a short block, which
+            // cannot reach past it either way. The same verdict as with a whole block's room.
+            int bound = DecodedBound(block.Length);
+            EnsureWindow(bound);
             int position = 0;
             if (_linked)
             {
                 position = _histEnd;
-                if (position + maxBlock > _window.Length)
+                if (position + bound > _window.Length)
                 {
                     // Back to the start, the history moved before it.
                     int keep = Math.Min(_histLength, HistorySize);
@@ -830,8 +842,8 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
             {
                 byte* output = window + position;
                 decoded = _linked
-                    ? (int)Lz4Decoder.Decode(src, block.Length, output, maxBlock, output - _histLength, null, 0)
-                    : DecodeIndependent(src, block.Length, output, maxBlock);
+                    ? (int)Lz4Decoder.Decode(src, block.Length, output, bound, output - _histLength, null, 0)
+                    : DecodeIndependent(src, block.Length, output, bound);
             }
 
             if (decoded < 0)
@@ -930,7 +942,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         }
 
         MaterializeDictionary();
-        EnsureWindow();
+        EnsureWindow(0);
         int gap = (int)(position - _windowContentEnd);
         if (gap >= HistorySize)
         {
@@ -958,7 +970,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     {
         if (_dictionaryPending)
         {
-            EnsureWindow();
+            EnsureWindow(0);
             _dictionary!.CopyTo(_window, 0);
             _histEnd = _dictionary.Length;
             _histLength = _dictionary.Length;
@@ -966,15 +978,28 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         }
     }
 
-    /// <summary>A window for a block and 128 KiB of history before it, as lz4frame's <c>tmpOutBuffer</c>.</summary>
-    private void EnsureWindow()
+    /// <summary>
+    /// A window for <paramref name="content"/> bytes of a block and 128 KiB of history before them, as
+    /// lz4frame's <c>tmpOutBuffer</c>, whose room is a whole block: grown as the blocks need it, to a
+    /// block and 128 KiB at most, so that a frame that declares 4 MiB blocks and sends small ones holds
+    /// what they decode to.
+    /// </summary>
+    private void EnsureWindow(int content)
     {
-        int size = _maxBlockSize + (2 * HistorySize);
+        int size = content + (2 * HistorySize);
         if (_window.Length < size)
         {
-            byte[] window = GC.AllocateUninitializedArray<byte>(size);
+            int grown = (int)Math.Min(_maxBlockSize + (2L * HistorySize), Math.Max(size, 2L * _window.Length));
+            byte[] window = GC.AllocateUninitializedArray<byte>(grown);
             _window.AsSpan(0, _histEnd).CopyTo(window);
             _window = window;
         }
     }
+
+    /// <summary>
+    /// The most a block of <paramref name="length"/> compressed bytes decodes to, its block size at
+    /// most: a byte of a block gives 255 bytes of content at most (a length byte of 255), whatever the
+    /// block holds, valid or not.
+    /// </summary>
+    private int DecodedBound(int length) => (int)Math.Min(_maxBlockSize, 255L * length);
 }
