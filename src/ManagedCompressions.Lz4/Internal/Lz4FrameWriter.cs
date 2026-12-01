@@ -576,16 +576,16 @@ internal sealed unsafe class Lz4FrameWriter
         return MaxHeaderSize + ((BlockHeaderSize + blockCrc) * nbBlocks) + (size * nbFullBlocks) + lastBlockSize + frameEnd;
     }
 
-    /// <summary>
-    /// Forgets the compressor's state, as a fresh context: what <c>LZ4F_compressFrame</c> starts from,
-    /// with a context of its own each time.
-    /// </summary>
     /// <summary>The memory the writer holds on to, roughly: its input buffer, its compressors' tables, its dictionary.</summary>
     public long RetainedBytes =>
         _tmpBuff.Length + _cdictBuffer.Length
         + ((_fast is null ? 0 : 1) + (_cdictFast is null ? 0 : 1) + (_loadedFast is null ? 0 : 1)) * (16L << 10)
         + ((_high is null ? 0 : 1) + (_cdictHigh is null ? 0 : 1) + (_loadedHigh is null ? 0 : 1)) * (256L << 10);
 
+    /// <summary>
+    /// Forgets the compressor's state, as a fresh context: what <c>LZ4F_compressFrame</c> starts from,
+    /// with a context of its own each time.
+    /// </summary>
     public void Fresh()
     {
         // The fast state's table decides the bytes of small independent blocks: cleared. The high
