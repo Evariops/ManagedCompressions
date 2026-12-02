@@ -18,7 +18,9 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
   end with literals.
 - `Lz4FrameDecoder.Decompress` returns `OperationStatus.InvalidData` for a frame lz4's `LZ4F_decompress`
   refuses, with the same error (`LastError`), and for a block `Lz4Block` refuses: a match reaching before
-  the content and the dictionary it may use, or a block decoding to more than the frame's block size.
+  the content and the dictionary it may use, or a block decoding to more than the frame's block size. A
+  frame whose blocks hold more than its declared content size is refused at the first block past it,
+  before that block's content goes out, as lz4 refuses it since its commit 1fe360b.
 - `XzDecompressor.Decompress` returns `OperationStatus.InvalidData` for a file liblzma 5.8.4's
   `lzma_stream_decoder` refuses, with the check that failed (`LastError`), and
   `OperationStatus.DestinationTooSmall` for one whose content does not fit, without decoding past the

@@ -24,7 +24,9 @@ namespace ManagedCompressions.Lz4;
 /// the format's end-of-block rules, which are rules for encoders, is decoded when every literal and
 /// match lies within its bounds (lz4's own verdict on it depends on its build and on the room it
 /// decodes into); and a match at offset zero, which lz4 copies from whatever its output holds, is
-/// refused.
+/// refused. A frame whose blocks hold more content than it declares is refused at the first block past
+/// the declared size, its content not given out, as lz4 refuses it since its commit 1fe360b; 1.11.1
+/// gives it all out and refuses it at the end mark, with the same error.
 /// </para>
 /// <para>
 /// Frames follow each other in a stream: <see cref="Decompress"/> returns
@@ -413,6 +415,14 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                     if ((blockHeader & UncompressedFlag) != 0)
                     {
+                        // More than the content the frame declares is left: refused before a byte of it
+                        // is copied (lz4 refuses it there since its commit 1fe360b, after 1.11.1, which
+                        // refused only at the end mark).
+                        if (_checkSize && (ulong)size > _remaining)
+                        {
+                            return Fail(Lz4Error.FrameSizeWrong);
+                        }
+
                         _copyLeft = size;
                         if (_blockChecksum)
                         {
@@ -509,6 +519,13 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                     if (decoded < 0)
                     {
                         return Fail(Lz4Error.DecompressionFailed);
+                    }
+
+                    // A block decoding to more than the content the frame declares is left: refused,
+                    // its content not given out (as lz4 refuses it since 1fe360b).
+                    if (_checkSize && (ulong)decoded > _remaining)
+                    {
+                        return Fail(Lz4Error.FrameSizeWrong);
                     }
 
                     if (_pendingStart == _pendingEnd)

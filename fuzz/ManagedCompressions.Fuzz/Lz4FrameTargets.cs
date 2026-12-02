@@ -151,6 +151,18 @@ internal static class Lz4FrameTargets
             return expected;
         }
 
+        // lz4 1.11.1 refuses a frame whose blocks hold more than it declares at its end mark alone; the
+        // decoder, as lz4 since 1fe360b, at the first block past it: the content up to that block.
+        if (Lz4Scan.RefusedPastDeclaredSize(stream, status, error, expected.Content.Length))
+        {
+            if (!expected.Content.AsSpan().StartsWith(Content.ToArray()))
+            {
+                throw new FuzzFailure($"refused past the declared size after {Content.Count} bytes that are not lz4's first ones");
+            }
+
+            return expected;
+        }
+
         if (expected.Error != 0)
         {
             Lz4Error lz4 = Lz4Scan.FromLz4(expected.Error);

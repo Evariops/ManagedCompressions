@@ -231,6 +231,13 @@ public sealed class Lz4FrameDecoderTests
                 continue;
             }
 
+            // lz4 1.11.1 refuses a frame whose blocks hold more than it declares only at its end mark;
+            // this decoder, as lz4 since its commit 1fe360b, at the first block past it.
+            if (Lz4Scan.RefusedPastDeclaredSize(frame, status, error, expected.Content.Length))
+            {
+                continue;
+            }
+
             if (expected.Error != 0)
             {
                 // A block lz4 refuses for its end-of-block rules, this decoder may decode (see the
@@ -296,6 +303,42 @@ public sealed class Lz4FrameDecoderTests
                 Assert.Equal(OperationStatus.InvalidData, refused.Status);
                 Assert.Equal(Lz4Error.ContentChecksumInvalid, refused.Error);
             }
+        }
+    }
+
+    /// <summary>
+    /// A frame that declares less content than its blocks hold, its header's checksum made to match: lz4
+    /// 1.11.1 gives it all out and refuses it at the end mark; this decoder, as lz4 since its commit
+    /// 1fe360b, refuses the first block past the declared size, a compressed one once decoded, a stored
+    /// one at its header, and gives out nothing of it: the content before it alone, the same error.
+    /// </summary>
+    [Theory]
+    [InlineData(2)]
+    [InlineData(0)]
+    public void AFrameIsRefusedAtTheFirstBlockPastItsDeclaredSize(int shape)
+    {
+        byte[] data = Lz4BlockTests.Shaped(new Random(4500 + shape), 4 * 65_536, shape);
+        var encoder = new Lz4FrameEncoder(new Lz4FrameCompressionOptions { BlockSize = Lz4BlockSize.Max64KB, IndependentBlocks = true, WriteContentSize = true });
+        byte[] frame = new byte[encoder.GetMaxCompressedLength(data.Length)];
+        Assert.Equal(OperationStatus.Done, encoder.Compress(data, frame, out _, out int length, isFinalBlock: true));
+        frame = frame[..length];
+
+        // 100,000 bytes declared: the second block passes it. The header's checksum covers the size.
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(frame.AsSpan(6), 100_000);
+        frame[14] = (byte)(System.IO.Hashing.XxHash32.HashToUInt32(frame.AsSpan(4, 10)) >> 8);
+        int second = 15 + 4 + (int)(System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(15)) & 0x7FFF_FFFF);
+        Assert.True((frame[second + 3] & 0x80) == (shape == 0 ? 0x80 : 0), "the second block is stored for noise, compressed otherwise");
+
+        FrameResult lz4 = DecompressFrame(frame);
+        Assert.Equal(Lz4Error.FrameSizeWrong, Lz4Scan.FromLz4(lz4.Error));
+        Assert.Equal(data.Length, lz4.Content.Length);
+
+        foreach (int chunk in (int[])[int.MaxValue, 1000, 1])
+        {
+            var (status, error, content, _) = Decode(new Lz4FrameDecoder(), frame, chunk, room: 1 << 20);
+            Assert.Equal(OperationStatus.InvalidData, status);
+            Assert.Equal(Lz4Error.FrameSizeWrong, error);
+            Assert.True(data.AsSpan(0, 65_536).SequenceEqual(content), $"chunk {chunk}: {content.Length} bytes out");
         }
     }
 
