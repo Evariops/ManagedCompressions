@@ -36,9 +36,10 @@ namespace ManagedCompressions.Zstd;
 /// none holding more than 16 MiB, and lets go of those no stream took between two gen 2 collections.
 /// </para>
 /// <para>
-/// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
-/// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
-/// <see cref="InvalidOperationException"/>.
+/// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
+/// one meanwhile, on any thread, throws <see cref="InvalidOperationException"/>, rather than run the
+/// codec twice at once; a disposal meanwhile leaves the running operation its codec and buffers.
+/// System.IO.Compression's streams throw so for asynchronous operations.
 /// </para>
 /// </remarks>
 public sealed class ZstdStream : Stream
@@ -74,7 +75,7 @@ public sealed class ZstdStream : Stream
     private byte[]? _output;
 
     /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
-    private int _asyncOperation;
+    private int _operation;
 
     /// <summary>
     /// Compresses into <paramref name="stream"/>, at the default level, or decompresses from it; the stream
@@ -230,7 +231,15 @@ public sealed class ZstdStream : Stream
             throw new InvalidOperationException("A decompression stream has no source length to set.");
         }
 
-        _encoder.SetSourceLength(length);
+        Begin();
+        try
+        {
+            _encoder.SetSourceLength(length);
+        }
+        finally
+        {
+            End();
+        }
     }
 
     /// <inheritdoc/>
@@ -250,14 +259,22 @@ public sealed class ZstdStream : Stream
             return 0;
         }
 
-        while (true)
+        Begin();
+        try
         {
-            if (Decode(buffer, out int written))
+            while (true)
             {
-                return written;
-            }
+                if (Decode(buffer, out int written))
+                {
+                    return written;
+                }
 
-            Fill(stream.Read(InputBuffer().Span));
+                Fill(stream.Read(InputBuffer().Span));
+            }
+        }
+        finally
+        {
+            End();
         }
     }
 
@@ -278,23 +295,31 @@ public sealed class ZstdStream : Stream
     {
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = Reading();
-        while (true)
+        Begin();
+        try
         {
-            OperationStatus status = DecodeInWindow(out ReadOnlyMemory<byte> content);
-            if (!content.IsEmpty)
+            while (true)
             {
-                destination.Write(content.Span);
-            }
-
-            if (status == OperationStatus.NeedMoreData)
-            {
-                if (_ended)
+                OperationStatus status = DecodeInWindow(out ReadOnlyMemory<byte> content);
+                if (!content.IsEmpty)
                 {
-                    return;
+                    destination.Write(content.Span);
                 }
 
-                Fill(stream.Read(InputBuffer().Span));
+                if (status == OperationStatus.NeedMoreData)
+                {
+                    if (_ended)
+                    {
+                        return;
+                    }
+
+                    Fill(stream.Read(InputBuffer().Span));
+                }
             }
+        }
+        finally
+        {
+            End();
         }
     }
 
@@ -303,7 +328,7 @@ public sealed class ZstdStream : Stream
     {
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = Reading();
-        BeginAsync();
+        Begin();
         try
         {
             while (true)
@@ -330,7 +355,7 @@ public sealed class ZstdStream : Stream
         }
         finally
         {
-            EndAsync();
+            End();
         }
     }
 
@@ -351,7 +376,7 @@ public sealed class ZstdStream : Stream
             return 0;
         }
 
-        BeginAsync();
+        Begin();
         try
         {
             while (true)
@@ -368,7 +393,7 @@ public sealed class ZstdStream : Stream
         }
         finally
         {
-            EndAsync();
+            End();
         }
     }
 
@@ -385,15 +410,23 @@ public sealed class ZstdStream : Stream
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         Stream stream = Writing();
-        while (true)
+        Begin();
+        try
         {
-            OperationStatus status = Encode(buffer, out int consumed, out int written);
-            WriteOutput(stream, written);
-            buffer = buffer.Slice(consumed);
-            if (status == OperationStatus.Done)
+            while (true)
             {
-                return;
+                OperationStatus status = Encode(buffer, out int consumed, out int written);
+                WriteOutput(stream, written);
+                buffer = buffer.Slice(consumed);
+                if (status == OperationStatus.Done)
+                {
+                    return;
+                }
             }
+        }
+        finally
+        {
+            End();
         }
     }
 
@@ -413,7 +446,7 @@ public sealed class ZstdStream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = Writing();
-        BeginAsync();
+        Begin();
         try
         {
             while (true)
@@ -434,7 +467,7 @@ public sealed class ZstdStream : Stream
         }
         finally
         {
-            EndAsync();
+            End();
         }
     }
 
@@ -445,35 +478,44 @@ public sealed class ZstdStream : Stream
     public override void Flush()
     {
         ThrowIfDisposed();
-        EnsureNoAsyncOperation();
-        if (_encoder is null)
-        {
-            return;
-        }
-
-        OperationStatus status;
-        do
-        {
-            status = Checked(_encoder.Flush(OutputBuffer(), out int written));
-            WriteOutput(_stream, written);
-        }
-        while (status != OperationStatus.Done);
-
-        _stream.Flush();
-    }
-
-    /// <inheritdoc cref="Flush()"/>
-    public override async Task FlushAsync(CancellationToken cancellationToken)
-    {
-        ThrowIfDisposed();
-        EnsureNoAsyncOperation();
+        EnsureNoOperation();
         if (_encoder is null)
         {
             return;
         }
 
         Stream stream = _stream;
-        BeginAsync();
+        Begin();
+        try
+        {
+            OperationStatus status;
+            do
+            {
+                status = Checked(_encoder.Flush(OutputBuffer(), out int written));
+                WriteOutput(stream, written);
+            }
+            while (status != OperationStatus.Done);
+
+            stream.Flush();
+        }
+        finally
+        {
+            End();
+        }
+    }
+
+    /// <inheritdoc cref="Flush()"/>
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        EnsureNoOperation();
+        if (_encoder is null)
+        {
+            return;
+        }
+
+        Stream stream = _stream;
+        Begin();
         try
         {
             OperationStatus status;
@@ -492,7 +534,7 @@ public sealed class ZstdStream : Stream
         }
         finally
         {
-            EndAsync();
+            End();
         }
     }
 
@@ -508,18 +550,20 @@ public sealed class ZstdStream : Stream
     /// </summary>
     /// <exception cref="InvalidDataException">The content differs from the source length set.</exception>
     /// <remarks>
-    /// Disposed of while an asynchronous read or write runs, the stream leaves that operation its
-    /// buffers and its codec, which the garbage collector then takes, rather than return them to their
-    /// pools, where the underlying stream could still be filling or sending them; nor does it end the
-    /// frame, whose bytes would go through the same buffer. The operation then fails with an
-    /// <see cref="ObjectDisposedException"/> once the underlying stream completes it.
+    /// Disposed of while a read or a write runs, asynchronously or on another thread, the stream leaves
+    /// that operation its buffers and its codec, which the garbage collector then takes, rather than
+    /// return them to their pools, where the underlying stream could still be filling or sending the
+    /// buffers, and another stream would take the codec the operation still uses; nor does it end the
+    /// frame, whose bytes would go through the same codec and buffer. An asynchronous operation then fails
+    /// with an <see cref="ObjectDisposedException"/> once the underlying stream completes it.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
+        bool holds = TryBeginDisposal();
         bool ended = false;
         try
         {
-            if (disposing && !AsyncOperationActive && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -534,9 +578,19 @@ public sealed class ZstdStream : Stream
         }
         finally
         {
-            if (disposing)
+            try
             {
-                Release(ended)?.Dispose();
+                if (disposing)
+                {
+                    Release(ended, holds)?.Dispose();
+                }
+            }
+            finally
+            {
+                if (holds)
+                {
+                    End();
+                }
             }
 
             base.Dispose(disposing);
@@ -546,10 +600,11 @@ public sealed class ZstdStream : Stream
     /// <inheritdoc cref="Dispose(bool)"/>
     public override async ValueTask DisposeAsync()
     {
+        bool holds = TryBeginDisposal();
         bool ended = false;
         try
         {
-            if (!AsyncOperationActive && _stream is { } stream && _encoder is not null)
+            if (holds && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -567,7 +622,20 @@ public sealed class ZstdStream : Stream
         }
         finally
         {
-            if (Release(ended) is { } stream)
+            Stream? stream;
+            try
+            {
+                stream = Release(ended, holds);
+            }
+            finally
+            {
+                if (holds)
+                {
+                    End();
+                }
+            }
+
+            if (stream is not null)
             {
                 await stream.DisposeAsync().ConfigureAwait(false);
             }
@@ -600,40 +668,50 @@ public sealed class ZstdStream : Stream
     private Stream Reading()
     {
         ThrowIfDisposed();
-        EnsureNoAsyncOperation();
+        EnsureNoOperation();
         return _decoder is not null ? _stream : throw new InvalidOperationException("A compression stream cannot be read.");
     }
 
     private Stream Writing()
     {
         ThrowIfDisposed();
-        EnsureNoAsyncOperation();
+        EnsureNoOperation();
         return _encoder is not null ? _stream : throw new InvalidOperationException("A decompression stream cannot be written.");
     }
 
     [MemberNotNull(nameof(_stream))]
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_stream is null, this);
 
-    /// <summary>Whether an asynchronous read, write, flush or copy is running.</summary>
-    private bool AsyncOperationActive => Volatile.Read(ref _asyncOperation) != 0;
+    /// <summary>Whether a read, write, flush or copy is running, synchronous or asynchronous, or the disposal.</summary>
+    private bool OperationActive => Volatile.Read(ref _operation) != 0;
 
     /// <summary>
-    /// An asynchronous operation begins: none may run beside it, as with System.IO.Compression's streams,
-    /// which a second one would corrupt, the codec and the buffers being the stream's own.
+    /// An operation begins: none may run beside it, synchronous or asynchronous, which a second one would
+    /// corrupt, the codec and the buffers being the stream's own. The stream disposed of meanwhile makes it
+    /// throw, once it holds the codec, so that none runs with a codec gone back to the pool.
     /// </summary>
-    private void BeginAsync()
+    private void Begin()
     {
-        if (Interlocked.Exchange(ref _asyncOperation, 1) != 0)
+        if (Interlocked.Exchange(ref _operation, 1) != 0)
         {
             ThrowOperationActive();
         }
+
+        if (_stream is null)
+        {
+            End();
+            ThrowIfDisposed();
+        }
     }
 
-    private void EndAsync() => Volatile.Write(ref _asyncOperation, 0);
+    private void End() => Volatile.Write(ref _operation, 0);
 
-    private void EnsureNoAsyncOperation()
+    /// <summary>Starts the stream's disposal: whether it holds the codec, no operation running.</summary>
+    private bool TryBeginDisposal() => Interlocked.CompareExchange(ref _operation, 1, 0) == 0;
+
+    private void EnsureNoOperation()
     {
-        if (AsyncOperationActive)
+        if (OperationActive)
         {
             ThrowOperationActive();
         }
@@ -641,7 +719,7 @@ public sealed class ZstdStream : Stream
 
     [DoesNotReturn]
     private static void ThrowOperationActive() =>
-        throw new InvalidOperationException("An asynchronous operation is still running on this stream: one at a time.");
+        throw new InvalidOperationException("Another operation is still running on this stream, on another thread or asynchronously: one at a time.");
 
     /// <summary>
     /// The stream, let go of: returned to be disposed of unless left open; the buffers returned, and the
@@ -649,7 +727,7 @@ public sealed class ZstdStream : Stream
     /// only: a stream let go of has nothing left to release. Disposed of during an asynchronous operation,
     /// the stream leaves that operation its buffers and its codec, which then go to the garbage collector.
     /// </summary>
-    private Stream? Release(bool ended)
+    private Stream? Release(bool ended, bool holds)
     {
         Stream? stream = _stream;
         if (stream is null)
@@ -658,7 +736,7 @@ public sealed class ZstdStream : Stream
         }
 
         _stream = null;
-        if (AsyncOperationActive)
+        if (!holds)
         {
             return _leaveOpen ? null : stream;
         }

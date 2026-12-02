@@ -28,10 +28,10 @@ public sealed class LzmaDecompressor
     private readonly LzmaSymbolDecoder _lzma = new();
 
     /// <summary>Creates a decompressor.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public LzmaDecompressor()
     {
-        LittleEndian.Require();
+        Platform.Require();
     }
 
     /// <summary>

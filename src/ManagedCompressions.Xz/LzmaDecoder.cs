@@ -79,17 +79,17 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     private nint _dictionarySize;
 
     /// <summary>Creates a decoder for dictionaries of up to <see cref="XzDecompressionOptions.DefaultMaxDictionarySize"/>.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public LzmaDecoder()
         : this(null)
     {
     }
 
     /// <summary>Creates a decoder with <paramref name="options"/>, which are read once, here: <see cref="XzDecompressionOptions.MaxDictionarySize"/>.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public LzmaDecoder(XzDecompressionOptions? options)
     {
-        LittleEndian.Require();
+        Platform.Require();
         _maxDictionarySize = options?.MaxDictionarySize ?? XzDecompressionOptions.DefaultMaxDictionarySize;
         Reset();
     }
@@ -101,7 +101,7 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     /// </summary>
     internal LzmaDecoder(byte properties, uint dictionary, ulong size, XzDecompressionOptions? options)
     {
-        LittleEndian.Require();
+        Platform.Require();
         _maxDictionarySize = options?.MaxDictionarySize ?? XzDecompressionOptions.DefaultMaxDictionarySize;
         _raw = true;
         _rawProperties = properties;

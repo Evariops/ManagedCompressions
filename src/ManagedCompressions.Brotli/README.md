@@ -139,7 +139,7 @@ come from `ArrayPool<byte>.Shared` and go back when it is disposed.
 | Shared dictionaries | no (RFC 9841) |
 | Streaming | `BrotliCompressionStream`, both ways; `BrotliStreamEncoder`, brotli's streamed bytes, flushes included; `BrotliStreamDecoder`, any size, its memory bounded by the window and a meta-block |
 | Validation | accepts and refuses what brotli 1.1.1 does, with its error codes |
-| Processors | little-endian: x64 and arm64; big-endian refused |
+| Processors | little-endian, in 64-bit processes: x64 and arm64; 32-bit processes and big-endian processors refused |
 
 Two pairs of brotli's error codes, which depend on the state of brotli's ring buffer when it finds the
 error, are one value each here: `BrotliError.BlockLength` for `FORMAT_BLOCK_LENGTH_1` and `_2`, and

@@ -28,7 +28,7 @@ public sealed partial class XzCompressor
 
     /// <summary>Creates a compressor at <paramref name="preset"/>, 0 to 9, with a CRC64 check.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="preset"/> is not 0 to 9.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public XzCompressor(int preset = 6)
         : this(new XzCompressionOptions { Preset = preset })
     {
@@ -37,11 +37,11 @@ public sealed partial class XzCompressor
     /// <summary>Creates a compressor with <paramref name="options"/>, which are read once, here.</summary>
     /// <exception cref="ArgumentNullException"><paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException">The LZMA2 options set <c>lc + lp</c> over 4, or more than three filters come before LZMA2.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public XzCompressor(XzCompressionOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
-        LittleEndian.Require();
+        Platform.Require();
         _options = options.EncoderOptions();
         _check = (int)options.Check;
         _filters = options.FilterChain();

@@ -197,6 +197,29 @@ public sealed class StreamMisuseTests
         Assert.True(firstOut.ToArray().AsSpan().SequenceEqual(secondOut.ToArray()));
     }
 
+    /// <summary>
+    /// Disposed of on one thread while a read or a write runs on another, blocked in the underlying
+    /// stream: the call keeps its codec and buffers, another call is refused, and the streams opened next
+    /// get neither (see <see cref="ManagedCompressions.Tests.DisposalDuringACall"/>).
+    /// </summary>
+    [Fact]
+    public void A_stream_disposed_of_during_a_call_on_another_thread_leaves_the_call_its_codec()
+    {
+        byte[] content = Lz4BlockTests.Shaped(new Random(77), 3_000_000, 2);
+        ManagedCompressions.Tests.DisposalDuringACall.Read(s => new Lz4Stream(s, CompressionMode.Decompress), "_decoder", content, Compress(content));
+        byte[] noise = new byte[3_000_000];
+        new Random(78).NextBytes(noise);
+        ManagedCompressions.Tests.DisposalDuringACall.Write(s => new Lz4Stream(s, CompressionLevel.Fastest), "_encoder", noise, Decompress);
+    }
+
+    private static byte[] Decompress(byte[] frame)
+    {
+        using var lz4 = new Lz4Stream(new MemoryStream(frame), CompressionMode.Decompress);
+        var content = new MemoryStream();
+        lz4.CopyTo(content);
+        return content.ToArray();
+    }
+
     private static byte[] MakeContent()
     {
         byte[] content = new byte[300_000];

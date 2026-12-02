@@ -18,6 +18,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="../Shared/DisposalDuringACall.cs" Link="Shared/DisposalDuringACall.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="../xunit.runner.json" Link="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

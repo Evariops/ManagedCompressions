@@ -90,6 +90,30 @@ public sealed class StreamMisuseTests
         Assert.Throws<ObjectDisposedException>(() => compress.Flush());
     }
 
+    /// <summary>
+    /// Disposed of on one thread while a read or a write runs on another, blocked in the underlying
+    /// stream: the call keeps its codec and the decoder's pooled buffers, another call is refused, and the
+    /// streams opened next get none of them (see <see cref="ManagedCompressions.Tests.DisposalDuringACall"/>).
+    /// </summary>
+    [Fact]
+    public void A_stream_disposed_of_during_a_call_on_another_thread_leaves_the_call_its_codec()
+    {
+        byte[] content = new byte[3_000_000];
+        new Random(77).NextBytes(content.AsSpan(0, 1_000_000));
+        ManagedCompressions.Tests.DisposalDuringACall.Read(s => new BrotliCompressionStream(s, CompressionMode.Decompress), "_decoder", content, Compress(content));
+        byte[] noise = new byte[3_000_000];
+        new Random(78).NextBytes(noise);
+        ManagedCompressions.Tests.DisposalDuringACall.Write(s => new BrotliCompressionStream(s, CompressionLevel.Fastest), "_encoder", noise, Decompress);
+    }
+
+    private static byte[] Decompress(byte[] stream)
+    {
+        using var brotli = new BrotliCompressionStream(new MemoryStream(stream), CompressionMode.Decompress);
+        var content = new MemoryStream();
+        brotli.CopyTo(content);
+        return content.ToArray();
+    }
+
     private static byte[] MakeContent()
     {
         byte[] content = new byte[300_000];

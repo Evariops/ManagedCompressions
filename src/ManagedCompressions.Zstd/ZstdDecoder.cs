@@ -88,7 +88,7 @@ public sealed class ZstdDecoder
     private ulong _produced;
 
     /// <summary>Creates a decoder without a dictionary, for windows of up to <see cref="ZstdDecompressionOptions.DefaultMaxWindowLog"/>.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public ZstdDecoder()
         : this(new ZstdDecompressor(), ZstdDecompressionOptions.DefaultMaxWindowLog)
     {

@@ -56,10 +56,10 @@ public sealed unsafe class BrotliStreamEncoder
     /// <param name="windowLog">The window, as a power of two, from <see cref="BrotliCompressor.MinWindowLog"/> to <see cref="BrotliCompressor.MaxWindowLog"/>.</param>
     /// <param name="mode">What the input is.</param>
     /// <exception cref="ArgumentOutOfRangeException">A parameter is out of its range.</exception>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit.</exception>
     public BrotliStreamEncoder(int quality, int windowLog = BrotliCompressor.DefaultWindowLog, BrotliMode mode = BrotliMode.Generic)
     {
-        LittleEndian.Require();
+        Platform.Require();
         ArgumentOutOfRangeException.ThrowIfLessThan(quality, BrotliCompressor.MinQuality);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(quality, BrotliCompressor.MaxQuality);
         ArgumentOutOfRangeException.ThrowIfLessThan(windowLog, BrotliCompressor.MinWindowLog);

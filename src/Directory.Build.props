@@ -4,7 +4,7 @@
 
   <!-- What the libraries share, compiled into each of them as internal types: the assertions of their
        accesses without bounds checks (Shared/Bounds.cs), and their refusal of big-endian processors
-       (Shared/LittleEndian.cs). -->
+       and 32-bit processes (Shared/Platform.cs). -->
   <ItemGroup>
     <Compile Include="$(MSBuildThisFileDirectory)Shared/*.cs" Link="Shared/%(Filename)%(Extension)" />
   </ItemGroup>

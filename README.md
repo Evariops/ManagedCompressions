@@ -374,13 +374,14 @@ x64 alike.
 | Parallel compression | `CompressAsync`, libzstd's multithreaded frames | no | – | `CompressAsync`, liblzma's multithreaded files (`xz -T`); their blocks decode in parallel (`DecompressAsync`) |
 | Streaming | decompression (`ZstdDecoder`), any size, its memory bounded by the window; compression (`ZstdEncoder`), libzstd's streamed frames; `ZstdStream`, both ways | frames: compression (`Lz4FrameEncoder`), lz4frame's streamed bytes; decompression (`Lz4FrameDecoder`), any size, its memory bounded by a block; `Lz4Stream`, both ways | `BrotliCompressionStream`, both ways; compression (`BrotliStreamEncoder`), brotli's streamed bytes; decompression (`BrotliStreamDecoder`), any size, its memory bounded by the window and a meta-block | compression (`XzEncoder`), liblzma's streamed bytes; decompression (`XzDecoder`), any size, its memory bounded by the dictionary a block declares; `XzStream`, both ways |
 | Validation | accepts and refuses what libzstd does | refuses any literal or match past either end; frames: accepts and refuses what lz4frame does, with its error codes | accepts and refuses what brotli 1.1.1 does, with its error codes; refuses the large window | accepts and refuses what liblzma 5.8.4 does, with the check that failed |
-| Processors | little-endian: x64 and arm64; 32-bit x86, checked by hand; big-endian refused | the same | the same | the same |
+| Processors | little-endian, in 64-bit processes: x64 and arm64; 32-bit processes and big-endian processors refused | the same | the same | the same |
 
 Not supported: lz4frame's multithreaded compression, Brotli's large window and shared
 dictionaries, lzip's `.lz` files, one-shot inputs over 2 GiB
 (`ZstdEncoder`, `BrotliStreamEncoder` and `XzEncoder` stream them), libzstd's finer parameters
-(strategy, hash and chain logs, target block size), and big-endian processors (IBM Z), where the
-constructors throw `PlatformNotSupportedException`. WebAssembly has not been tried.
+(strategy, hash and chain logs, target block size), big-endian processors (IBM Z) and 32-bit processes
+(x86, 32-bit Arm, WebAssembly), where the constructors throw `PlatformNotSupportedException`: the
+codecs compare pointers that 32-bit addresses would let wrap around, and nothing tests them there.
 
 ## Unsafe code, and what checks it
 

@@ -24,6 +24,44 @@ internal static class Lz4Scan
         _ => throw new ArgumentOutOfRangeException(nameof(code), code, "an error decoding does not return"),
     };
 
+    /// <summary>
+    /// Whether the decoder refused <paramref name="frame"/> for its size (<see cref="Lz4Error.FrameSizeWrong"/>)
+    /// where lz4 1.11.1, which checks the declared content size only at the end mark, gave out more
+    /// content than the frame declares (<paramref name="lz4Content"/> bytes), or would have, given the
+    /// rest of a stored block the frame is cut inside of, before it ended, refused it otherwise, or ran
+    /// out of input: the decoder refuses the first block past the declared size, as lz4 since its
+    /// commit 1fe360b, a stored one at its header.
+    /// </summary>
+    public static bool RefusedPastDeclaredSize(ReadOnlySpan<byte> frame, System.Buffers.OperationStatus status, Lz4Error error, int lz4Content) =>
+        status == System.Buffers.OperationStatus.InvalidData && error == Lz4Error.FrameSizeWrong
+        && Lz4Frame.TryGetFrameInfo(frame, out Lz4FrameInfo info) && info.ContentSize is ulong declared && declared > 0
+        && (ulong)lz4Content + MissingStoredBytes(frame, info) > declared;
+
+    /// <summary>The bytes a frame cut inside a stored block lacks of it: its header announces them; 0 otherwise.</summary>
+    private static ulong MissingStoredBytes(ReadOnlySpan<byte> frame, Lz4FrameInfo info)
+    {
+        int position = info.HeaderLength;
+        while (position + 4 <= frame.Length)
+        {
+            uint header = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(frame[position..]);
+            if (header == 0)
+            {
+                return 0;
+            }
+
+            long size = header & 0x7FFF_FFFF;
+            position += 4;
+            if (position + size > frame.Length)
+            {
+                return (header & 0x8000_0000) != 0 ? (ulong)(position + size - frame.Length) : 0;
+            }
+
+            position += (int)size + (info.BlockChecksum ? 4 : 0);
+        }
+
+        return 0;
+    }
+
     /// <summary>Whether a compressed block of the frame, read as the format lays them out, holds a match at offset zero.</summary>
     public static bool FrameHasZeroOffset(ReadOnlySpan<byte> frame)
     {

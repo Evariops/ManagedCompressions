@@ -41,8 +41,8 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable
     private bool _failed;
 
     /// <summary>Creates a decoder.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian.</exception>
-    public BrotliStreamDecoder() => LittleEndian.Require();
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit.</exception>
+    public BrotliStreamDecoder() => Platform.Require();
 
     /// <summary>Why the stream was refused: brotli's error code; <see cref="BrotliError.None"/> otherwise.</summary>
     public BrotliError LastError => _decoder.LastError;

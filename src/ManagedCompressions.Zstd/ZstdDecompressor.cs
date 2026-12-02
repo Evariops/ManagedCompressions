@@ -85,10 +85,10 @@ public sealed partial class ZstdDecompressor
     private bool _prefix;
 
     /// <summary>Creates a decoder without a dictionary.</summary>
-    /// <exception cref="PlatformNotSupportedException">The processor is big-endian: see the README.</exception>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public ZstdDecompressor()
     {
-        LittleEndian.Require();
+        Platform.Require();
         _huffman = new HuffmanTable();
         _sequenceTables = new SequenceTableSet();
         _currentHuffman = _huffman;

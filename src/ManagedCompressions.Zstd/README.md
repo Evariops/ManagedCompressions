@@ -307,9 +307,10 @@ The limitations are these:
 - Compression takes the level, the window, the long-distance matcher, the checksum, the header's flags
   and a dictionary. libzstd's finer parameters (the strategy, the hash and chain logs, the target block
   size) are not exposed.
-- The processor must be little-endian: the codec reads the format's fields in the processor's byte
-  order. On a big-endian one (IBM Z), the constructors throw `PlatformNotSupportedException`. 32-bit
-  x86 has been checked by hand: it writes the same frames as x64. WebAssembly has not been tried.
+- The processor must be little-endian, and the process 64-bit: the codec reads the format's fields in
+  the processor's byte order, and compares pointers that 32-bit addresses would let wrap around. On a
+  big-endian processor (IBM Z) or in a 32-bit process (x86, 32-bit Arm, WebAssembly), the constructors
+  throw `PlatformNotSupportedException`.
 
 ## Performance
 

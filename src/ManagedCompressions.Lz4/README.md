@@ -129,7 +129,9 @@ the frame decoder:
   content would depend on the destination's previous bytes.
 
 Everything else in a frame (its header, block sizes, checksums, content size, end mark) is judged as
-`LZ4F_decompress` judges it, with the same error (`Lz4FrameDecoder.LastError`).
+`LZ4F_decompress` judges it, with the same error (`Lz4FrameDecoder.LastError`). A frame whose blocks
+hold more than its declared content size is refused at the first block past it, as lz4 does since its
+commit 1fe360b (1.11.1 refuses it at the end mark, all its content given out).
 
 Not supported: lz4frame's multithreaded compression (`nbWorkers`), random access within a frame
 (`LZ4F_seek`), and writing legacy frames.
