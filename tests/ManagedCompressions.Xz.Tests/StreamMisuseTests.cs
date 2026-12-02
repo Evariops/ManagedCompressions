@@ -324,6 +324,33 @@ public sealed class StreamMisuseTests
         }
     }
 
+    /// <summary>
+    /// Disposed of on one thread while a read or a write runs on another, blocked in the underlying
+    /// stream: the call keeps its codec and buffers, another call is refused, and the streams opened next
+    /// get neither (see <see cref="ManagedCompressions.Tests.DisposalDuringACall"/>).
+    /// </summary>
+    [Fact]
+    public void A_stream_disposed_of_during_a_call_on_another_thread_leaves_the_call_its_codec()
+    {
+        byte[] content = Shapes.Make(new Random(77), 3_000_000, 2);
+        byte[] noise = new byte[3_000_000];
+        new Random(78).NextBytes(noise);
+        ManagedCompressions.Tests.DisposalDuringACall.Read(s => new XzStream(s, CompressionMode.Decompress), "_decoder", content, CompressXz(content));
+        ManagedCompressions.Tests.DisposalDuringACall.Write(s => new XzStream(s, CompressionLevel.Fastest), "_encoder", noise, file => ReadAll(new XzStream(new MemoryStream(file), CompressionMode.Decompress)));
+        ManagedCompressions.Tests.DisposalDuringACall.Read(s => new LzmaStream(s, CompressionMode.Decompress), "_decoder", content, LzmaDecompressorTests.Encode(content, 0, LzmaDecompressorTests.Ending.Marker));
+        ManagedCompressions.Tests.DisposalDuringACall.Write(s => new LzmaStream(s, CompressionLevel.Fastest), "_encoder", noise, file => ReadAll(new LzmaStream(new MemoryStream(file), CompressionMode.Decompress)));
+
+        static byte[] ReadAll(Stream stream)
+        {
+            using (stream)
+            {
+                var content = new MemoryStream();
+                stream.CopyTo(content);
+                return content.ToArray();
+            }
+        }
+    }
+
     private static IEnumerable<(byte[] File, Func<Stream, Stream> Open)> Readers() =>
     [
         (XzFile, s => new XzStream(s, CompressionMode.Decompress)),

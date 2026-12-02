@@ -46,9 +46,10 @@ namespace ManagedCompressions.Xz;
 /// and lets go of those no stream took between two gen 2 collections.
 /// </para>
 /// <para>
-/// Not thread-safe, as streams are not; and one asynchronous operation at a time, as with
-/// System.IO.Compression's streams: another one meanwhile, or a synchronous one, throws
-/// <see cref="InvalidOperationException"/>.
+/// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
+/// one meanwhile, on any thread, throws <see cref="InvalidOperationException"/>, rather than run the
+/// codec twice at once; a disposal meanwhile leaves the running operation its codec and buffers.
+/// System.IO.Compression's streams throw so for asynchronous operations.
 /// </para>
 /// </remarks>
 public sealed class XzStream : Stream
@@ -76,7 +77,7 @@ public sealed class XzStream : Stream
     private bool _ended;
 
     /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
-    private int _asyncOperation;
+    private int _operation;
 
     /// <summary>
     /// Compresses into <paramref name="stream"/> at xz's default preset, or decompresses from it; the
@@ -228,7 +229,7 @@ public sealed class XzStream : Stream
     /// <exception cref="InvalidDataException">The data is not valid <c>.xz</c>, or ends inside a stream.</exception>
     public override int Read(Span<byte> buffer)
     {
-        EnsureNoAsync();
+        EnsureNoOperation();
         Stream stream = EnsureOpen();
         XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
         if (buffer.IsEmpty)
@@ -236,18 +237,26 @@ public sealed class XzStream : Stream
             return 0;
         }
 
-        while (true)
+        Begin();
+        try
         {
-            if (_inputStart == _inputEnd && !_ended)
+            while (true)
             {
-                _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
-                Filled(stream.Read(_buffer, 0, InputSize));
-            }
+                if (_inputStart == _inputEnd && !_ended)
+                {
+                    _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                    Filled(stream.Read(_buffer, 0, InputSize));
+                }
 
-            if (Decode(decoder, buffer, out int written))
-            {
-                return written;
+                if (Decode(decoder, buffer, out int written))
+                {
+                    return written;
+                }
             }
+        }
+        finally
+        {
+            End();
         }
     }
 
@@ -264,7 +273,7 @@ public sealed class XzStream : Stream
     {
         Stream stream = EnsureOpen();
         XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
-        BeginAsync();
+        Begin();
         try
         {
             if (buffer.IsEmpty)
@@ -289,7 +298,7 @@ public sealed class XzStream : Stream
         }
         finally
         {
-            Volatile.Write(ref _asyncOperation, 0);
+            End();
         }
     }
 
@@ -306,34 +315,42 @@ public sealed class XzStream : Stream
     public override void CopyTo(Stream destination, int bufferSize)
     {
         ValidateCopyToArguments(destination, bufferSize);
-        EnsureNoAsync();
+        EnsureNoOperation();
         Stream stream = EnsureOpen();
         XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
-        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        Begin();
         try
         {
-            while (true)
+            byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+            try
             {
-                if (_inputStart == _inputEnd && !_ended)
+                while (true)
                 {
-                    _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
-                    Filled(stream.Read(_buffer, 0, InputSize));
-                }
-
-                if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
-                {
-                    if (written == 0)
+                    if (_inputStart == _inputEnd && !_ended)
                     {
-                        return;
+                        _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
+                        Filled(stream.Read(_buffer, 0, InputSize));
                     }
 
-                    destination.Write(content, 0, written);
+                    if (Decode(decoder, content.AsSpan(0, CopySize), out int written))
+                    {
+                        if (written == 0)
+                        {
+                            return;
+                        }
+
+                        destination.Write(content, 0, written);
+                    }
                 }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(content);
             }
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(content);
+            End();
         }
     }
 
@@ -343,7 +360,7 @@ public sealed class XzStream : Stream
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = EnsureOpen();
         XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
-        BeginAsync();
+        Begin();
         byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
         try
         {
@@ -371,7 +388,7 @@ public sealed class XzStream : Stream
         finally
         {
             ArrayPool<byte>.Shared.Return(content);
-            Volatile.Write(ref _asyncOperation, 0);
+            End();
         }
     }
 
@@ -388,18 +405,26 @@ public sealed class XzStream : Stream
     /// <inheritdoc/>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        EnsureNoAsync();
+        EnsureNoOperation();
         Stream stream = EnsureOpen();
         XzEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
-        _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
-        while (!buffer.IsEmpty)
+        Begin();
+        try
         {
-            encoder.Compress(buffer, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
-            buffer = buffer[consumed..];
-            if (written > 0)
+            _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            while (!buffer.IsEmpty)
             {
-                stream.Write(_buffer, 0, written);
+                encoder.Compress(buffer, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
+                buffer = buffer[consumed..];
+                if (written > 0)
+                {
+                    stream.Write(_buffer, 0, written);
+                }
             }
+        }
+        finally
+        {
+            End();
         }
     }
 
@@ -415,7 +440,7 @@ public sealed class XzStream : Stream
     {
         Stream stream = EnsureOpen();
         XzEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
-        BeginAsync();
+        Begin();
         try
         {
             _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
@@ -432,7 +457,7 @@ public sealed class XzStream : Stream
         }
         finally
         {
-            Volatile.Write(ref _asyncOperation, 0);
+            End();
         }
     }
 
@@ -440,25 +465,33 @@ public sealed class XzStream : Stream
     public override void Flush()
     {
         ThrowIfDisposed();
-        EnsureNoAsync();
+        EnsureNoOperation();
         if (_encoder is null || _stream is null)
         {
             return;
         }
 
-        _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
-        OperationStatus status;
-        do
+        Begin();
+        try
         {
-            status = _encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
-            if (written > 0)
+            _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            OperationStatus status;
+            do
             {
-                _stream.Write(_buffer, 0, written);
+                status = _encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
+                if (written > 0)
+                {
+                    _stream.Write(_buffer, 0, written);
+                }
             }
-        }
-        while (status == OperationStatus.DestinationTooSmall);
+            while (status == OperationStatus.DestinationTooSmall);
 
-        _stream.Flush();
+            _stream.Flush();
+        }
+        finally
+        {
+            End();
+        }
     }
 
     /// <inheritdoc/>
@@ -470,7 +503,7 @@ public sealed class XzStream : Stream
             return;
         }
 
-        BeginAsync();
+        Begin();
         try
         {
             _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
@@ -490,23 +523,25 @@ public sealed class XzStream : Stream
         }
         finally
         {
-            Volatile.Write(ref _asyncOperation, 0);
+            End();
         }
     }
 
     /// <inheritdoc/>
     /// <remarks>
-    /// Disposed of while an asynchronous operation runs, the stream leaves that operation its buffer
-    /// and its codec, which the garbage collector then takes, rather than return them to their pools,
-    /// where the underlying stream could still be filling or sending the buffer; nor does it end the
+    /// Disposed of while an operation runs, asynchronously or on another thread, the stream leaves that
+    /// operation its buffer and its codec, which the garbage collector then takes, rather than return
+    /// them to their pools, where the underlying stream could still be filling or sending the buffer, and
+    /// another stream would take the codec the operation still uses; nor does it end the
     /// stream, whose bytes would go through the same buffer.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
+        bool holds = TryBeginDisposal();
         bool ended = false;
         try
         {
-            if (disposing && _stream is { } stream && _encoder is not null && Volatile.Read(ref _asyncOperation) == 0)
+            if (disposing && holds && _stream is { } stream && _encoder is not null)
             {
                 // The stream's end: its last block, index and footer.
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
@@ -526,9 +561,19 @@ public sealed class XzStream : Stream
         }
         finally
         {
-            if (disposing)
+            try
             {
-                Release(ended)?.Dispose();
+                if (disposing)
+                {
+                    Release(ended, holds)?.Dispose();
+                }
+            }
+            finally
+            {
+                if (holds)
+                {
+                    End();
+                }
             }
 
             base.Dispose(disposing);
@@ -538,10 +583,11 @@ public sealed class XzStream : Stream
     /// <inheritdoc cref="Dispose(bool)"/>
     public override async ValueTask DisposeAsync()
     {
+        bool holds = TryBeginDisposal();
         bool ended = false;
         try
         {
-            if (_stream is { } stream && _encoder is not null && Volatile.Read(ref _asyncOperation) == 0)
+            if (holds && _stream is { } stream && _encoder is not null)
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
@@ -560,7 +606,20 @@ public sealed class XzStream : Stream
         }
         finally
         {
-            if (Release(ended) is { } stream)
+            Stream? stream;
+            try
+            {
+                stream = Release(ended, holds);
+            }
+            finally
+            {
+                if (holds)
+                {
+                    End();
+                }
+            }
+
+            if (stream is not null)
             {
                 await stream.DisposeAsync().ConfigureAwait(false);
             }
@@ -575,7 +634,7 @@ public sealed class XzStream : Stream
     /// cleanly. Once only. Disposed of during an asynchronous operation, the stream leaves that operation
     /// its buffer and its codec.
     /// </summary>
-    private Stream? Release(bool ended)
+    private Stream? Release(bool ended, bool holds)
     {
         Stream? stream = _stream;
         if (stream is null)
@@ -584,7 +643,7 @@ public sealed class XzStream : Stream
         }
 
         _stream = null;
-        if (Volatile.Read(ref _asyncOperation) != 0)
+        if (!holds)
         {
             return _leaveOpen ? null : stream;
         }
@@ -679,19 +738,39 @@ public sealed class XzStream : Stream
     /// <summary>After an await: the stream disposed of meanwhile fails the operation, whose buffer and codec it left to it.</summary>
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_stream is null, this);
 
-    private void BeginAsync()
+    /// <summary>
+    /// Starts an operation, the only one: another one running, on another thread or asynchronously,
+    /// makes it throw. The stream disposed of meanwhile does too, once the operation holds the codec,
+    /// so that none runs with a codec gone back to the pool.
+    /// </summary>
+    private void Begin()
     {
-        if (Interlocked.Exchange(ref _asyncOperation, 1) != 0)
+        if (Interlocked.Exchange(ref _operation, 1) != 0)
         {
-            throw new InvalidOperationException("Another operation is in progress on the stream.");
+            ThrowOperationActive();
+        }
+
+        if (_stream is null)
+        {
+            End();
+            ThrowIfDisposed();
         }
     }
 
-    private void EnsureNoAsync()
+    private void End() => Volatile.Write(ref _operation, 0);
+
+    /// <summary>Starts the stream's disposal: whether it holds the codec, no operation running.</summary>
+    private bool TryBeginDisposal() => Interlocked.CompareExchange(ref _operation, 1, 0) == 0;
+
+    private void EnsureNoOperation()
     {
-        if (Volatile.Read(ref _asyncOperation) != 0)
+        if (Volatile.Read(ref _operation) != 0)
         {
-            throw new InvalidOperationException("Another operation is in progress on the stream.");
+            ThrowOperationActive();
         }
     }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ThrowOperationActive() =>
+        throw new InvalidOperationException("Another operation is still running on this stream, on another thread or asynchronously: one at a time.");
 }

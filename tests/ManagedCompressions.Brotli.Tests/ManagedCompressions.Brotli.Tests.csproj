@@ -24,6 +24,10 @@
 
   <!-- Every test runs beside the others, each row of a theory a test of its own: tests/xunit.runner.json. -->
   <ItemGroup>
+    <Compile Include="../Shared/DisposalDuringACall.cs" Link="Shared/DisposalDuringACall.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <None Include="../xunit.runner.json" Link="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
