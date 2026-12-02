@@ -42,6 +42,9 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
         Header,
         Data,
         End,
+
+        /// <summary>The data is corrupt: what was decoded before the corrupt symbol goes out, then the refusal.</summary>
+        Corrupt,
         Failed,
     }
 
@@ -140,8 +143,8 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     /// whole inside the file, whose content so far has been written.
     /// <see cref="OperationStatus.DestinationTooSmall"/> when the destination is full, with more content
     /// to come. <see cref="OperationStatus.InvalidData"/> when the file is not valid <c>.lzma</c>, or
-    /// data follows its end (see <see cref="LastError"/>): from then on, until <see cref="Reset"/>, the
-    /// decoder refuses every call.
+    /// data follows its end (see <see cref="LastError"/>), once the content decoded before the corrupt
+    /// data has been written: from then on, until <see cref="Reset"/>, the decoder refuses every call.
     /// </returns>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
@@ -176,6 +179,7 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     {
         Stage.End => XzError.None,
         Stage.Failed => LastError,
+        Stage.Corrupt => XzError.CorruptData,
         _ => XzError.Truncated,
     };
 
@@ -236,13 +240,23 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
                             _stage = Stage.End;
                             break;
                         case LzmaStatus.Corrupt:
-                            return Fail(XzError.CorruptData);
+                            // The content before the corrupt symbol goes out first, as liblzma copies what
+                            // it decoded before it fails: all of it, whatever stretch the window let this
+                            // step decode, so that what comes out before the refusal does not depend on the
+                            // window the files before left.
+                            _stage = Stage.Corrupt;
+                            break;
                         case LzmaStatus.InputEnd:
                             return OperationStatus.NeedMoreData;
                     }
 
                     // Paused, short of room or of input: the content goes out, more comes in.
                     break;
+                }
+
+                case Stage.Corrupt:
+                {
+                    return HandOut(destination, ref outPos) ? Fail(XzError.CorruptData) : OperationStatus.DestinationTooSmall;
                 }
 
                 default:

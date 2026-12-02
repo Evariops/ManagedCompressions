@@ -439,6 +439,7 @@ public sealed class XzStream : Stream
     /// <summary>Writes out what the encoder holds, and flushes the underlying stream: <c>LZMA_SYNC_FLUSH</c>.</summary>
     public override void Flush()
     {
+        ThrowIfDisposed();
         EnsureNoAsync();
         if (_encoder is null || _stream is null)
         {
@@ -463,6 +464,7 @@ public sealed class XzStream : Stream
     /// <inheritdoc/>
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
+        ThrowIfDisposed();
         if (_encoder is null || _stream is not { } stream)
         {
             return;
