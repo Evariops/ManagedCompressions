@@ -73,9 +73,10 @@ public sealed class IsolationTests
     /// one thread and on four: new on dirtied memory, and kept after a file decoded to its end, one
     /// abandoned half-way (its blocks still decoding, on four threads) and one refused, with the array
     /// pool filled with one byte then another. Then, on one thread, whole into one destination. On four,
-    /// what a call gives out depends on which blocks the pool has decoded by then, as the remarks say,
-    /// and so does the content before an end of input that cuts a stream short: there, each content
-    /// read is the start of the others.
+    /// what a call gives out depends on which blocks the pool has decoded by then, as the remarks say, and
+    /// so does the content before a refusal at the end of the input (a block whose sizes, corrupted,
+    /// outrun the input among them): the same verdict, the same content for a file that decodes, and
+    /// otherwise contents that are the start of one another.
     /// </summary>
     [Theory]
     [InlineData(1)]
@@ -113,7 +114,8 @@ public sealed class IsolationTests
                 decoder.Reset();
                 if (degree > 1)
                 {
-                    outcomes[run] = [($"in pieces: {verdict}", content)];
+                    // The error alone: how much input a call takes before it depends on the blocks in flight.
+                    outcomes[run] = [($"in pieces: {verdict[..verdict.IndexOf(" at ", StringComparison.Ordinal)]}", content)];
                     continue;
                 }
 
@@ -123,7 +125,7 @@ public sealed class IsolationTests
                 decoder.Reset();
             }
 
-            Count(outcomes, ref differ, ref first, $"file {i}", startsAlike: degree > 1 && outcomes[0][0].Label.Contains(nameof(XzError.Truncated), StringComparison.Ordinal));
+            Count(outcomes, ref differ, ref first, $"file {i}", startsAlike: degree > 1 && outcomes[0][0].Label != $"in pieces: {XzError.None}");
         }
 
         Assert.True(differ == 0, $"of {Trials} files, {differ} decoded otherwise; first: {first}");

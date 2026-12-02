@@ -56,7 +56,7 @@ call and from frame to frame, one that a library's stream (`ZstdStream`, `Lz4Str
 keep, and the compressor `Lz4Block.Compress` keeps for each thread, produce what a new one would: a
 decoder the same content and the same verdict, an encoder the same bytes, so the same size. On several
 threads, what one call of an `XzDecoder` gives out depends on which blocks are decoded by then, and so
-does the content before an end of input that cuts a stream short; never on what came before.
+does the content before a refusal found at the end of the input; never on what came before.
 Nothing they produce comes from memory they did not write in the same call: arrays rented from the
 shared array pool, arrays allocated without clearing, the stack (the libraries skip the clearing of
 their locals), or what the caller's destination held before. Past `bytesWritten`, a decoder that writes
