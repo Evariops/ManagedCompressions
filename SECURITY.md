@@ -50,6 +50,11 @@ default): a block or a header that declares more is refused. An `XzDecoder` also
 together (512 MiB by default). The tests fuzz the decoders with each buffer placed against an
 inaccessible memory page, so that a single byte read or written out of bounds faults.
 
+The libraries run in 64-bit processes on little-endian processors, and refuse to start anywhere else
+(`PlatformNotSupportedException`): their codecs read the formats' fields in the processor's byte order,
+and compare pointers moved by the lengths the input declares, which 32-bit addresses would let wrap
+around past a buffer's end.
+
 ### Isolation
 
 What a codec did before has no bearing on what it does next. A decoder or an encoder kept from call to
@@ -67,11 +72,12 @@ The history a dictionary gives the frames is its content: an offset into the hea
 dictionary is corrupt.
 
 The codecs are not thread-safe: one per thread, or per operation. What the libraries share, the streams'
-pools and the prepared `ZstdDictionary`, serves many threads at once. A stream disposed of on one thread
-while a synchronous call on another still runs may return its codec to the pool while that call uses it:
-dispose of a stream once its calls are done, as any stream asks. A parallel codec given up half-way, by
-a reset, a refusal or the disposal of its stream, waits for its workers before it returns their buffers
-to the shared array pool.
+pools and the prepared `ZstdDictionary`, serves many threads at once. A stream runs one call at a time,
+synchronous or asynchronous: another one meanwhile, on any thread, throws `InvalidOperationException`
+rather than run the codec twice at once; and disposed of while a call runs, a stream leaves that call
+its codec and buffers, which then never go back to the pools another stream takes from. A parallel
+codec given up half-way, by a reset, a refusal or the disposal of its stream, waits for its workers
+before it returns their buffers to the shared array pool.
 
 The tests check each of these properties for every public API, and check that they fail on code changed
 to break them; the fuzzers check them too (`isolation-decompress`, `isolation-compress`).
