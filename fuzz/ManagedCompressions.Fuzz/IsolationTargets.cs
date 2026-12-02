@@ -30,8 +30,12 @@ internal static class IsolationTargets
     private static readonly ZstdDecoder ZstdStream = new();
     private static readonly BrotliDecompressor BrotliOneShot = new();
     private static readonly BrotliStreamDecoder BrotliStream = new();
+    private static readonly Lz4FrameDecoder Lz4Frames = new(new Lz4FrameDecompressionOptions { LegacyFrames = true });
 
-    /// <summary>[codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 3, Zstd one-shot and stream, Brotli one-shot and stream.</summary>
+    /// <summary>
+    /// [codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 4, Zstd one-shot and stream,
+    /// Brotli one-shot and stream, LZ4 frames (legacy ones too).
+    /// </summary>
     public static void Decompress(ReadOnlySpan<byte> input)
     {
         if (!Split(input, out int codec, out ReadOnlySpan<byte> earlier, out ReadOnlySpan<byte> probe))
@@ -39,7 +43,7 @@ internal static class IsolationTargets
             return;
         }
 
-        codec %= 4;
+        codec %= 5;
         var outcomes = new (string Verdict, int Consumed, int Written)[3];
         for (int run = 0; run < 3; run++)
         {
@@ -55,7 +59,8 @@ internal static class IsolationTargets
                 0 => ZstdOneShotRun(run < 2 ? new ZstdDecompressor() : ZstdOneShot, run == 2 ? earlier : default, probe, output),
                 1 => ZstdStreamRun(run < 2 ? new ZstdDecoder() : ZstdStream, run == 2 ? earlier : default, probe, output),
                 2 => BrotliOneShotRun(run < 2 ? new BrotliDecompressor() : BrotliOneShot, run == 2 ? earlier : default, probe, output),
-                _ => BrotliStreamRun(run < 2 ? new BrotliStreamDecoder() : BrotliStream, run == 2 ? earlier : default, probe, output),
+                3 => BrotliStreamRun(run < 2 ? new BrotliStreamDecoder() : BrotliStream, run == 2 ? earlier : default, probe, output),
+                _ => Lz4FrameRun(run < 2 ? new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { LegacyFrames = true }) : Lz4Frames, run == 2 ? earlier : default, probe, output),
             };
         }
 
@@ -63,9 +68,9 @@ internal static class IsolationTargets
     }
 
     /// <summary>
-    /// [codec][level][earlier length, 2 bytes][earlier][probe]: the codec 0 to 4, Zstd one-shot and
-    /// stream, Brotli one-shot and stream, LZ4. The compressed bytes must not depend on what the codec
-    /// compressed before, nor on what the destination held.
+    /// [level][codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 6, Zstd one-shot and
+    /// stream, Brotli one-shot and stream, LZ4 blocks, LZ4 frames one-shot and streamed. The compressed
+    /// bytes must not depend on what the codec compressed before, nor on what the destination held.
     /// </summary>
     public static void Compress(ReadOnlySpan<byte> input)
     {
@@ -75,7 +80,7 @@ internal static class IsolationTargets
         }
 
         int selector = input[0];
-        codec %= 5;
+        codec %= 7;
         var outcomes = new (string Verdict, int Consumed, int Written)[3];
         object reused = Encoder(codec, selector);
         for (int run = 0; run < 3; run++)
@@ -196,6 +201,39 @@ internal static class IsolationTargets
         return ($"{status} {decoder.LastError}", consumed, written);
     }
 
+    /// <summary>
+    /// The earlier input's first frame in pieces into a destination smaller than its content, then,
+    /// without a reset when that frame ended, the probe's first frame whole: a decoder readies itself
+    /// for the next frame at the end of one, from which it must start as a new one does.
+    /// </summary>
+    private static (string, int, int) Lz4FrameRun(Lz4FrameDecoder decoder, ReadOnlySpan<byte> earlier, ReadOnlySpan<byte> probe, Span<byte> output)
+    {
+        decoder.Reset();
+        if (!earlier.IsEmpty)
+        {
+            int at = 0;
+            OperationStatus status;
+            do
+            {
+                status = decoder.Decompress(earlier.Slice(at, Math.Min(earlier.Length - at, 97)), Scratch.AsSpan(0, 1000), out int consumed, out int written);
+                at += consumed;
+                if (consumed == 0 && written == 0 && status != OperationStatus.Done)
+                {
+                    break;
+                }
+            }
+            while (status != OperationStatus.Done && status != OperationStatus.InvalidData && at < earlier.Length);
+
+            if (status != OperationStatus.Done)
+            {
+                decoder.Reset();
+            }
+        }
+
+        OperationStatus result = decoder.Decompress(probe, output[..MaxContent], out int taken, out int wrote);
+        return ($"{result} {decoder.LastError}", taken, wrote);
+    }
+
     /// <summary>A compressor of the codec, at a level the selector picks within the codec's range.</summary>
     private static object Encoder(int codec, int selector) => codec switch
     {
@@ -203,7 +241,19 @@ internal static class IsolationTargets
         1 => new ZstdEncoder(ZstdLevel(selector)),
         2 => new BrotliCompressor(selector % 12, 10 + (selector / 12 % 15)),
         3 => new BrotliStreamEncoder(selector % 12, 10 + (selector / 12 % 15)),
-        _ => new Lz4Compressor((selector % 20) - 7),
+        4 => new Lz4Compressor((selector % 20) - 7),
+        5 => new Lz4FrameCompressor(Lz4FrameOptions(selector)),
+        _ => new Lz4FrameEncoder(Lz4FrameOptions(selector)),
+    };
+
+    /// <summary>LZ4 frame options the selector picks: a level from -5 to 12, then blocks of 64 KiB or 4 MiB, linked or not, checksums or not.</summary>
+    private static Lz4FrameCompressionOptions Lz4FrameOptions(int selector) => new()
+    {
+        Level = (selector % 18) - 5,
+        BlockSize = (selector / 18 & 1) == 0 ? Lz4BlockSize.Max64KB : Lz4BlockSize.Max4MB,
+        IndependentBlocks = (selector / 36 & 1) != 0,
+        ContentChecksum = (selector / 72 & 1) != 0,
+        BlockChecksum = (selector / 144 & 1) != 0,
     };
 
     /// <summary>A Zstandard level from -5 to 21, the selector's.</summary>
@@ -239,11 +289,24 @@ internal static class IsolationTargets
                 return (status.ToString(), consumed, written);
             }
 
-            default:
+            case Lz4Compressor lz4:
             {
-                var lz4 = (Lz4Compressor)encoder;
                 bool done = lz4.TryCompress(source, output, out int written);
                 return (done.ToString(), source.Length, written);
+            }
+
+            case Lz4FrameCompressor frames:
+            {
+                bool done = frames.TryCompress(source, output, out int written);
+                return (done.ToString(), source.Length, written);
+            }
+
+            default:
+            {
+                var stream = (Lz4FrameEncoder)encoder;
+                stream.Reset();
+                OperationStatus status = stream.Compress(source, output, out int consumed, out int written, isFinalBlock: true);
+                return (status.ToString(), consumed, written);
             }
         }
     }
@@ -266,7 +329,7 @@ internal static class IsolationTargets
     public static IEnumerable<byte[]> DecompressSeeds()
     {
         int seed = 1;
-        foreach (int codec in (int[])[0, 1, 2, 3])
+        foreach (int codec in (int[])[0, 1, 2, 3, 4])
         {
             foreach (string kind in (string[])["text", "json", "mixed", "repeats"])
             {
@@ -281,7 +344,7 @@ internal static class IsolationTargets
     public static IEnumerable<byte[]> CompressSeeds()
     {
         int seed = 1;
-        foreach (int codec in (int[])[0, 1, 2, 3, 4])
+        foreach (int codec in (int[])[0, 1, 2, 3, 4, 5, 6])
         {
             foreach (string kind in (string[])["text", "json", "mixed", "repeats"])
             {
@@ -300,9 +363,15 @@ internal static class IsolationTargets
         {
             new ZstdCompressor(3).Compress(content, output, out _, out written);
         }
-        else
+        else if (codec < 4)
         {
             new BrotliCompressor(5, 16).Compress(content, output, out _, out written);
+        }
+        else
+        {
+            var lz4 = new Lz4FrameCompressor(new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max64KB, ContentChecksum = true });
+            output = new byte[lz4.GetMaxCompressedLength(content.Length)];
+            written = lz4.Compress(content, output);
         }
 
         return output.AsSpan(0, written).ToArray();

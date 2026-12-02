@@ -32,9 +32,10 @@ a decompressor's memory is bounded by the format's block size and by the diction
 and its output by the destination the caller passes. A `ZstdDecoder` also holds the window of the frame
 it decodes, which `ZstdDecompressionOptions.MaxWindowLog` bounds: 128 MiB and a block by default. A
 `BrotliDecompressor` holds its prefix codes, at most 256 of each kind and a few megabytes, whatever the
-stream's size: the destination is its window. An `Lz4FrameDecoder` holds a block, gathered, and a window
-of a block and 128 KiB: 8.2 MiB at most, for frames of 4 MiB blocks, and 16.2 MiB for legacy frames,
-read only on request, whatever the frame declares. An `XzDecompressor` holds LZMA's probabilities,
+stream's size: the destination is its window. An `Lz4FrameDecoder` holds what its blocks need as their
+bytes arrive, not what the frame declares: a block, gathered, and a window of 128 KiB and what a block
+decodes to, 255 times its compressed size at most; 8.2 MiB at most for frames of 4 MiB blocks, and
+16.2 MiB for legacy frames, read only on request. An `XzDecompressor` holds LZMA's probabilities,
 28 KiB, whatever the file declares: the destination is its dictionary, and it verifies each index
 against its stream's blocks in constant memory. An `XzDecoder` holds a window of the dictionary a block
 declares and half as much again, at most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB
@@ -45,31 +46,32 @@ written out of bounds faults.
 ### Isolation
 
 What a codec did before has no bearing on what it does next. A decoder or an encoder kept from call to
-call, one that `ZstdStream` takes from the pool every stream of the process shares, and the compressor
-`Lz4Block.Compress` keeps for each thread, produce what a new one would: a decoder the same content and
-the same verdict, an encoder the same bytes, so the same size. Nothing they produce comes from memory
-they did not write in the same call: arrays rented from the shared array pool, arrays allocated without
-clearing, the stack (the libraries skip the clearing of their locals), or what the caller's destination
-held before. Past `bytesWritten`, a decoder that writes into the caller's destination may leave bytes
-there: they come from the input and the content alone. The history a dictionary gives the frames is its
-content: an offset into the header of a zstd-format dictionary is corrupt.
+call and from frame to frame, one that `ZstdStream` or `Lz4Stream` takes from the pool every stream of
+the process shares, and the compressor `Lz4Block.Compress` keeps for each thread, produce what a new one
+would: a decoder the same content and the same verdict, an encoder the same bytes, so the same size.
+Nothing they produce comes from memory they did not write in the same call: arrays rented from the
+shared array pool, arrays allocated without clearing, the stack (the libraries skip the clearing of
+their locals), or what the caller's destination held before. Past `bytesWritten`, a decoder that writes
+into the caller's destination may leave bytes there: they come from the input and the content alone.
+The history a dictionary gives the frames is its content: an offset into the header of a zstd-format
+dictionary is corrupt.
 
-The codecs are not thread-safe: one per thread, or per operation. What the libraries share, the pool of
-`ZstdStream` and the prepared `ZstdDictionary`, serves many threads at once. A `ZstdStream` disposed of
-on one thread while a synchronous call on another still runs may return its codec to the pool while that
-call uses it: dispose of a stream once its calls are done, as any stream asks.
+The codecs are not thread-safe: one per thread, or per operation. What the libraries share, the pools of
+`ZstdStream` and `Lz4Stream` and the prepared `ZstdDictionary`, serves many threads at once. A stream
+disposed of on one thread while a synchronous call on another still runs may return its codec to the
+pool while that call uses it: dispose of a stream once its calls are done, as any stream asks.
 
 The tests check each of these properties for every public API, and check that they fail on code changed
 to break them; the fuzzers check them too (`isolation-decompress`, `isolation-compress`).
 
 ### The formats' rules
 
-The decoders refuse what RFC 8878, RFC 7932 and the LZ4 block format refuse, but for two inputs the
-references accept too: Zstandard Huffman codes of 12 bits, which RFC 8878 caps at 11 and libzstd decodes,
-and LZ4 blocks that break the format's end-of-block rules, which lz4 refuses and these decoders decode
-within their bounds. Elsewhere they are at least as strict as the references, and stricter in places:
-the tests compare them with libzstd 1.5.7 and 1.6.0, with zstd's educational decoder, which follows
-RFC 8878 rather than libzstd, with brotli 1.1.1 and with lz4 1.11.1.
+The decoders refuse what RFC 8878, RFC 7932 and the LZ4 block and frame formats refuse, but for two
+inputs the references accept too: Zstandard Huffman codes of 12 bits, which RFC 8878 caps at 11 and
+libzstd decodes, and LZ4 blocks that break the format's end-of-block rules, which lz4 refuses and these
+decoders decode within their bounds. Elsewhere they are at least as strict as the references, and
+stricter in places: the tests compare them with libzstd 1.5.7 and 1.6.0, with zstd's educational
+decoder, which follows RFC 8878 rather than libzstd, with brotli 1.1.1 and with lz4 1.11.1.
 
 ## What is not
 
