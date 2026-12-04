@@ -1,5 +1,4 @@
 using System;
-using System.IO.Hashing;
 using System.Threading;
 
 namespace ManagedCompressions.Lz4.Internal;
@@ -29,7 +28,7 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
 
     private readonly ManualResetEventSlim _progress = new(initialState: false);
     private readonly ManualResetEventSlim _done = new(initialState: false);
-    private XxHash32? _hash;
+    private Xxh32? _hash;
     private byte* _content;
     private long _published;
     private long _hashed;
@@ -44,7 +43,7 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
     /// <paramref name="content"/>: the memory must stay where it is, and the hash untouched, until
     /// <see cref="Complete"/>.
     /// </summary>
-    public void Start(XxHash32 hash, byte* content)
+    public void Start(Xxh32 hash, byte* content)
     {
         _hash = hash;
         _content = content;

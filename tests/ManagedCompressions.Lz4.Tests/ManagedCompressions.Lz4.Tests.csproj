@@ -11,6 +11,8 @@
 
   <ItemGroup>
     <PackageReference Include="xunit.v3" />
+    <!-- The XXH32 the library's own is checked against. -->
+    <PackageReference Include="System.IO.Hashing" />
   </ItemGroup>
 
   <ItemGroup>

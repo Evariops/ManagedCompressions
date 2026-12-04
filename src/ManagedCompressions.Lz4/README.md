@@ -20,8 +20,7 @@ project.
 
 ## Requirements
 
-ManagedCompressions.Lz4 targets .NET 10 (`net10.0`) and .NET 11 (`net11.0`). Its one dependency is
-System.IO.Hashing, for the frames' XXH32.
+ManagedCompressions.Lz4 targets .NET 10 (`net10.0`) and .NET 11 (`net11.0`), and has no dependency.
 
 ```sh
 dotnet add package ManagedCompressions.Lz4

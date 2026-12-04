@@ -2,7 +2,6 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
-using System.IO.Hashing;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Lz4.Internal;
 using static ManagedCompressions.Lz4.Internal.Lz4FrameFormat;
@@ -47,8 +46,8 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     /// <summary>The last 64 KiB of the caller's dictionary, copied once; null without one.</summary>
     private readonly byte[]? _dictionary;
 
-    private readonly XxHash32 _contentHash = new();
-    private readonly XxHash32 _blockHash = new();
+    private readonly Xxh32 _contentHash = new();
+    private readonly Xxh32 _blockHash = new();
 
     /// <summary>The most threads a call uses: above 1, the content checksum on another one.</summary>
     private readonly int _degree;
@@ -509,7 +508,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                     {
                         dataLength -= ChecksumSize;
                         if (_verifyBlockChecksums
-                            && XxHash32.HashToUInt32(block[..dataLength]) != BinaryPrimitives.ReadUInt32LittleEndian(block[dataLength..]))
+                            && Xxh32.HashToUInt32(block[..dataLength]) != BinaryPrimitives.ReadUInt32LittleEndian(block[dataLength..]))
                         {
                             return Fail(Lz4Error.BlockChecksumInvalid);
                         }
