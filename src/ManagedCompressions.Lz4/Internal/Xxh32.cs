@@ -1,8 +1,11 @@
 using System;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Lz4.Internal;
@@ -85,6 +88,42 @@ internal sealed class Xxh32
         _acc2 = acc2;
         _acc3 = acc3;
         _acc4 = acc4;
+    }
+
+    /// <summary>
+    /// Whether what was appended ends on a whole stripe: the next bytes may then be taken a stripe at a
+    /// time elsewhere, from <see cref="Accumulators"/> (<see cref="Round(Vector128{uint}, Vector128{uint})"/>),
+    /// and given back with <see cref="AppendStripes"/>.
+    /// </summary>
+    public bool AtStripe => _length % StripeSize == 0;
+
+    /// <summary>The four accumulators, a lane each.</summary>
+    public Vector128<uint> Accumulators => Vector128.Create(_acc1, _acc2, _acc3, _acc4);
+
+    /// <summary>
+    /// Appends <paramref name="length"/> bytes, whole stripes, taken elsewhere from <see cref="Accumulators"/>
+    /// at a stripe's end (<see cref="AtStripe"/>): <paramref name="accumulators"/> after them.
+    /// </summary>
+    public void AppendStripes(Vector128<uint> accumulators, int length)
+    {
+        Debug.Assert(AtStripe && length >= 0 && length % StripeSize == 0, "whole stripes, after whole stripes");
+        _acc1 = accumulators.GetElement(0);
+        _acc2 = accumulators.GetElement(1);
+        _acc3 = accumulators.GetElement(2);
+        _acc4 = accumulators.GetElement(3);
+        _length += (ulong)length;
+    }
+
+    /// <summary>
+    /// A stripe into the four accumulators at once, a lane each: what <see cref="Stripes"/> computes in
+    /// four registers. With AVX-512 a rotation is one instruction, elsewhere two shifts and an or.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static Vector128<uint> Round(Vector128<uint> accumulators, Vector128<uint> lanes)
+    {
+        Vector128<uint> sum = accumulators + (lanes * Vector128.Create(Prime2));
+        Vector128<uint> rotated = Avx512F.VL.IsSupported ? Avx512F.VL.RotateLeft(sum, 13) : (sum << 13) | (sum >>> 19);
+        return rotated * Vector128.Create(Prime1);
     }
 
     /// <summary>The hash of what was appended since the last <see cref="Reset"/>; more may be appended after.</summary>

@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Lz4.Internal;
 using static ManagedCompressions.Lz4.Internal.Lz4FrameFormat;
@@ -57,6 +58,12 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
     /// <summary>Where, in this call's destination, the content the helper hashes starts.</summary>
     private int _hashFrom;
+
+    /// <summary>
+    /// The bytes at the start of the block just decoded into the destination that the block decoder
+    /// took into the content checksum as it wrote them (<see cref="DecodeHashing"/>).
+    /// </summary>
+    private int _hashedInPlace;
 
     /// <summary>
     /// The least room a call has for the content to be decoded straight into for the checksum to go to
@@ -666,18 +673,22 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         return OperationStatus.Done;
     }
 
-    /// <summary>The checksum and the remaining size of the frame's content, given content.</summary>
-    private void Produced(ReadOnlySpan<byte> content)
+    /// <summary>
+    /// The checksum and the remaining size of the frame's content, given content whose first
+    /// <paramref name="hashed"/> bytes the block decoder took into the checksum already.
+    /// </summary>
+    private void Produced(ReadOnlySpan<byte> content, int hashed = 0)
     {
         if (_contentChecksum && _verifyContentChecksum)
         {
             if (_parallelHash is { Active: true } helper)
             {
                 // Content from elsewhere than this call's destination: the helper's part first, in order.
+                Debug.Assert(hashed == 0, "no stripes taken while the helper hashes");
                 helper.Complete();
             }
 
-            _contentHash.Append(content);
+            _contentHash.Append(content[hashed..]);
         }
 
         // lz4's frameRemainingSize, which wraps around past the declared size, as a size_t does.
@@ -694,6 +705,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     {
         if (_contentChecksum && _verifyContentChecksum && _degree > 1)
         {
+            Debug.Assert(_hashedInPlace == 0 || !HelperHashes(written, capacity), "the stripes taken while decoding only where this thread hashes");
             if (_parallelHash is { Active: true } helper)
             {
                 helper.Publish(written + decoded - _hashFrom);
@@ -712,8 +724,12 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
             }
         }
 
-        Produced(new ReadOnlySpan<byte>(dst + written, decoded));
+        Produced(new ReadOnlySpan<byte>(dst + written, decoded), _hashedInPlace);
     }
+
+    /// <summary>Whether <see cref="ProducedInPlace"/> hands a block decoded at <paramref name="written"/> to the helper.</summary>
+    private bool HelperHashes(int written, int capacity) =>
+        _degree > 1 && (_parallelHash is { Active: true } || capacity - written >= ParallelHashMin);
 
     /// <summary>
     /// Starts an LZ4 frame whose header <paramref name="rest"/> holds whole and valid, read where it is;
@@ -815,11 +831,16 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         int room = capacity - written;
         int maxBlock = _maxBlockSize;
         bool fits = room >= maxBlock || (_checkSize && _remaining <= (ulong)room);
+        _hashedInPlace = 0;
         fixed (byte* src = block)
         {
             if (fits)
             {
-                int direct = DecodeInto(src, block.Length, dst, written, Math.Min(room, maxBlock));
+                // The content checksum on this thread, at a stripe's end: the block decoder takes the
+                // block's stripes as it writes them, where they cost a fraction of a pass of their own.
+                bool hash = _contentChecksum && _verifyContentChecksum && Vector128.IsHardwareAccelerated
+                    && !HelperHashes(written, capacity) && _contentHash.AtStripe;
+                int direct = DecodeInto(src, block.Length, dst, written, Math.Min(room, maxBlock), hash);
                 if (direct >= 0 || room >= maxBlock)
                 {
                     return direct;
@@ -880,13 +901,19 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         }
     }
 
-    /// <summary>A block decoded into the destination at <paramref name="written"/>, from the content before it.</summary>
-    private int DecodeInto(byte* src, int length, byte* dst, int written, int capacity)
+    /// <summary>
+    /// A block decoded into the destination at <paramref name="written"/>, from the content before it;
+    /// with <paramref name="hash"/>, its stripes into the content checksum where nothing precedes it
+    /// outside the destination (<see cref="DecodeHashing"/>).
+    /// </summary>
+    private int DecodeInto(byte* src, int length, byte* dst, int written, int capacity, bool hash)
     {
         byte* output = dst + written;
         if (!_linked)
         {
-            return DecodeIndependent(src, length, output, capacity);
+            return _dictionary is null || _legacy
+                ? DecodeHashing(src, length, output, capacity, output, hash)
+                : DecodeIndependent(src, length, output, capacity);
         }
 
         // The content before the destination, in the window: as much as the destination lacks of 64 KiB.
@@ -921,7 +948,32 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
             }
         }
 
-        return (int)Lz4Decoder.Decode(src, length, output, capacity, dst, null, 0);
+        return DecodeHashing(src, length, output, capacity, dst, hash);
+    }
+
+    /// <summary>
+    /// A block whose matches reach back to <paramref name="prefixStart"/> at most, decoded at
+    /// <paramref name="output"/>; with <paramref name="hash"/>, its stripes taken into the content
+    /// checksum as it decodes (<see cref="Lz4Decoder.DecodeHashing"/>), the bytes they cover in
+    /// <see cref="_hashedInPlace"/>, and only once the block is decoded.
+    /// </summary>
+    private int DecodeHashing(byte* src, int length, byte* output, int capacity, byte* prefixStart, bool hash)
+    {
+        if (!hash)
+        {
+            return (int)Lz4Decoder.Decode(src, length, output, capacity, prefixStart, null, 0);
+        }
+
+        Vector128<uint> accumulators = _contentHash.Accumulators;
+        nint decoded = Lz4Decoder.DecodeHashing(src, length, output, capacity, prefixStart, ref accumulators, out nint hashed);
+        if (decoded >= 0)
+        {
+            Debug.Assert(hashed >= 0 && hashed <= decoded, "the stripes lie in the block's content");
+            _contentHash.AppendStripes(accumulators, (int)hashed);
+            _hashedInPlace = (int)hashed;
+        }
+
+        return (int)decoded;
     }
 
     /// <summary>A block that decodes on its own, from the dictionary if there is one.</summary>
