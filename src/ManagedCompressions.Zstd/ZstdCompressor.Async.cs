@@ -2,7 +2,6 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.IO.Hashing;
 using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Zstd.Internal;
@@ -78,7 +77,7 @@ public sealed partial class ZstdCompressor
 
         // zstdmt's serial state sums the content as the jobs go: here a task of its own, which reads the
         // source beside the jobs rather than after them all, on one core while the others wait.
-        Task<ulong>? checksum = AppendChecksum && single ? Task.Run(() => XxHash64.HashToUInt64(source.Span), CancellationToken.None) : null;
+        Task<ulong>? checksum = AppendChecksum && single ? Task.Run(() => Xxh64.HashToUInt64(source.Span), CancellationToken.None) : null;
         try
         {
             // Each job writes into the destination itself, at the sum of the bounds of the jobs before it

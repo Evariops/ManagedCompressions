@@ -1,7 +1,6 @@
 using System;
 using System.Buffers.Binary;
 using System.Diagnostics;
-using System.IO.Hashing;
 using ManagedCompressions.Zstd.Internal;
 
 namespace ManagedCompressions.Zstd;
@@ -15,7 +14,7 @@ public sealed unsafe partial class ZstdCompressor
     /// <summary>A chunk that takes the frame past the size pledged for it: libzstd's <c>srcSize_wrong</c>.</summary>
     internal const int PledgedSizeExceeded = -2;
 
-    private XxHash64? _streamChecksum;
+    private Xxh64? _streamChecksum;
     private CompressionParameters _streamParameters;
     private ulong _streamPledged;
     private ulong _streamConsumed;
@@ -90,7 +89,7 @@ public sealed unsafe partial class ZstdCompressor
         _streamWindowStarted = false;
         if (AppendChecksum)
         {
-            _streamChecksum ??= new XxHash64();
+            _streamChecksum ??= new Xxh64();
             _streamChecksum.Reset();
         }
     }

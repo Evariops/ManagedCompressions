@@ -15,6 +15,8 @@
     <PackageReference Include="xunit.v3" />
     <!-- libzstd 1.5.7 as NativeCompressions ships it: the oracle, the same library on every .NET the tests target. -->
     <PackageReference Include="NativeCompressions.Zstandard" />
+    <!-- The XXH64 the library's own is checked against, and the frames the tests build by hand. -->
+    <PackageReference Include="System.IO.Hashing" />
   </ItemGroup>
 
   <ItemGroup>

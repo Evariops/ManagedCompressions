@@ -2,7 +2,6 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
-using System.IO.Hashing;
 using System.Runtime.CompilerServices;
 using ManagedCompressions.Zstd.Internal;
 
@@ -289,7 +288,7 @@ public sealed unsafe partial class ZstdCompressor
 
     /// <summary>The checksum of a frame's content, written after its last job: zstdmt's serial state sums it.</summary>
     private static void WriteChecksum(ReadOnlySpan<byte> content, Span<byte> destination) =>
-        BinaryPrimitives.WriteUInt32LittleEndian(destination, (uint)XxHash64.HashToUInt64(content));
+        BinaryPrimitives.WriteUInt32LittleEndian(destination, (uint)Xxh64.HashToUInt64(content));
 
     /// <summary>
     /// libzstd's <c>targetSectionSize</c> (<c>ZSTDMT_initCStream_internal</c>): the size of every job but

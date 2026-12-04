@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
-using System.IO.Hashing;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Zstd.Internal;
 
@@ -638,7 +637,7 @@ public sealed partial class ZstdDecompressor
             }
 
             uint expected = BinaryPrimitives.ReadUInt32LittleEndian(source.Slice(ip));
-            uint actual = _checksumHelper is { } helper ? (uint)helper.Finish(op) : (uint)XxHash64.HashToUInt64(destination.Slice(0, op));
+            uint actual = _checksumHelper is { } helper ? (uint)helper.Finish(op) : (uint)Xxh64.HashToUInt64(destination.Slice(0, op));
             if (actual != expected)
             {
                 return Fail(ZstdError.ChecksumMismatch);
