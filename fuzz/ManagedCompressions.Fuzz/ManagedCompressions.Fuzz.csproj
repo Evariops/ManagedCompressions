@@ -2,7 +2,7 @@
 
   <!-- Coverage-guided fuzzing of the libraries: libFuzzer drives it through SharpFuzz, which
        instruments the libraries' assemblies after publish (see README.md). The oracles are the native
-       library NativeCompressions ships for zstd 1.5.7, and lz4 (liblz4_ref), brotli 1.1.1
+       library NativeCompressions ships for zstd 1.6.0, and lz4 (liblz4_ref), brotli 1.1.1
        (libbrotli_ref) and liblzma 5.8.4 (liblzma_ref), the tests' own. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -26,7 +26,6 @@
     <ProjectReference Include="../../src/ManagedCompressions.Xz/ManagedCompressions.Xz.csproj" />
     <Compile Include="../../tests/ManagedCompressions.Zstd.Tests/Support/GuardedBuffer.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Zstd.Tests/Support/DataKinds.cs" LinkBase="Shared" />
-    <Compile Include="../../tests/ManagedCompressions.Zstd.Tests/Support/LibzstdDecoder.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Brotli.Tests/Support/NativeBrotli.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Lz4.Tests/Support/NativeLz4.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Lz4.Tests/Support/Lz4Scan.cs" LinkBase="Shared" />

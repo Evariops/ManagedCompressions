@@ -1,7 +1,7 @@
 name: Native references
 description: >-
   What the tests compare against and read, which the repository does not keep (tools/native-ref):
-  libzstd built with threads, libzstd 1.6.0's decoder and zstd's educational decoder, brotli 1.1.1
+  libzstd 1.6.0 built with threads and zstd's educational decoder, brotli 1.1.1
   built as .NET builds it, lz4 with lz4frame, liblzma, and the test data of zstd, brotli and xz. Built
   from their sources, which the scripts check, or restored from the cache of the same scripts on the
   same runner image.
@@ -29,7 +29,6 @@ runs:
       with:
         path: |
           tools/native-ref/out/libzstd_mt.so
-          tools/native-ref/out/libzstd_dec.so
           tools/native-ref/out/libzstd_edu.so
           tools/native-ref/out/libbrotli_ref.so
           tools/native-ref/out/liblz4_ref.so
@@ -39,7 +38,7 @@ runs:
           tests/ManagedCompressions.Xz.Tests/testdata
         key: native-ref-${{ steps.image.outputs.name }}-${{ runner.arch }}-${{ hashFiles('tools/native-ref/*.sh', 'tools/native-ref/*.c', 'tools/native-ref/*.h') }}
 
-    # zstd's golden files and a decodecorpus corpus, written from zstd 1.5.7's release, checked
+    # zstd's golden files and a decodecorpus corpus, written from zstd 1.6.0's release, checked
     # against its SHA-256. With CI=true, a test that misses them fails.
     - name: Write the Zstandard test data
       if: steps.restore.outputs.cache-hit != 'true'
@@ -85,13 +84,6 @@ runs:
       shell: bash
       run: bash tools/native-ref/build.sh mt
 
-    # libzstd 1.6.0's decoder, the decoders' second oracle: 1.5.7's streaming decoder reaches past the
-    # window, which 1.6.0 refuses as ManagedCompressions.Zstd does. Checked against its SHA-256.
-    - name: Build libzstd 1.6.0's decoder
-      if: steps.restore.outputs.cache-hit != 'true'
-      shell: bash
-      run: bash tools/native-ref/build.sh dec
-
     # zstd 1.6.0's educational decoder, which follows RFC 8878 rather than libzstd: the strict oracle.
     - name: Build zstd's educational decoder
       if: steps.restore.outputs.cache-hit != 'true'
@@ -103,7 +95,6 @@ runs:
       with:
         path: |
           tools/native-ref/out/libzstd_mt.so
-          tools/native-ref/out/libzstd_dec.so
           tools/native-ref/out/libzstd_edu.so
           tools/native-ref/out/libbrotli_ref.so
           tools/native-ref/out/liblz4_ref.so
