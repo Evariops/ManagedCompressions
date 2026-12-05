@@ -356,17 +356,22 @@ internal static unsafe class ZstdTargets
     /// <summary>
     /// Whether the streaming decoder may refuse <paramref name="frame"/>, for <paramref name="error"/>,
     /// where libzstd's streaming decoder, ending as <paramref name="theirs"/>, goes past it: a format
-    /// before v0.8; libzstd one-shot's leniency; a window over the limit, which libzstd decodes in one
-    /// pass, but refuses when the frame arrives in pieces; and two frames cut short, which the decoder
-    /// refuses before libzstd can: a block over its maximum size, refused from its header, where libzstd
-    /// waits for the byte of an RLE block, and a content over the declared size, refused from the block
-    /// that takes it past, where libzstd checks the size only after the last block.
+    /// before v0.8; libzstd one-shot's leniency; two checks libzstd skips when it decodes a frame in one
+    /// pass, but makes when the frame arrives in pieces: a window over the limit, and an RLE block in a
+    /// frame that declares no content, whose byte is more than its maximum block size of 0
+    /// (<c>regressions/zstd-stream-decompress/rle-block-in-empty-frame-in-pieces</c>); and two frames cut
+    /// short, which the decoder refuses before libzstd can: a block over its maximum size, refused from
+    /// its header, where libzstd waits for the byte of an RLE block, and a content over the declared
+    /// size, refused from the block that takes it past, where libzstd checks the size only after the last
+    /// block.
     /// </summary>
     private static bool Excused(ZstdError error, Native.StreamEnd theirs, ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
         IsLegacy(frame)
         || error == ZstdError.HuffmanStream
         || (error is ZstdError.BlockTooLarge or ZstdError.ContentSizeMismatch && theirs == Native.StreamEnd.Incomplete)
-        || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, dictionary ? NativeDictionary : null, windowLogMax));
+        || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, dictionary ? NativeDictionary : null, windowLogMax))
+        || (error == ZstdError.BlockTooLarge && theirs == Native.StreamEnd.Decoded
+            && Native.ZstdErrorInPieces(frame, Expected, dictionary ? NativeDictionary : null, windowLogMax) == ZSTD_ErrorCode.ZSTD_error_corruption_detected);
 
     /// <summary>
     /// A piece's size, or a destination's: <paramref name="mode"/> 0, all there is; 1, a byte; 2, up to

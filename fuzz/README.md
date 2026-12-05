@@ -57,7 +57,9 @@ libzstd NativeCompressions ships decodes them, and libFuzzer found one at once:
 
 In pieces, the streaming decoder refuses a few more frames that libzstd's streaming decoder goes past.
 libzstd decodes a frame whose window is over the limit in one pass when it holds the whole frame and room
-for its declared content, as it does with the whole stream; in pieces, both refuse it. And in a stream
+for its declared content, as it does with the whole stream; in pieces, both refuse it. So with a frame
+that declares no content and holds an RLE block, whose byte is more than the frame's maximum block size
+of 0 (`regressions/zstd-stream-decompress/rle-block-in-empty-frame-in-pieces`). And in a stream
 cut short, the decoder refuses two frames that libzstd finds incomplete: an RLE block over the maximum
 size, which the decoder refuses from its header, where libzstd waits for its byte; and a content over
 its declared size, which the decoder refuses from the block that takes it past, where libzstd checks the

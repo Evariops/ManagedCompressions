@@ -125,6 +125,61 @@ internal static unsafe class Native
         }
     }
 
+    /// <summary>
+    /// The error libzstd's streaming decoder gives for <paramref name="stream"/> handed a byte at a time,
+    /// into <paramref name="destination"/>: never whole in one call, a frame is never decoded in one
+    /// pass, which skips some of the checks <c>ZSTD_decompressContinue</c> makes.
+    /// <see cref="ZSTD_ErrorCode.ZSTD_error_no_error"/> when it does not refuse the stream.
+    /// </summary>
+    public static ZSTD_ErrorCode ZstdErrorInPieces(ReadOnlySpan<byte> stream, Span<byte> destination, ZSTD_DDict_s* dictionary, int windowLogMax)
+    {
+        ZSTD_DCtx_s* context = ZstandardNativeMethods.ZSTD_createDCtx();
+        try
+        {
+            Check(ZstandardNativeMethods.ZSTD_DCtx_setParameter(context, ZSTD_dParameter.ZSTD_d_windowLogMax, windowLogMax));
+            if (dictionary != null)
+            {
+                Check(ZstandardNativeMethods.ZSTD_DCtx_refDDict(context, dictionary));
+            }
+
+            fixed (byte* src = stream)
+            fixed (byte* dst = destination)
+            {
+                var output = new ZSTD_outBuffer_s { dst = dst, size = (nuint)destination.Length, pos = 0 };
+                for (int i = 0; i < stream.Length; i++)
+                {
+                    var input = new ZSTD_inBuffer_s { src = src + i, size = 1, pos = 0 };
+                    while (true)
+                    {
+                        nuint wrote = output.pos;
+                        nuint result = ZstandardNativeMethods.ZSTD_decompressStream(context, &output, &input);
+                        if (ZstandardNativeMethods.ZSTD_isError(result) != 0)
+                        {
+                            return ZstandardNativeMethods.ZSTD_getErrorCode(result);
+                        }
+
+                        if (input.pos == input.size || output.pos == wrote)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (input.pos != input.size)
+                    {
+                        // No room left: the rest is not decoded either way.
+                        break;
+                    }
+                }
+            }
+
+            return ZSTD_ErrorCode.ZSTD_error_no_error;
+        }
+        finally
+        {
+            ZstandardNativeMethods.ZSTD_freeDCtx(context);
+        }
+    }
+
     private static StreamEnd DecompressStream(ZSTD_DCtx_s* context, ReadOnlySpan<byte> stream, Span<byte> destination, out int written)
     {
         fixed (byte* src = stream)
