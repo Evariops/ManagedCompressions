@@ -297,7 +297,10 @@ internal sealed unsafe partial class DecodeEngine
             uint entry = literals[bits & LiteralRootMask];
             if ((entry & (SpecialFlag | LinkFlag)) == (SpecialFlag | LinkFlag))
             {
-                entry = literals[Value(entry) + ((uint)(bits >> LiteralRootBits) & literalSubtableMask)];
+                // SAFETY: a link's subtable lies within the table, and its index is masked to the subtable's size.
+                uint index = Value(entry) + ((uint)(bits >> LiteralRootBits) & literalSubtableMask);
+                Bounds.Index((nint)index, LiteralTableSize);
+                entry = literals[index];
             }
 
             int entryBits = (int)(entry & 0x3F);
@@ -343,7 +346,10 @@ internal sealed unsafe partial class DecodeEngine
             uint d = distances[rest & DistanceRootMask];
             if ((d & (SpecialFlag | LinkFlag)) == (SpecialFlag | LinkFlag))
             {
-                d = distances[Value(d) + ((uint)(rest >> DistanceRootBits) & distanceSubtableMask)];
+                // SAFETY: as for the literal/length table.
+                uint index = Value(d) + ((uint)(rest >> DistanceRootBits) & distanceSubtableMask);
+                Bounds.Index((nint)index, DistanceTableSize);
+                d = distances[index];
             }
 
             int distanceBits = (int)(d & 0x3F);
