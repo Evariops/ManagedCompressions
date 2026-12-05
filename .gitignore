@@ -57,7 +57,7 @@ BenchmarkDotNet.Artifacts/
 Thumbs.db
 
 # ---- What the native tools build and the data the tests and benchmarks read ----
-# libzstd 1.5.7 and its timing harness (tools/native-ref/build.sh); zstd's golden files and a
+# libzstd and its timing harness (tools/native-ref/build.sh); zstd's golden files and a
 # decodecorpus corpus (tools/native-ref/testdata.sh); zstd's benchmark data (bench/zstd-corpus.sh).
 # Binary files, written rather than kept.
 tools/native-ref/out/

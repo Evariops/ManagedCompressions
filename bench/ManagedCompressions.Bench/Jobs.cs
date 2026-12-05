@@ -54,7 +54,7 @@ internal static class Jobs
             if (native is not null)
             {
                 Func<byte[], byte[], int> compress = native.WithWorkers(level, degree);
-                candidates.Add(new Candidate(Label("native", degree), $"libzstd 1.5.7 (tools/native-ref build) with {degree} workers", true,
+                candidates.Add(new Candidate(Label("native", degree), $"libzstd 1.6.0 (tools/native-ref build) with {degree} workers", true,
                     (s, d) => compress(content, destination), NoDecompression));
             }
         }
