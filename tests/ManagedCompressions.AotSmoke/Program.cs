@@ -18,8 +18,8 @@ namespace ManagedCompressions.AotSmoke;
 /// <summary>
 /// Round trips through the libraries, as compiled: CI runs this under Native AOT, on x64 and arm64.
 /// Each frame or block must decode back, and must hash to the value below. The compressors write the
-/// bytes of libzstd 1.6.0, lz4 1.11.1 and liblzma 5.8.4, which depend neither on the machine nor on the
-/// instruction sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
+/// bytes of libzstd 1.6.0, lz4 1.11.1 and liblzma 5.8.4, and the zlib compressor its own, which depend
+/// neither on the machine nor on the instruction sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
 /// </summary>
 /// <remarks>Run with <c>--print</c> to print the hashes instead of checking them.</remarks>
 internal static class Program
@@ -50,6 +50,21 @@ internal static class Program
         ["lzma p1"] = "ac4ef4576f778044",
         ["raw Lzma1 p1"] = "2f371e0649efc136",
         ["raw Lzma2 p1"] = "a74a7ea776bc0475",
+        ["zlib Deflate L0"] = "69a4ed1c47d05971",
+        ["zlib Zlib L0"] = "e5a4298aaea9a238",
+        ["zlib Gzip L0"] = "ea517e8b082afec1",
+        ["zlib Deflate L1"] = "19fdf421fd7ccdff",
+        ["zlib Zlib L1"] = "d6120a492b6fc314",
+        ["zlib Gzip L1"] = "e08e59740a2fc14c",
+        ["zlib Deflate L4"] = "d8422b6ec41f757d",
+        ["zlib Zlib L4"] = "a16552a35828f48e",
+        ["zlib Gzip L4"] = "2993a51d0ff0daea",
+        ["zlib Deflate L6"] = "456499803a72f99c",
+        ["zlib Zlib L6"] = "9c3cd9457f600ea0",
+        ["zlib Gzip L6"] = "d0ecec46cef585c2",
+        ["zlib Deflate L9"] = "0fba3fd8101c65b9",
+        ["zlib Zlib L9"] = "41f4d01edbe3d7f4",
+        ["zlib Gzip L9"] = "7b8054df63168a63",
     };
 
     private static int Main(string[] args)
@@ -141,6 +156,25 @@ internal static class Program
             OperationStatus status = new BrotliDecompressor().Decompress(stream.AsSpan(0, size), content, out int consumed, out int written);
             bool decoded = status == OperationStatus.Done && consumed == size && written == input.Length;
             Expect(failures, $"brotli q{quality}", input, decoded ? content : []);
+        }
+
+        // The zlib compressor's streams, its own bytes at each level, decoded back by .NET's ZLibStream and the decompressor.
+        foreach (int level in (int[])[0, 1, 4, 6, 9])
+        {
+            foreach (ZlibFormat format in (ZlibFormat[])[ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip])
+            {
+                var compressor = new ZlibCompressor(level, format);
+                byte[] stream = new byte[ZlibCompressor.GetMaxCompressedLength(text.Length, format)];
+                if (!compressor.TryCompress(text, stream, out int size))
+                {
+                    throw new InvalidOperationException("zlib compression failed");
+                }
+
+                Check($"zlib {format} L{level}", stream.AsSpan(0, size).ToArray());
+                byte[] content = new byte[text.Length];
+                bool decoded = new ZlibDecompressor(format).TryDecompress(stream.AsSpan(0, size), content, out int written) && written == text.Length;
+                Expect(failures, $"zlib {format} L{level}", text, decoded ? content : []);
+            }
         }
 
         // Raw DEFLATE, zlib and gzip streams that zlib-ng writes, through .NET's System.IO.Compression, decoded back.
