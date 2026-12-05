@@ -40,6 +40,13 @@ public sealed unsafe partial class ZlibDecompressor
     private const uint LiteralMask = (1u << LiteralBits) - 1;
     private const uint DistanceMask = (1u << DistanceBits) - 1;
 
+
+    /// <summary>What <see cref="FastLoop"/> returns when less than its margins remain: the careful loop goes on.</summary>
+    private const int MarginReached = -1;
+
+    /// <summary>What the loops return at the end of the block; otherwise they return a <see cref="ZlibError"/>.</summary>
+    private const int BlockEnded = -2;
+
     private ZlibError DecodeBlocks(ref byte* inNextRef, byte* inEnd, byte* outStart, ref byte* outNextRef, byte* outEnd)
     {
         byte* inNext = inNextRef;
@@ -98,217 +105,17 @@ public sealed unsafe partial class ZlibDecompressor
                 goto Leave;
             }
 
-            // The fast loop.
-            while (inEnd - inNext >= FastInputMargin && outEnd - outNext >= FastOutputMargin)
+            int result = FastLoop(lit, dist, ref bits, ref count, ref inNext, inEnd, outStart, ref outNext, outEnd);
+            if (result == MarginReached)
             {
-                Bounds.Within(inNext, 8, inNextRef, inEnd);
-                bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
-                inNext += (63 - count) >> 3;
-                count |= 56;
-
-                uint entry = lit[bits & LiteralMask];
-                if ((int)entry < 0)
-                {
-                    bits >>= (byte)entry;
-                    count -= (byte)entry;
-                    *outNext++ = (byte)(entry >> 16);
-                    entry = lit[bits & LiteralMask];
-                    if ((int)entry < 0)
-                    {
-                        bits >>= (byte)entry;
-                        count -= (byte)entry;
-                        *outNext++ = (byte)(entry >> 16);
-                        entry = lit[bits & LiteralMask];
-                        if ((int)entry < 0)
-                        {
-                            bits >>= (byte)entry;
-                            count -= (byte)entry;
-                            *outNext++ = (byte)(entry >> 16);
-                            continue;
-                        }
-                    }
-
-                    // A length, an end or a subtable follows: refill for its code and the distance's. The
-                    // refill adds bits above the ones the entry was looked up with, which it keeps.
-                    Bounds.Within(inNext, 8, inNextRef, inEnd);
-                    bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
-                    inNext += (63 - count) >> 3;
-                    count |= 56;
-                }
-
-                if ((entry & ExceptionalFlag) != 0)
-                {
-                    if ((entry & SubtableFlag) != 0)
-                    {
-                        bits >>= LiteralBits;
-                        count -= LiteralBits;
-                        entry = lit[(entry >> 16) + ((uint)bits & ((1u << (int)((entry >> 8) & 0xF)) - 1))];
-                        if ((int)entry < 0)
-                        {
-                            bits >>= (byte)entry;
-                            count -= (byte)entry;
-                            *outNext++ = (byte)(entry >> 16);
-                            continue;
-                        }
-                    }
-
-                    if ((entry & ExceptionalFlag) != 0)
-                    {
-                        if ((entry & EndOfBlockFlag) != 0)
-                        {
-                            bits >>= (byte)entry;
-                            count -= (byte)entry;
-                            goto EndOfBlock;
-                        }
-
-                        error = ZlibError.InvalidLiteralLengthCode;
-                        goto Leave;
-                    }
-                }
-
-                int total = (byte)entry;
-                uint length = (entry >> 16) + (uint)(LowBits(bits, total) >> (int)((entry >> 8) & 0xF));
-                bits >>= total;
-                count -= total;
-
-                uint d = dist[bits & DistanceMask];
-                if ((d & ExceptionalFlag) != 0)
-                {
-                    if ((d & SubtableFlag) != 0)
-                    {
-                        bits >>= DistanceBits;
-                        count -= DistanceBits;
-                        d = dist[(d >> 16) + ((uint)bits & ((1u << (int)((d >> 8) & 0xF)) - 1))];
-                    }
-
-                    if ((d & ExceptionalFlag) != 0)
-                    {
-                        error = ZlibError.InvalidDistanceCode;
-                        goto Leave;
-                    }
-                }
-
-                total = (byte)d;
-                nuint distance = (d >> 16) + (uint)(LowBits(bits, total) >> (int)((d >> 8) & 0xF));
-                bits >>= total;
-                count -= total;
-                if (distance > (nuint)(outNext - outStart))
-                {
-                    error = ZlibError.InvalidDistanceTooFarBack;
-                    goto Leave;
-                }
-
-                CopyMatch(outNext, distance, length);
-                outNext += length;
+                result = CarefulLoop(lit, dist, ref bits, ref count, ref inNext, inEnd, outStart, ref outNext, outEnd);
             }
 
-            // The careful loop, with zeros above the buffer's bits.
-            bits &= (1UL << count) - 1;
-            for (;;)
+            if (result != BlockEnded)
             {
-                if (!Decode(lit, LiteralBits, ref bits, ref count, ref inNext, inEnd, out uint entry))
-                {
-                    error = ZlibError.Truncated;
-                    goto Leave;
-                }
-
-                int codeLength = (int)((entry >> 8) & 0xF);
-                if ((int)entry < 0)
-                {
-                    bits >>= codeLength;
-                    count -= codeLength;
-                    if (outNext == outEnd)
-                    {
-                        error = ZlibError.DestinationTooSmall;
-                        goto Leave;
-                    }
-
-                    *outNext++ = (byte)(entry >> 16);
-                    continue;
-                }
-
-                if ((entry & ExceptionalFlag) != 0)
-                {
-                    if ((entry & EndOfBlockFlag) != 0)
-                    {
-                        bits >>= codeLength;
-                        count -= codeLength;
-                        goto EndOfBlock;
-                    }
-
-                    error = ZlibError.InvalidLiteralLengthCode;
-                    goto Leave;
-                }
-
-                bits >>= codeLength;
-                count -= codeLength;
-                int extra = (byte)entry - codeLength;
-                if (!Need(ref bits, ref count, ref inNext, inEnd, extra))
-                {
-                    error = ZlibError.Truncated;
-                    goto Leave;
-                }
-
-                nuint length = (entry >> 16) + (uint)LowBits(bits, extra);
-                bits >>= extra;
-                count -= extra;
-
-                if (!Decode(dist, DistanceBits, ref bits, ref count, ref inNext, inEnd, out uint d))
-                {
-                    error = ZlibError.Truncated;
-                    goto Leave;
-                }
-
-                if ((d & ExceptionalFlag) != 0)
-                {
-                    error = ZlibError.InvalidDistanceCode;
-                    goto Leave;
-                }
-
-                codeLength = (int)((d >> 8) & 0xF);
-                bits >>= codeLength;
-                count -= codeLength;
-                extra = (byte)d - codeLength;
-                if (!Need(ref bits, ref count, ref inNext, inEnd, extra))
-                {
-                    error = ZlibError.Truncated;
-                    goto Leave;
-                }
-
-                nuint distance = (d >> 16) + (uint)LowBits(bits, extra);
-                bits >>= extra;
-                count -= extra;
-
-                // zlib-ng checks for room before the distance: a full output stops it first.
-                if (outNext == outEnd)
-                {
-                    error = ZlibError.DestinationTooSmall;
-                    goto Leave;
-                }
-
-                if (distance > (nuint)(outNext - outStart))
-                {
-                    error = ZlibError.InvalidDistanceTooFarBack;
-                    goto Leave;
-                }
-
-                if (length > (nuint)(outEnd - outNext))
-                {
-                    error = ZlibError.DestinationTooSmall;
-                    goto Leave;
-                }
-
-                byte* from = outNext - distance;
-                byte* end = outNext + length;
-                do
-                {
-                    *outNext++ = *from++;
-                }
-                while (outNext < end);
+                error = (ZlibError)result;
+                goto Leave;
             }
-
-        EndOfBlock:
-            ;
         }
         while (!last);
 
@@ -321,6 +128,255 @@ public sealed unsafe partial class ZlibDecompressor
         inNextRef = inNext;
         outNextRef = outNext;
         return error;
+    }
+
+    /// <summary>
+    /// The symbols of a block while the margins last, without checks but the stream's own. The state is
+    /// copied into locals, which the JIT keeps in registers, and written back on return.
+    /// </summary>
+    /// <returns><see cref="BlockEnded"/>, <see cref="MarginReached"/>, or the error that stopped it.</returns>
+    private static int FastLoop(uint* lit, uint* dist, ref ulong bitsRef, ref int countRef, ref byte* inNextRef, byte* inEnd, byte* outStart, ref byte* outNextRef, byte* outEnd)
+    {
+        ulong bits = bitsRef;
+        int count = countRef;
+        byte* inNext = inNextRef;
+        byte* inStart = inNext;
+        byte* outNext = outNextRef;
+        int result = MarginReached;
+        while (inEnd - inNext >= FastInputMargin && outEnd - outNext >= FastOutputMargin)
+        {
+            Bounds.Within(inNext, 8, inStart, inEnd);
+            bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+            inNext += (63 - count) >> 3;
+            count |= 56;
+
+            uint entry = lit[bits & LiteralMask];
+            if ((int)entry < 0)
+            {
+                bits >>= (byte)entry;
+                count -= (byte)entry;
+                *outNext++ = (byte)(entry >> 16);
+                entry = lit[bits & LiteralMask];
+                if ((int)entry < 0)
+                {
+                    bits >>= (byte)entry;
+                    count -= (byte)entry;
+                    *outNext++ = (byte)(entry >> 16);
+                    entry = lit[bits & LiteralMask];
+                    if ((int)entry < 0)
+                    {
+                        bits >>= (byte)entry;
+                        count -= (byte)entry;
+                        *outNext++ = (byte)(entry >> 16);
+                        continue;
+                    }
+                }
+
+                // A length, an end or a subtable follows: refill for its code and the distance's. The
+                // refill adds bits above the ones the entry was looked up with, which it keeps.
+                Bounds.Within(inNext, 8, inStart, inEnd);
+                bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+                inNext += (63 - count) >> 3;
+                count |= 56;
+            }
+
+            if ((entry & ExceptionalFlag) != 0)
+            {
+                if ((entry & SubtableFlag) != 0)
+                {
+                    bits >>= LiteralBits;
+                    count -= LiteralBits;
+                    entry = lit[(entry >> 16) + ((uint)bits & ((1u << (int)((entry >> 8) & 0xF)) - 1))];
+                    if ((int)entry < 0)
+                    {
+                        bits >>= (byte)entry;
+                        count -= (byte)entry;
+                        *outNext++ = (byte)(entry >> 16);
+                        continue;
+                    }
+                }
+
+                if ((entry & ExceptionalFlag) != 0)
+                {
+                    if ((entry & EndOfBlockFlag) != 0)
+                    {
+                        bits >>= (byte)entry;
+                        count -= (byte)entry;
+                        result = BlockEnded;
+                        break;
+                    }
+
+                    result = (int)ZlibError.InvalidLiteralLengthCode;
+                    break;
+                }
+            }
+
+            int total = (byte)entry;
+            uint length = (entry >> 16) + (uint)(LowBits(bits, total) >> (int)((entry >> 8) & 0xF));
+            bits >>= total;
+            count -= total;
+
+            uint d = dist[bits & DistanceMask];
+            if ((d & ExceptionalFlag) != 0)
+            {
+                if ((d & SubtableFlag) != 0)
+                {
+                    bits >>= DistanceBits;
+                    count -= DistanceBits;
+                    d = dist[(d >> 16) + ((uint)bits & ((1u << (int)((d >> 8) & 0xF)) - 1))];
+                }
+
+                if ((d & ExceptionalFlag) != 0)
+                {
+                    result = (int)ZlibError.InvalidDistanceCode;
+                    break;
+                }
+            }
+
+            total = (byte)d;
+            nuint distance = (d >> 16) + (uint)(LowBits(bits, total) >> (int)((d >> 8) & 0xF));
+            bits >>= total;
+            count -= total;
+            if (distance > (nuint)(outNext - outStart))
+            {
+                result = (int)ZlibError.InvalidDistanceTooFarBack;
+                break;
+            }
+
+            Bounds.Within(outNext, (nint)length + 15, outNext, outEnd);
+            CopyMatch(outNext, distance, length);
+            outNext += length;
+        }
+
+        bitsRef = bits;
+        countRef = count;
+        inNextRef = inNext;
+        outNextRef = outNext;
+        return result;
+    }
+
+    /// <summary>
+    /// The symbols of a block one at a time, near the end of the input or of the output, with zlib-ng's
+    /// checks in zlib-ng's order. The state is in locals, as in <see cref="FastLoop"/>.
+    /// </summary>
+    /// <returns><see cref="BlockEnded"/>, or the error that stopped it.</returns>
+    private static int CarefulLoop(uint* lit, uint* dist, ref ulong bitsRef, ref int countRef, ref byte* inNextRef, byte* inEnd, byte* outStart, ref byte* outNextRef, byte* outEnd)
+    {
+        // Zeros above the buffer's bits.
+        int count = countRef;
+        ulong bits = bitsRef & ((1UL << count) - 1);
+        byte* inNext = inNextRef;
+        byte* outNext = outNextRef;
+        int result;
+        for (;;)
+        {
+            if (!Decode(lit, LiteralBits, ref bits, ref count, ref inNext, inEnd, out uint entry))
+            {
+                result = (int)ZlibError.Truncated;
+                break;
+            }
+
+            int codeLength = (int)((entry >> 8) & 0xF);
+            if ((int)entry < 0)
+            {
+                bits >>= codeLength;
+                count -= codeLength;
+                if (outNext == outEnd)
+                {
+                    result = (int)ZlibError.DestinationTooSmall;
+                    break;
+                }
+
+                *outNext++ = (byte)(entry >> 16);
+                continue;
+            }
+
+            if ((entry & ExceptionalFlag) != 0)
+            {
+                if ((entry & EndOfBlockFlag) != 0)
+                {
+                    bits >>= codeLength;
+                    count -= codeLength;
+                    result = BlockEnded;
+                    break;
+                }
+
+                result = (int)ZlibError.InvalidLiteralLengthCode;
+                break;
+            }
+
+            bits >>= codeLength;
+            count -= codeLength;
+            int extra = (byte)entry - codeLength;
+            if (!Need(ref bits, ref count, ref inNext, inEnd, extra))
+            {
+                result = (int)ZlibError.Truncated;
+                break;
+            }
+
+            nuint length = (entry >> 16) + (uint)LowBits(bits, extra);
+            bits >>= extra;
+            count -= extra;
+
+            if (!Decode(dist, DistanceBits, ref bits, ref count, ref inNext, inEnd, out uint d))
+            {
+                result = (int)ZlibError.Truncated;
+                break;
+            }
+
+            if ((d & ExceptionalFlag) != 0)
+            {
+                result = (int)ZlibError.InvalidDistanceCode;
+                break;
+            }
+
+            codeLength = (int)((d >> 8) & 0xF);
+            bits >>= codeLength;
+            count -= codeLength;
+            extra = (byte)d - codeLength;
+            if (!Need(ref bits, ref count, ref inNext, inEnd, extra))
+            {
+                result = (int)ZlibError.Truncated;
+                break;
+            }
+
+            nuint distance = (d >> 16) + (uint)LowBits(bits, extra);
+            bits >>= extra;
+            count -= extra;
+
+            // zlib-ng checks for room before the distance: a full output stops it first.
+            if (outNext == outEnd)
+            {
+                result = (int)ZlibError.DestinationTooSmall;
+                break;
+            }
+
+            if (distance > (nuint)(outNext - outStart))
+            {
+                result = (int)ZlibError.InvalidDistanceTooFarBack;
+                break;
+            }
+
+            if (length > (nuint)(outEnd - outNext))
+            {
+                result = (int)ZlibError.DestinationTooSmall;
+                break;
+            }
+
+            byte* from = outNext - distance;
+            byte* end = outNext + length;
+            do
+            {
+                *outNext++ = *from++;
+            }
+            while (outNext < end);
+        }
+
+        bitsRef = bits;
+        countRef = count;
+        inNextRef = inNext;
+        outNextRef = outNext;
+        return result;
     }
 
     /// <summary>
@@ -494,6 +550,7 @@ public sealed unsafe partial class ZlibDecompressor
     /// code's bits, as zlib-ng does: false when the input ends first. The root bits of a code longer than
     /// the root are consumed; the code's own bits, and its extra bits, are left to the caller.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool Decode(uint* table, int rootBits, ref ulong bits, ref int count, ref byte* inNext, byte* inEnd, out uint entry)
     {
         uint rootMask = (1u << rootBits) - 1;
