@@ -12,7 +12,7 @@ namespace ManagedCompressions.Zstd;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The frames are those libzstd 1.5.7's <c>ZSTD_compressStream2</c> writes for the same calls, byte for
+/// The frames are those libzstd 1.6.0's <c>ZSTD_compressStream2</c> writes for the same calls, byte for
 /// byte: <see cref="Compress"/> is <c>ZSTD_e_continue</c>, or <c>ZSTD_e_end</c> for the final block, and
 /// <see cref="Flush"/> is <c>ZSTD_e_flush</c>. A streamed frame is not the one-shot frame of the same
 /// content: the input is gathered a block at a time, each block compressed once it is whole, or at a

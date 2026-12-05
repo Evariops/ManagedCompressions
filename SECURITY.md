@@ -4,12 +4,12 @@
 
 A corrupt or hostile input produces an error, never anything worse. The decoders read untrusted data:
 
-- `ZstdDecompressor.Decompress` returns `OperationStatus.InvalidData` for a frame libzstd refuses, and
-  for a block over RFC 8878's size limit, which libzstd only partly enforces.
+- `ZstdDecompressor.Decompress` returns `OperationStatus.InvalidData` for a frame libzstd refuses, a
+  block over RFC 8878's size limit among them.
 - `ZstdDecoder.Decompress` returns `OperationStatus.InvalidData` for a stream libzstd's streaming
-  decoder refuses: an offset past the frame's window among them, as libzstd 1.6.0 refuses it, and a
-  frame whose window exceeds the decoder's `MaxWindowLog`, unless one call holds the whole frame and
-  room for its declared content, which it then decodes in one pass into that room, as libzstd does.
+  decoder refuses: an offset past the frame's window among them, and a frame whose window exceeds the
+  decoder's `MaxWindowLog`, unless one call holds the whole frame and room for its declared content,
+  which it then decodes in one pass into that room, as libzstd does.
 - `BrotliDecompressor.Decompress` returns `OperationStatus.InvalidData` for a stream brotli 1.1.1
   refuses, and `OperationStatus.DestinationTooSmall` for one whose meta-blocks declare more content
   than the destination holds, before decoding them.
@@ -88,7 +88,7 @@ The decoders refuse what RFC 8878, RFC 7932, the LZ4 block and frame formats and
 formats refuse, but for two inputs the references accept too: Zstandard Huffman codes of 12 bits, which
 RFC 8878 caps at 11 and libzstd decodes, and LZ4 blocks that break the format's end-of-block rules,
 which lz4 refuses and these decoders decode within their bounds. Elsewhere they are at least as strict
-as the references, and stricter in places: the tests compare them with libzstd 1.5.7 and 1.6.0, with
+as the references, and stricter in places: the tests compare them with libzstd 1.6.0, with
 zstd's educational decoder, which follows RFC 8878 rather than libzstd, with brotli 1.1.1, with lz4
 1.11.1 and with liblzma 5.8.4.
 

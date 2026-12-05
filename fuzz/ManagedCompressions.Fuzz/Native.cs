@@ -6,7 +6,7 @@ using NativeCompressions.Interop;
 namespace ManagedCompressions.Fuzz;
 
 /// <summary>
-/// zstd 1.5.7 as NativeCompressions ships it, through its raw bindings: the oracle (lz4's is NativeLz4).
+/// zstd 1.6.0 as NativeCompressions ships it, through its raw bindings: the oracle (lz4's is NativeLz4).
 /// A process runs one target on one thread, so each keeps one context, created on first use, but for
 /// the streaming decoder's.
 /// </summary>

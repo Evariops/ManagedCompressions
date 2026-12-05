@@ -9,11 +9,11 @@ namespace ManagedCompressions.Zstd.Tests.Differential;
 
 /// <summary>
 /// A zstd-format dictionary is a header (magic number, identifier, entropy tables, repeat offsets) then
-/// content, and only the content precedes the frames: an offset into the header is corrupt. libzstd 1.5.7
-/// let the frames it decodes with a prepared dictionary reach the whole blob; 1.6.0 starts the history
-/// after the header (zstd's commit 56b0b168), as its one-shot decoder given the dictionary bytes already
-/// did. The decoders refuse such an offset, whichever way the dictionary comes, and decode one into the
-/// content's first byte.
+/// content, and only the content precedes the frames: an offset into the header is corrupt. Before 1.6.0,
+/// libzstd let the frames it decoded with a prepared dictionary reach the whole blob; it starts the
+/// history after the header now (zstd's commit 56b0b168), as its one-shot decoder given the dictionary
+/// bytes already did. The decoders refuse such an offset, whichever way the dictionary comes, and decode
+/// one into the content's first byte.
 /// </summary>
 public sealed class DictionaryHeaderTests
 {
@@ -48,12 +48,11 @@ public sealed class DictionaryHeaderTests
             Assert.Equal(ZstdError.OffsetTooLarge, error);
         }
 
-        if (LibzstdDecoder.Instance is { } fixedDecoder)
-        {
-            Assert.True(fixedDecoder.DecompressStream(valid, 64, dictionary, 27, out byte[] fixedContent), "libzstd 1.6.0 decodes the offset into the content");
-            Assert.Equal(expected, fixedContent);
-            Assert.False(fixedDecoder.DecompressStream(intoHeader, 64, dictionary, 27, out _), "libzstd 1.6.0 refuses the offset into the header");
-        }
+        // libzstd, its dictionary prepared.
+        using NativeZstdDictionary native = NativeZstdDictionary.Create(dictionary);
+        Assert.True(NativeZstd.DecompressStream(valid, 64, native, 27, out byte[] nativeContent), "libzstd decodes the offset into the content");
+        Assert.Equal(expected, nativeContent);
+        Assert.False(NativeZstd.DecompressStream(intoHeader, 64, native, 27, out _), "libzstd refuses the offset into the header");
     }
 
     private static byte[] Frame(uint id, byte[] literals, int offset) =>

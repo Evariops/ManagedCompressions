@@ -192,7 +192,7 @@ public sealed class CompressorReuseTests
     }
 }
 
-/// <summary>zstd's own golden compression inputs (tests/golden-compression at v1.5.7), at every fast level.</summary>
+/// <summary>zstd's own golden compression inputs (tests/golden-compression at v1.6.0), at every fast level.</summary>
 public sealed class GoldenCompressionTests
 {
     public static TheoryData<string, int> Inputs()

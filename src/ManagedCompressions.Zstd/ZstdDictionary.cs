@@ -68,7 +68,10 @@ public sealed class ZstdDictionary
     /// </param>
     /// <exception cref="ArgumentException">The dictionary is empty.</exception>
     /// <exception cref="ArgumentOutOfRangeException">The level is out of range.</exception>
-    /// <exception cref="System.IO.InvalidDataException">The dictionary has the zstd format but invalid tables.</exception>
+    /// <exception cref="System.IO.InvalidDataException">
+    /// The dictionary has the zstd format but invalid tables, or, over 16 MiB, repeat offsets that reach
+    /// past the content the tables of the fastest levels keep, as libzstd refuses them.
+    /// </exception>
     public static ZstdDictionary Create(ReadOnlySpan<byte> dictionary, int level)
     {
         if (dictionary.IsEmpty)
@@ -78,6 +81,15 @@ public sealed class ZstdDictionary
 
         ArgumentOutOfRangeException.ThrowIfLessThan(level, ZstdCompressor.MinLevel);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(level, ZstdCompressor.MaxLevel);
-        return new ZstdDictionary(DecoderDictionary.Load(dictionary, shared: true), level == 0 ? ZstdCompressor.DefaultLevel : level);
+        level = level == 0 ? ZstdCompressor.DefaultLevel : level;
+        DecoderDictionary decoder = DecoderDictionary.Load(dictionary, shared: true);
+        if (decoder.Entropy is { } entropy)
+        {
+            // Checked now rather than by the first compressor that prepares the tables.
+            CompressionDictionary.CheckRepeatOffsets(
+                entropy.Rep0, entropy.Rep1, entropy.Rep2, CompressionDictionary.KeptContent(level, dictionary.Length, (ulong)decoder.Content.Length));
+        }
+
+        return new ZstdDictionary(decoder, level);
     }
 }

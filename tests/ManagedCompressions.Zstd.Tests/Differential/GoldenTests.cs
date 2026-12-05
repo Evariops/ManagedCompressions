@@ -9,7 +9,7 @@ using Xunit;
 namespace ManagedCompressions.Zstd.Tests.Differential;
 
 /// <summary>
-/// zstd's own golden files (tests/golden-* at v1.5.7, written by tools/native-ref/testdata.sh): frames
+/// zstd's own golden files (tests/golden-* at v1.6.0, written by tools/native-ref/testdata.sh): frames
 /// that must decode, frames that must be refused, and inputs whose compression once broke a decoder.
 /// </summary>
 public sealed class GoldenTests

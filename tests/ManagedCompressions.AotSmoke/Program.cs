@@ -17,7 +17,7 @@ namespace ManagedCompressions.AotSmoke;
 /// <summary>
 /// Round trips through the libraries, as compiled: CI runs this under Native AOT, on x64 and arm64.
 /// Each frame or block must decode back, and must hash to the value below. The compressors write the
-/// bytes of libzstd 1.5.7, lz4 1.11.1 and liblzma 5.8.4, which depend neither on the machine nor on the
+/// bytes of libzstd 1.6.0, lz4 1.11.1 and liblzma 5.8.4, which depend neither on the machine nor on the
 /// instruction sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
 /// </summary>
 /// <remarks>Run with <c>--print</c> to print the hashes instead of checking them.</remarks>
