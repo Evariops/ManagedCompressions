@@ -14,15 +14,8 @@ public sealed unsafe partial class ZstdCompressor
     /// <summary>libzstd's <c>ZSTD_MAX_NB_BLOCK_SPLITS</c>.</summary>
     private const int MaxBlockSplits = 196;
 
-    /// <summary>
-    /// The entries of <see cref="_partitions"/>. libzstd's helper checks its cap where a part starts, not
-    /// where a cut is written: each part on the way, back from its first half, writes one more cut, and
-    /// the count follows the last. Past <see cref="MaxBlockSplits"/>, a cut per level of the recursion
-    /// then: a part of fewer than 300 sequences is not split, and a block holds 43,690 at most, so 8
-    /// levels; and the count. libzstd's array of 196 entries does not hold them, which its comment calls
-    /// impossible to reach; the splits stay libzstd's, the table holds them.
-    /// </summary>
-    private const int PartitionsSize = MaxBlockSplits + 16;
+    /// <summary>The entries of <see cref="_partitions"/>: the cuts, then the sequence count.</summary>
+    private const int PartitionsSize = MaxBlockSplits + 1;
 
     /// <summary>libzstd's <c>LONGNBSEQ</c>: from this many sequences, their count takes three bytes.</summary>
     private const nuint LongSequenceCount = 0x7F00;
@@ -202,7 +195,8 @@ public sealed unsafe partial class ZstdCompressor
 
     /// <summary>
     /// libzstd's <c>ZSTD_deriveBlockSplitsHelper</c>: a part cut in two halves when their estimated
-    /// sizes add up to less than its own, <paramref name="fullSize"/>, each half then tried in turn.
+    /// sizes add up to less than its own, <paramref name="fullSize"/>, each half then tried in turn,
+    /// until <see cref="MaxBlockSplits"/> cuts, which a block of many 3-byte matches can reach.
     /// </summary>
     /// <remarks>
     /// libzstd estimates each part again where it is tried, where it was a half: an estimate is a
@@ -230,9 +224,12 @@ public sealed unsafe partial class ZstdCompressor
         if (firstSize + secondSize < fullSize)
         {
             DeriveBlockSplits(partitions, start, middle, firstSize);
+            if (_splitCount >= MaxBlockSplits)
+            {
+                return;
+            }
 
-            // SAFETY: past the cap, a cut per part on the way at most (PartitionsSize).
-            Bounds.Index(_splitCount, PartitionsSize);
+            Bounds.Index(_splitCount, MaxBlockSplits);
             partitions[_splitCount++] = (uint)middle;
             DeriveBlockSplits(partitions, middle, end, secondSize);
         }

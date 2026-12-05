@@ -6,7 +6,7 @@ in fully managed C#.
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor, and it is compatible with trimming and Native AOT.
 - It writes the same frames as libzstd. At every compression level, ManagedCompressions.Zstd writes
-  exactly the bytes that libzstd 1.5.7 writes, with dictionaries, with long-distance matching and in
+  exactly the bytes that libzstd 1.6.0 writes, with dictionaries, with long-distance matching and in
   multithreaded compression.
 - It is fast. On arm64, decompression is 1.3–1.5× as fast as the libzstd that NativeCompressions and
   .NET ship, and 1.11–1.21× as fast as libzstd built from source at `-O3` on the Silesia corpus. On
@@ -272,7 +272,7 @@ libzstd's streaming decoder lets through when it cannot decode them in one pass,
 decoder refuses them: a frame with a compressed block of size zero, and a frame whose content does not
 match its declared size, when its last block is empty.
 
-Compression reproduces libzstd 1.5.7's `ZSTD_compress` byte for byte, at every level from -131072 to
+Compression reproduces libzstd 1.6.0's `ZSTD_compress` byte for byte, at every level from -131072 to
 22. This covers:
 
 - the nine strategies, from `fast` to `btultra2`
@@ -429,7 +429,7 @@ artifacts/perf/ManagedCompressions.Zstd.Perf --core 2 --corpus silesia,github,gi
 
 Correctness is checked against libzstd itself:
 
-- Differential tests against libzstd 1.5.7 as NativeCompressions ships it, the same library on every
+- Differential tests against libzstd 1.6.0 as NativeCompressions ships it, the same library on every
   .NET the tests run on: ManagedCompressions.Zstd must give back the content libzstd decodes, and write
   libzstd's compressed frames byte for byte, with and without dictionaries. On .NET 11, that library
   is checked to write the same frames as the libzstd of `System.IO.Compression`.
@@ -441,7 +441,7 @@ Correctness is checked against libzstd itself:
   `tools/native-ref/build.sh mt` has built that library.
 
 The golden files and the decodecorpus corpus are binary files that are generated rather than kept in
-the repository. `tools/native-ref/testdata.sh` writes them from zstd 1.5.7's sources into
+the repository. `tools/native-ref/testdata.sh` writes them from zstd 1.6.0's sources into
 `tests/ManagedCompressions.Zstd.Tests/testdata/`. The tests that read them are skipped without them.
 
 ## Building
@@ -452,7 +452,7 @@ dotnet build -c Release
 dotnet test
 ```
 
-The SDK version is pinned in `global.json`. `testdata.sh` downloads the zstd 1.5.7 sources once,
+The SDK version is pinned in `global.json`. `testdata.sh` downloads the zstd 1.6.0 sources once,
 checks their SHA-256, builds zstd's `decodecorpus` with the system C compiler and writes the test
 data. It runs on macOS and Linux, and on Windows from Git Bash with a GNU-compatible clang as `CC`. The
 native reference that `tools/native-ref/build.sh` builds is only needed for the multithreaded
@@ -468,13 +468,13 @@ shared objects elsewhere.
 | `bench/ManagedCompressions.Zstd.Perf` | Native AOT benchmarks against libzstd and the platform, in turns (`--corpus`, `--compress`) |
 | `bench/ManagedCompressions.Benchmarks` | BenchmarkDotNet benchmarks against NativeCompressions and .NET |
 | `bench/zstd-corpus.sh` | downloads the benchmark data into `tests/ManagedCompressions.Zstd.Tests/testdata/corpus` |
-| `tools/native-ref` | the native reference, libzstd 1.5.7 built from source with its timing harness (`build.sh`), and the test data's generator (`testdata.sh`) |
+| `tools/native-ref` | the native reference, libzstd 1.6.0 built from source with its timing harness (`build.sh`), and the test data's generator (`testdata.sh`) |
 | `tests/ManagedCompressions.Zstd.Tests/testdata` | generated, not kept: zstd's golden files and the decodecorpus corpus (`testdata.sh`), and the benchmark data (`zstd-corpus.sh`) |
 
 ## License
 
 ManagedCompressions.Zstd is licensed under the
 [MIT License](https://github.com/Evariops/ManagedCompressions/blob/main/LICENSE). Its compressor is
-derived from libzstd 1.5.7, and that part remains under zstd's BSD license, as does the test data
+derived from libzstd 1.6.0, and that part remains under zstd's BSD license, as does the test data
 copied from the zstd repository. See [NOTICE](https://github.com/Evariops/ManagedCompressions/blob/main/NOTICE),
 which the package carries.

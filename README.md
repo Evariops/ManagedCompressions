@@ -8,7 +8,7 @@ runs wherever .NET runs on a little-endian processor, trims, and compiles with N
   with brotli's verdict and error code for every stream ([`src/ManagedCompressions.Brotli`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Brotli/README.md)).
 
 - **Same bytes as the native libraries.** Every frame, block and stream is byte-for-byte what libzstd
-  1.5.7, lz4 1.11.1, brotli 1.1.1 and liblzma 5.8.4 write, at every level, so the compression ratios are
+  1.6.0, lz4 1.11.1, brotli 1.1.1 and liblzma 5.8.4 write, at every level, so the compression ratios are
   theirs. The tests check this.
 - **Faster where it counts.** Zstandard decompresses **1.3 to 1.5× faster** than native libzstd on arm64,
   and 1.0 to 1.2× on x64, where native libzstd has hand-written assembly. LZ4 decompresses 2 to 4 % faster
@@ -496,7 +496,7 @@ then pushes the packages to nuget.org.
 | `bench/ManagedCompressions.Zstd.Perf` | Zstandard against libzstd built from source, and micro-benchmarks |
 | `bench/jit-profile.sh`, `bench/*-pcprofile.py` | instruction-level profilers, for the JIT and for Native AOT |
 | `bench/results/arm64`, `bench/results/x64` | the results above, for each machine |
-| `tools/native-ref` | libzstd 1.5.7, brotli 1.1.1, lz4 1.11.1 and liblzma 5.8.4 built from source, and the writers of the test data |
+| `tools/native-ref` | libzstd 1.6.0, brotli 1.1.1, lz4 1.11.1 and liblzma 5.8.4 built from source, and the writers of the test data |
 | `tools/brotli` | the generator of Brotli's tables, from brotli's sources |
 
 ## License

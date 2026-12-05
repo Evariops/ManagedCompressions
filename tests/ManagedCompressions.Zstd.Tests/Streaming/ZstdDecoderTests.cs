@@ -201,10 +201,8 @@ public sealed class ZstdDecoderTests
 
     /// <summary>
     /// Valid frames broken by <see cref="FrameMutator"/>: whatever the decoder makes of a stream, libzstd's
-    /// streaming decoder must make the same, given the same destination, but for its two leniencies the
-    /// fuzz tests document (a Huffman stream overrun by its last symbol, a block over its maximum size,
-    /// in the one-pass shortcut), and for the offsets libzstd 1.5.7 lets reach past the window, which
-    /// libzstd 1.6.0 refuses as the decoder does (zstd's commit 0c9d2975).
+    /// streaming decoder must make the same, given the same destination, but for its leniency the fuzz
+    /// tests document: a Huffman stream overrun by its last symbol.
     /// </summary>
     [Theory]
     [InlineData(1)]
@@ -224,7 +222,6 @@ public sealed class ZstdDecoderTests
 
         var mutator = new FrameMutator(random, frames.Select(f => f.Frame).ToList());
         var divergences = new Dictionary<ZstdError, int>();
-        var fixedDivergences = new Dictionary<ZstdError, int>();
         for (int i = 0; i < 1500; i++)
         {
             (byte[] original, int size) = frames[random.Next(frames.Count)];
@@ -242,42 +239,24 @@ public sealed class ZstdDecoderTests
             else if (theirs)
             {
                 Assert.True(
-                    status == OperationStatus.InvalidData && error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge or ZstdError.OffsetTooLarge,
+                    status == OperationStatus.InvalidData && error == ZstdError.HuffmanStream,
                     $"seed {seed}, mutation {i}: {status} ({error}) for a stream libzstd decodes to {native.Length} bytes");
                 divergences[error] = divergences.GetValueOrDefault(error) + 1;
             }
-
-            // Against libzstd 1.6.0's decoder, where tools/native-ref built it: no offset past the window.
-            if (LibzstdDecoder.Instance is { } fixedDecoder)
-            {
-                bool fixedTheirs = fixedDecoder.DecompressStream(stream, capacity, default, 27, out byte[] fixedNative);
-                if (ours)
-                {
-                    Assert.True(fixedTheirs, $"seed {seed}, mutation {i}: decoded {decoded.Length} bytes of a stream libzstd 1.6.0 refuses");
-                    Corpus.AssertSameBytes(fixedNative, decoded, $"seed {seed}, mutation {i}, libzstd 1.6.0");
-                }
-                else if (fixedTheirs)
-                {
-                    Assert.True(
-                        status == OperationStatus.InvalidData && error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge,
-                        $"seed {seed}, mutation {i}: {status} ({error}) for a stream libzstd 1.6.0 decodes to {fixedNative.Length} bytes");
-                    fixedDivergences[error] = fixedDivergences.GetValueOrDefault(error) + 1;
-                }
-            }
         }
 
-        Console.WriteLine($"seed {seed}: refused where libzstd decodes: " + string.Join(", ", divergences.Select(d => $"{d.Key} x{d.Value}"))
-            + "; where libzstd 1.6.0 decodes: " + string.Join(", ", fixedDivergences.Select(d => $"{d.Key} x{d.Value}")));
+        Console.WriteLine($"seed {seed}: refused where libzstd decodes: " + string.Join(", ", divergences.Select(d => $"{d.Key} x{d.Value}")));
     }
 
     /// <summary>
-    /// Two frames libzstd's streaming decoder lets through where it cannot decode them in one pass,
-    /// though its one-shot decoder refuses them: one with a compressed block of size zero, which it
-    /// skips as an empty block, and one whose content falls short of its declared size, which it
-    /// checks only after a last block that is not empty. The decoder refuses both, however they arrive.
+    /// Two frames libzstd's streaming decoder let through before 1.6.0 where it could not decode them in
+    /// one pass, though its one-shot decoder refused them: one with a compressed block of size zero,
+    /// which it skipped as an empty block, and one whose content falls short of its declared size, which
+    /// it checked only after a last block that is not empty. libzstd refuses both now, however they
+    /// arrive, and so does the decoder.
     /// </summary>
     [Fact]
-    public void What_libzstd_lets_through_only_in_pieces_is_refused()
+    public void An_empty_compressed_block_and_a_short_content_are_refused_in_pieces()
     {
         // A single segment of 100 bytes, declared; "hello" in a raw block; then an empty last block.
         byte[] start = [0x28, 0xB5, 0x2F, 0xFD, 0x20, 100, 5 << 3, 0, 0, .. "hello"u8];
@@ -287,10 +266,10 @@ public sealed class ZstdDecoderTests
             ([.. start, 1, 0, 0], ZstdError.ContentSizeMismatch, "an empty raw block"),
         })
         {
-            // Room for less than the declared size: no single pass, and "hello". Room for it all: refused.
-            Assert.True(NativeZstd.DecompressStream(frame, 50, null, 27, out byte[] native), name);
-            Assert.Equal("hello"u8.ToArray(), native);
+            // Room for less than the declared size, no single pass; room for it all; a byte at a time.
+            Assert.False(NativeZstd.DecompressStream(frame, 50, null, 27, out _), name + ", into 50 bytes");
             Assert.False(NativeZstd.DecompressStream(frame, 100, null, 27, out _), name);
+            Assert.False(NativeZstd.DecompressStream(frame, 50, null, 27, out _, piece: 1), name + ", a byte at a time");
             Assert.Equal(OperationStatus.InvalidData, new ZstdDecompressor().Decompress(frame, new byte[100], out _, out _));
 
             foreach ((Func<int> source, Func<int> destination, string how) in new (Func<int>, Func<int>, string)[]
@@ -310,14 +289,14 @@ public sealed class ZstdDecoderTests
 
     /// <summary>
     /// A frame of a 1 KiB window, cut short, with a sequence that reaches past the window into content
-    /// libzstd 1.5.7's streaming decoder still holds: its buffer keeps the window and two blocks
-    /// (<c>ZSTD_decodingBufferSize_internal</c>), and it refuses an offset only past what the buffer
-    /// holds. libzstd 1.6.0 bounds the history to the window (zstd's commit 0c9d2975), and so does the
-    /// decoder: it refuses the offset, having written what libzstd 1.5.7 wrote before it. libFuzzer
-    /// found it (fuzz/regressions/zstd-stream-decompress/offset-past-the-window).
+    /// libzstd's streaming decoder still holds: its buffer keeps the window and two blocks
+    /// (<c>ZSTD_decodingBufferSize_internal</c>), and before 1.6.0 it refused an offset only past what
+    /// the buffer held. libzstd bounds the history to the window now (zstd's commit 0c9d2975), and so
+    /// does the decoder: it refuses the offset, having written the blocks libzstd writes before it.
+    /// libFuzzer found it (fuzz/regressions/zstd-stream-decompress/offset-past-the-window).
     /// </summary>
     [Fact]
-    public void An_offset_past_the_window_is_refused_where_libzstd_157_reached_it()
+    public void An_offset_past_the_window_is_refused_where_the_buffer_still_holds_it()
     {
         byte[] stream = Convert.FromHexString(
             "28B52FFD0400540700140E602C155687925BC5D622730F072754669C41C0D85880A8BFF18C7472901C50551A8552A145" +
@@ -328,21 +307,17 @@ public sealed class ZstdDecoderTests
             "AE8A143C0000000100FD5D15205C000008FA0200C35BA062BB024064000000034000969A564EA89B5410440000000100" +
             "FD47550208640000000340004BA0B2E159AA4D4154000000035400012C766C2C096C00000825031001A094D85001840A" +
             "08650000000340001304004C0000020D39");
-        Assert.False(NativeZstd.DecompressStream(stream, 1 << 16, null, 27, out byte[] expected), "libzstd finds it cut short");
-        Assert.Equal(8224, expected.Length);
-        if (LibzstdDecoder.Instance is { } fixedDecoder)
-        {
-            // Within the one call it fails in, libzstd reports no content: only the verdict compares.
-            Assert.False(fixedDecoder.DecompressStream(stream, 1 << 16, default, 27, out _), "libzstd 1.6.0 refuses it");
-        }
+        // Within the one call it fails in, libzstd reports no content: a byte at a time, the blocks before.
+        Assert.False(NativeZstd.DecompressStream(stream, 1 << 16, null, 27, out _), "libzstd refuses it");
+        Assert.False(NativeZstd.DecompressStream(stream, 1 << 16, null, 27, out byte[] expected, piece: 1), "libzstd refuses it in pieces");
+        Assert.NotEmpty(expected);
         foreach ((string name, Func<int> source) in new (string, Func<int>)[] { ("whole", Pieces.Whole), ("a byte at a time", Pieces.One) })
         {
             var decoder = new ZstdDecoder();
             (OperationStatus status, byte[] content, _) = Pieces.Decode(decoder, stream, source, Pieces.Whole);
             Assert.True(status == OperationStatus.InvalidData, $"{name}: {status}");
             Assert.Equal(ZstdError.OffsetTooLarge, decoder.LastError);
-            Assert.True(content.Length < expected.Length, $"{name}: {content.Length} bytes");
-            Assert.Equal(expected.AsSpan(0, content.Length).ToArray(), content);
+            Corpus.AssertSameBytes(expected, content, name);
         }
     }
 
@@ -350,8 +325,8 @@ public sealed class ZstdDecoderTests
     /// After the window restarts, its history is the window before the restart, held in the very
     /// buffer the next blocks are decoded into. An offset within the frame's window reaches back across
     /// the restart; one past it is refused, though the buffer still holds the byte it designates, as
-    /// libzstd 1.6.0 refuses it (zstd's commit 0c9d2975), where libzstd 1.5.7, the oracle, decodes it. One
-    /// sequence, which the careful path takes, and several, which the fast loop meets first.
+    /// libzstd refuses it since 1.6.0 (zstd's commit 0c9d2975). One sequence, which the careful path
+    /// takes, and several, which the fast loop meets first.
     /// </summary>
     [Theory]
     [InlineData(1)]
@@ -362,13 +337,8 @@ public sealed class ZstdDecoderTests
         {
             byte[] frame = FrameAfterRestart(sequences, offset, out byte[] content);
             string name = $"{sequences} sequences at {offset}";
-            Assert.True(NativeZstd.DecompressStream(frame, content.Length, null, 27, out byte[] native), $"{name}: libzstd 1.5.7 decodes it");
-            Corpus.AssertSameBytes(content, native, name + ", libzstd");
-            if (LibzstdDecoder.Instance is { } fixedDecoder)
-            {
-                Assert.True(valid == fixedDecoder.DecompressStream(frame, content.Length, default, 27, out byte[] fixedNative), $"{name}: libzstd 1.6.0 decides alike");
-                Assert.Equal(content.AsSpan(0, fixedNative.Length).ToArray(), fixedNative);
-            }
+            Assert.True(valid == NativeZstd.DecompressStream(frame, content.Length, null, 27, out byte[] native), $"{name}: libzstd decides alike");
+            Corpus.AssertSameBytes(content.AsSpan(0, valid ? content.Length : native.Length), native, name + ", libzstd");
 
             foreach ((string how, Func<int> source) in new (string, Func<int>)[] { ("whole", Pieces.Whole), ("a byte at a time", Pieces.One) })
             {
@@ -390,9 +360,9 @@ public sealed class ZstdDecoderTests
     }
 
     /// <summary>
-    /// A dictionary is history until a window of content is decoded, as libzstd 1.6.0 bounds it: the
-    /// same 100 bytes back into the dictionary decode at the frame's start, and are refused after a
-    /// raw block of a whole window, where libzstd 1.5.7 still decodes them.
+    /// A dictionary is history until a window of content is decoded, as libzstd bounds it since 1.6.0:
+    /// the same 100 bytes back into the dictionary decode at the frame's start, and are refused after a
+    /// raw block of a whole window.
     /// </summary>
     [Fact]
     public void The_dictionary_is_out_of_reach_once_a_window_is_decoded()
@@ -422,13 +392,7 @@ public sealed class ZstdDecoderTests
             .Raw([], last: true)
             .Build();
         byte[] lateContent = [.. window, .. literals, .. reached];
-        Assert.True(NativeZstd.DecompressStream(late, lateContent.Length, native, 27, out byte[] lateNative), "libzstd 1.5.7 decodes it");
-        Corpus.AssertSameBytes(lateContent, lateNative, "late, libzstd");
-        if (LibzstdDecoder.Instance is { } fixedDecoder)
-        {
-            Assert.True(fixedDecoder.DecompressStream(early, earlyContent.Length, dictionary, 27, out _), "early: libzstd 1.6.0 decodes it");
-            Assert.False(fixedDecoder.DecompressStream(late, lateContent.Length, dictionary, 27, out _), "late: libzstd 1.6.0 refuses it");
-        }
+        Assert.False(NativeZstd.DecompressStream(late, lateContent.Length, native, 27, out _), "late: libzstd refuses it");
         var decoder = new ZstdDecoder(dictionary);
         (OperationStatus status, byte[] decoded, _) = Pieces.Decode(decoder, late, Pieces.Whole, Pieces.Whole);
         Assert.True(status == OperationStatus.InvalidData, $"late: {status}");

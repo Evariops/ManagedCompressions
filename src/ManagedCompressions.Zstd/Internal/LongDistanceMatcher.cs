@@ -91,7 +91,7 @@ internal unsafe struct LongDistanceCursor
     /// long enough and longer than the longest there.
     /// </summary>
     /// <remarks>
-    /// As in libzstd 1.5.7, nothing is added once the last sequence has been reached: the cursor takes
+    /// As in libzstd, nothing is added once the last sequence has been reached: the cursor takes
     /// up a sequence and moves past it at once, so the block's last match is never offered.
     /// </remarks>
     /// <returns>The number of matches.</returns>
@@ -546,9 +546,9 @@ internal sealed unsafe class LongDistanceMatcher
             return 0;
         }
 
-        // libzstd's ZSTD_ldm_gear_reset over the first minMatchLength bytes updates a copy of the hash
-        // and never stores it: it changes nothing, and is not done. The hash starts from ~0u.
-        ulong rolling = uint.MaxValue;
+        // libzstd's ZSTD_ldm_gear_init, then ZSTD_ldm_gear_reset: the hash of the first minMatchLength
+        // bytes, from ~0u, without their splits.
+        ulong rolling = Reset(uint.MaxValue, ip, minMatchLength);
         ulong touched = 0;
         ip += minMatchLength;
 
@@ -619,10 +619,11 @@ internal sealed unsafe class LongDistanceMatcher
                 Insert(hash, newEntry);
                 anchor = split + best.Forward;
 
-                // A match past what is hashed is a repeating pattern: the hashing resumes at its end.
-                // (libzstd resets the hash there, which, as above, changes nothing.)
+                // A match past what is hashed is a repeating pattern: the hashing resumes at its end,
+                // the hash reset over the minimum length before it.
                 if (anchor > ip + hashed)
                 {
+                    rolling = Reset(rolling, anchor - minMatchLength, minMatchLength);
                     ip = anchor - hashed;
                     break;
                 }
@@ -750,6 +751,21 @@ internal sealed unsafe class LongDistanceMatcher
 
         rolling = hash;
         return n;
+    }
+
+    /// <summary>
+    /// libzstd's <c>ZSTD_ldm_gear_reset</c>: <paramref name="size"/> bytes fed into <paramref name="hash"/>
+    /// without their splits, which skips them.
+    /// </summary>
+    private static ulong Reset(ulong hash, byte* data, uint size)
+    {
+        ReadOnlySpan<ulong> gear = GearTable;
+        for (uint n = 0; n < size; n++)
+        {
+            hash = (hash << 1) + gear[data[n]];
+        }
+
+        return hash;
     }
 
     /// <summary>

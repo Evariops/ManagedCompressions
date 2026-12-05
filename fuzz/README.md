@@ -3,7 +3,7 @@
 Coverage-guided fuzzing of the libraries, with [libFuzzer](https://llvm.org/docs/LibFuzzer.html) through
 [SharpFuzz](https://github.com/Metalnem/sharpfuzz). libFuzzer generates the inputs. SharpFuzz instruments
 the published libraries, so that each input reports the branches it took. A target checks what the
-libraries do with the input against the native libraries: zstd 1.5.7, as NativeCompressions ships it; lz4
+libraries do with the input against the native libraries: zstd 1.6.0, as NativeCompressions ships it; lz4
 1.11.1 with lz4frame, built from its sources by `tools/native-ref/build-lz4.sh`; brotli 1.1.1, built from
 its sources by `tools/native-ref/build-brotli.sh` as .NET builds the one it ships, with the error codes
 .NET's own library does not export on Linux; and liblzma 5.8.4, built from its sources by
@@ -18,7 +18,7 @@ an access may use, which the pages around the buffer cannot tell apart.
 
 | Target | Input | Guarantee |
 |:--|:--|:--|
-| `zstd-decompress` | `[flags][frame]` | a status, nothing consumed or written unless decoded; libzstd one-shot's verdict and content, with its two documented leniencies, and the formats before v0.8 left out (see below); `DecompressPrefix` gives the start of libzstd's content |
+| `zstd-decompress` | `[flags][frame]` | a status, nothing consumed or written unless decoded; libzstd one-shot's verdict and content, with its documented leniency, and the formats before v0.8 left out (see below); `DecompressPrefix` gives the start of libzstd's content |
 | `zstd-stream-decompress` | `[flags][seed][stream]` | `ZstdDecoder` handed the stream in pieces, into destinations, of the sizes the seed draws, the decoders reused after `Reset`: every call within its spans and making progress; the verdict and content of libzstd's streaming decoder handed the whole stream, with the exceptions below |
 | `zstd-compress` | `[level][flags][content]` | libzstd's frame byte for byte, levels -7 to 22, with or without a checksum or a dictionary; it decodes back |
 | `zstd-stream-compress` | `[level][flags][seed][content]` | `ZstdEncoder` and `ZSTD_compressStream2` given the same calls, which the seed draws (pieces, flushes, frames ended mid-way, destinations from nothing to a megabyte), in windows of 1 KiB to 128 KiB the input buffer wraps in, with or without a checksum, a dictionary or a pledged size: each call takes and writes libzstd's bytes, the encoders reused after `Reset`; the frames decode back |
@@ -54,24 +54,23 @@ decompressor, which stops at the destination's end, reports no room. The target 
 The Zstandard decoder refuses the formats before v0.8, whose magic numbers RFC 8878 does not define. The
 libzstd NativeCompressions ships decodes them, and libFuzzer found one at once:
 `regressions/zstd-decompress/legacy-v05-magic`.
-It also refuses an offset into the header of a zstd-format dictionary (its tables and repeat offsets),
-which libzstd 1.5.7's prepared dictionaries let a frame reach and 1.6.0 refuses (zstd's commit
-56b0b168): `zstd-decompress` excuses it only where libzstd 1.6.0's one-shot decoder refuses the frame too.
 
 In pieces, the streaming decoder refuses a few more frames that libzstd's streaming decoder goes past.
 libzstd decodes a frame whose window is over the limit in one pass when it holds the whole frame and room
-for its declared content, as it does with the whole stream; in pieces, both refuse it. And libzstd's
-streaming decoder lets two frames through that its one-shot decoder refuses, and `ZstdDecoder` with it:
-a frame with a compressed block of size zero, which it skips as an empty block
-(`regressions/zstd-stream-decompress/empty-compressed-block`), and a frame whose content does not match
-its declared size, which it checks only after a last block that is not empty. The target gives libzstd
-a new context for each stream: a context that decoded a larger window keeps its larger buffer, and lets
-a content overflow its declared size (`regressions/zstd-stream-decompress/content-over-declared-size`).
-Last, libzstd 1.5.7's streaming decoder lets an offset reach past the window: back into what its buffer
-held before it restarted (`regressions/zstd-stream-decompress/offset-past-the-window`), or into the
-dictionary once a window is decoded. libzstd 1.6.0 refuses such an offset (zstd's commit 0c9d2975), and
-so does `ZstdDecoder`: the target excuses it only where libzstd 1.6.0's decoder, which
-`tools/native-ref/build.sh dec` builds, refuses the frame too.
+for its declared content, as it does with the whole stream; in pieces, both refuse it. And in a stream
+cut short, the decoder refuses two frames that libzstd finds incomplete: an RLE block over the maximum
+size, which the decoder refuses from its header, where libzstd waits for its byte; and a content over
+its declared size, which the decoder refuses from the block that takes it past, where libzstd checks the
+size only after the last block. The target gives libzstd a new context for each stream: a context that decoded a larger window keeps its
+larger buffer, and lets a content overflow its declared size
+(`regressions/zstd-stream-decompress/content-over-declared-size`).
+
+Before 1.6.0, libzstd let through more frames than the decoders, which the targets excused: in pieces, a
+compressed block of size zero (`regressions/zstd-stream-decompress/empty-compressed-block`), a content
+short of its declared size, and an offset past the window
+(`regressions/zstd-stream-decompress/offset-past-the-window`); with a prepared dictionary, an offset into
+its header; in one pass, a block larger than its maximum size. libzstd 1.6.0 refuses them all, as the
+decoders do.
 
 ## In CI
 

@@ -6,31 +6,31 @@ using Xunit;
 namespace ManagedCompressions.Zstd.Tests.Differential;
 
 /// <summary>
-/// The oracle itself. It must be libzstd 1.5.7, the version whose frames the compressor writes: another
+/// The oracle itself. It must be libzstd 1.6.0, the version whose frames the compressor writes: another
 /// version fails here, rather than in hundreds of differential tests at once. On .NET 11 it must also
 /// write the frames of the platform's libzstd, the oracle before it, and decode them alike.
 /// </summary>
 public sealed class OracleTests
 {
     [Fact]
-    public void The_oracle_is_libzstd_1_5_7() => Assert.Equal(10507u, NativeZstd.VersionNumber);
+    public void The_oracle_is_libzstd_1_6_0() => Assert.Equal(10600u, NativeZstd.VersionNumber);
 
     /// <summary>
-    /// The decoders' second oracle, libzstd 1.6.0's decoder (tools/native-ref/build.sh dec): skipped where it
-    /// has not been built, and failed in CI, which builds it.
+    /// The oracle of the parallel compressor, libzstd built with threads (tools/native-ref/build.sh mt):
+    /// skipped where it has not been built, and failed in CI, which builds it.
     /// </summary>
     [Fact]
-    public void The_decoders_oracle_is_libzstd_1_6_0()
+    public void The_parallel_oracle_is_libzstd_1_6_0()
     {
-        if (LibzstdDecoder.Instance is not { } decoder)
+        if (LibzstdMt.Instance is not { } parallel)
         {
-            const string Message = "libzstd 1.6.0's decoder is not built: tools/native-ref/build.sh dec";
+            const string Message = "libzstd with threads is not built: tools/native-ref/build.sh mt";
             Assert.SkipWhen(Environment.GetEnvironmentVariable("CI") != "true", Message);
             Assert.Fail(Message);
             return;
         }
 
-        Assert.Equal(10600u, decoder.VersionNumber);
+        Assert.Equal(10600u, parallel.VersionNumber);
     }
 
 #if NET11_0_OR_GREATER

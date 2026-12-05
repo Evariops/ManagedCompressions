@@ -8,13 +8,13 @@ using NativeCompressions.Interop;
 namespace ManagedCompressions.Zstd.Tests.Support;
 
 /// <summary>
-/// libzstd 1.5.7 as NativeCompressions ships it, through its raw bindings: the oracle. It is the same
+/// libzstd 1.6.0 as NativeCompressions ships it, through its raw bindings: the oracle. It is the same
 /// library whichever .NET runs the tests, where System.IO.Compression's Zstandard exists from .NET 11
 /// only. Every call takes a context of its own, as the platform's encoder and decoder did before it.
 /// </summary>
 internal static unsafe class NativeZstd
 {
-    /// <summary><c>ZSTD_versionNumber</c>: 10507 for zstd 1.5.7, the version the compressor reproduces.</summary>
+    /// <summary><c>ZSTD_versionNumber</c>: 10600 for zstd 1.6.0, the version the compressor reproduces.</summary>
     public static uint VersionNumber => ZstandardNativeMethods.ZSTD_versionNumber();
 
     public static IEnumerable<string> Levels => ["-5", "-1", "1", "3", "9", "19", "22"];

@@ -11,7 +11,7 @@ namespace ManagedCompressions.Zstd.Perf;
 
 /// <summary>
 /// Paired, alternated timings of the three decoders in one Native AOT process: ManagedCompressions.Zstd,
-/// the platform's <see cref="ZstandardDecoder"/>, and libzstd 1.5.7 freshly compiled. Each repetition
+/// the platform's <see cref="ZstandardDecoder"/>, and libzstd 1.6.0 freshly compiled. Each repetition
 /// times every candidate once, in an order that rotates, so that whatever the machine does at that
 /// moment lands on all of them alike. Several passes show how stable the figures are.
 /// </summary>

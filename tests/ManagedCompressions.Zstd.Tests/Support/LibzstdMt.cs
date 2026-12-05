@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 namespace ManagedCompressions.Zstd.Tests.Support;
 
 /// <summary>
-/// libzstd 1.5.7 built with <c>ZSTD_MULTITHREAD</c> (tools/native-ref/build.sh mt): zstdmt, the frames
+/// libzstd 1.6.0 built with <c>ZSTD_MULTITHREAD</c> (tools/native-ref/build.sh mt): zstdmt, the frames
 /// libzstd writes with <c>ZSTD_c_nbWorkers</c> at 1 or more, which the platform's libzstd cannot write
 /// (built without threads). The oracle of the parallel compressor; null when it has not been built.
 /// </summary>
@@ -29,6 +29,7 @@ internal sealed unsafe class LibzstdMt
     private readonly delegate* unmanaged<nint, nint, nuint> _referenceDictionary;
     private readonly delegate* unmanaged<nuint, uint> _isError;
     private readonly delegate* unmanaged<nuint, nint> _errorName;
+    private readonly delegate* unmanaged<uint> _versionNumber;
 
     private LibzstdMt(nint library)
     {
@@ -41,10 +42,14 @@ internal sealed unsafe class LibzstdMt
         _referenceDictionary = (delegate* unmanaged<nint, nint, nuint>)NativeLibrary.GetExport(library, "ZSTD_CCtx_refCDict");
         _isError = (delegate* unmanaged<nuint, uint>)NativeLibrary.GetExport(library, "ZSTD_isError");
         _errorName = (delegate* unmanaged<nuint, nint>)NativeLibrary.GetExport(library, "ZSTD_getErrorName");
+        _versionNumber = (delegate* unmanaged<uint>)NativeLibrary.GetExport(library, "ZSTD_versionNumber");
     }
 
     /// <summary>The library, loaded once; null when tools/native-ref/out/libzstd_mt (build.sh mt) is missing.</summary>
     public static LibzstdMt? Instance { get; } = Load();
+
+    /// <summary><c>ZSTD_versionNumber</c>: 10600 for zstd 1.6.0.</summary>
+    public uint VersionNumber => _versionNumber();
 
     public static string LibraryPath => Path.Combine(RepositoryRoot(), "tools", "native-ref", "out", "libzstd_mt" + (OperatingSystem.IsWindows() ? ".dll" : OperatingSystem.IsMacOS() ? ".dylib" : ".so"));
 

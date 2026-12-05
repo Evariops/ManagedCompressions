@@ -582,9 +582,7 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
             }
 
             // The shortest path, from its end, written back over the positions as sequences: literals
-            // then a match. libzstd 1.5.7 first stores the last stretch's literals as a sequence of
-            // their own, then overwrites it (a block that should have been an else): the last stretch
-            // is always stored whole, its literals left for the next segment, which is what is done.
+            // then a match. The last stretch is stored whole, its literals left for the next segment.
             {
                 uint storeEnd = cur + 2;
                 uint storeStart = storeEnd;
@@ -785,8 +783,8 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
         optimal.LiteralSum = 0;
         for (int literal = 0; literal <= 255; literal++)
         {
-            int bitCost = HuffmanCTable.NbBits(costs.Huffman.Elements[literal]);
-            optimal.LiteralFrequencies[literal] = bitCost != 0 ? 1u << (11 - bitCost) : 1;
+            uint bitCost = (uint)HuffmanCTable.NbBits(costs.Huffman.Elements[literal]);
+            optimal.LiteralFrequencies[literal] = FrequencyOfBitCost(bitCost, 11);
             optimal.LiteralSum += optimal.LiteralFrequencies[literal];
         }
 
@@ -801,13 +799,22 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
             for (int symbol = 0; symbol <= maxSymbol; symbol++)
             {
                 uint bitCost = (table.Symbols[symbol].DeltaNbBits + 0xFFFF) >> 16;
-                frequencies[symbol] = bitCost != 0 ? 1u << (10 - (int)bitCost) : 1;
+                frequencies[symbol] = FrequencyOfBitCost(bitCost, 10);
                 sum += frequencies[symbol];
             }
 
             return sum;
         }
     }
+
+    /// <summary>
+    /// libzstd's <c>ZSTD_freqFromBitCost</c>: 2^(<paramref name="scaleLog"/> - cost), and 1 for a symbol
+    /// without a code or with one of the scale's length or longer, which a dictionary's tables can give:
+    /// an absent FSE symbol costs its table's log plus one, a Huffman table may be deeper than 11 bits.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint FrequencyOfBitCost(uint bitCost, int scaleLog) =>
+        bitCost > 0 && bitCost < (uint)scaleLog ? 1u << (scaleLog - (int)bitCost) : 1;
 
     /// <summary>libzstd's <c>ZSTD_rawLiteralsCost</c> of one literal: libzstd's <c>LIT_PRICE</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

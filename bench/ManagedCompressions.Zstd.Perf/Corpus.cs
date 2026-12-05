@@ -14,7 +14,7 @@ using ManagedCompressions.Zstd.Bench;
 namespace ManagedCompressions.Zstd.Perf;
 
 /// <summary>
-/// Throughput on the corpora of zstd's own benchmarks (bench/zstd-corpus.sh), level by level: libzstd 1.5.7
+/// Throughput on the corpora of zstd's own benchmarks (bench/zstd-corpus.sh), level by level: libzstd 1.6.0
 /// freshly compiled, the reference; the platform's <see cref="ZstandardEncoder"/> and
 /// <see cref="ZstandardDecoder"/>, the libzstd the runtime ships; ManagedCompressions.Zstd. At each
 /// level the candidates compress the data set, then decode libzstd's frames, each direction in rounds
@@ -153,7 +153,7 @@ internal static class Corpus
         var decompressor = dictionary is null ? new ZstdDecompressor() : new ZstdDecompressor(dictionary);
         var candidates = new List<Candidate>
         {
-            new("libzstd", "libzstd 1.5.7 (native)",
+            new("libzstd", "libzstd 1.6.0 (native)",
                 dictionary is null ? (s, d) => native.Compress(s, d, level) : native.CompressorWith(dictionary, level),
                 dictionary is null ? native.Decompress : native.DecompressorWith(dictionary)),
             new("platform", $".NET {Environment.Version.Major} (System.IO.Compression)",

@@ -56,7 +56,7 @@ internal static class Targets
 internal sealed class FuzzFailure(string message) : Exception(message);
 
 /// <summary>
-/// ManagedCompressions.Zstd against libzstd 1.5.7. The sources and destinations lie against
+/// ManagedCompressions.Zstd against libzstd 1.6.0. The sources and destinations lie against
 /// inaccessible pages, so one byte read or written past either end faults.
 /// </summary>
 internal static unsafe class ZstdTargets
@@ -95,9 +95,6 @@ internal static unsafe class ZstdTargets
     /// <summary>The content the streaming decoder writes, gathered from its destinations.</summary>
     private static readonly byte[] Content = new byte[MaxContent];
 
-    /// <summary>What libzstd one-shot decodes of a frame the streaming decoder refuses.</summary>
-    private static readonly byte[] OneShot = new byte[MaxContent];
-
     /// <summary>A skippable frame of three bytes, between the frames of some stream seeds.</summary>
     private static readonly byte[] SkippableFrame = [0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];
 
@@ -110,8 +107,8 @@ internal static unsafe class ZstdTargets
     /// <remarks>
     /// The decoder must return a status, consume and write nothing unless it decodes, and decode only
     /// what libzstd one-shot decodes, to the same bytes. A frame it refuses, libzstd must refuse too,
-    /// but for libzstd's two leniencies the tests document, a Huffman stream whose last symbol overruns
-    /// it by a few bits and a block larger than its maximum size, and for the frames of zstd's formats
+    /// but for libzstd's leniency the tests document, a Huffman stream whose last symbol overruns it by
+    /// a few bits, and for the frames of zstd's formats
     /// before v0.8: NativeCompressions builds libzstd with their decoders, which RFC 8878 does not
     /// define and this decoder does not have. libFuzzer found one at once (regressions/zstd-decompress).
     /// </remarks>
@@ -150,8 +147,7 @@ internal static unsafe class ZstdTargets
 
             int expected = Native.ZstdDecompress(frame, Expected, native, out _);
             if (expected >= 0 && expected <= capacity && status != OperationStatus.NeedMoreData
-                && decoder.LastError is not (ZstdError.HuffmanStream or ZstdError.BlockTooLarge)
-                && !(decoder.LastError == ZstdError.OffsetTooLarge && dictionary && RefusedOneShotByLibzstd160(frame, capacity))
+                && decoder.LastError != ZstdError.HuffmanStream
                 && !IsLegacy(frame))
             {
                 throw new FuzzFailure($"refused ({decoder.LastError}) a frame libzstd decodes to {expected} bytes");
@@ -235,10 +231,10 @@ internal static unsafe class ZstdTargets
     /// libzstd's streaming decoder's, handed the whole stream (<see cref="Native.ZstdDecompressStream"/>):
     /// a stream the decoder decodes, libzstd decodes to the same bytes; a stream it finds cut short,
     /// libzstd finds cut short; a stream it refuses, libzstd refuses, but for the one-shot target's
-    /// exceptions, and for a window over the limit: libzstd decodes such a frame in one pass where a
-    /// call holds the whole frame and room for its declared content, as the whole stream does and
-    /// the pieces seldom do. Where the decoder stops short of libzstd, what it wrote is the start of
-    /// libzstd's content.
+    /// exceptions, for a window over the limit, which libzstd decodes in one pass where a call holds
+    /// the whole frame and room for its declared content, as the whole stream does and the pieces
+    /// seldom do, and for the frames cut short that <see cref="Excused"/> names. Where the decoder
+    /// stops short of libzstd, what it wrote is the start of libzstd's content.
     /// </para>
     /// <para>
     /// The content is compared up to <c>MaxContent</c> bytes: a stream that holds more is left there.
@@ -348,7 +344,7 @@ internal static unsafe class ZstdTargets
             default:
                 // Where libzstd does not refuse the stream, but decodes it or finds it cut short, the
                 // frame the decoder refuses must be one of the exceptions, which libzstd goes past.
-                if (theirs != Native.StreamEnd.Refused && (!same || !Excused(decoder.LastError, stream[frameStart..], dictionary, windowLogMax)))
+                if (theirs != Native.StreamEnd.Refused && (!same || !Excused(decoder.LastError, theirs, stream[frameStart..], dictionary, windowLogMax)))
                 {
                     throw new FuzzFailure(verdict);
                 }
@@ -359,41 +355,18 @@ internal static unsafe class ZstdTargets
 
     /// <summary>
     /// Whether the streaming decoder may refuse <paramref name="frame"/>, for <paramref name="error"/>,
-    /// where libzstd's streaming decoder goes past it: a format before v0.8; one of libzstd one-shot's
-    /// two leniencies; a window over the limit, which libzstd decodes in one pass, but refuses when the
-    /// frame arrives in pieces; and the two leniencies of libzstd's streaming path that its one-shot
-    /// decoder does not share, provided that it refuses the frame: a compressed block of size zero,
-    /// skipped as an empty block, and a content size checked only after a last block that is not empty.
-    /// And an offset past the window: libzstd 1.5.7's streaming decoder lets one reach the window
-    /// before its buffer restarts, or the dictionary once a window is decoded, which libzstd 1.6.0
-    /// refuses as the decoder does (zstd's commit 0c9d2975).
+    /// where libzstd's streaming decoder, ending as <paramref name="theirs"/>, goes past it: a format
+    /// before v0.8; libzstd one-shot's leniency; a window over the limit, which libzstd decodes in one
+    /// pass, but refuses when the frame arrives in pieces; and two frames cut short, which the decoder
+    /// refuses before libzstd can: a block over its maximum size, refused from its header, where libzstd
+    /// waits for the byte of an RLE block, and a content over the declared size, refused from the block
+    /// that takes it past, where libzstd checks the size only after the last block.
     /// </summary>
-    private static bool Excused(ZstdError error, ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax)
-    {
-        ZSTD_DDict_s* native = dictionary ? NativeDictionary : null;
-        return IsLegacy(frame)
-            || error is ZstdError.HuffmanStream or ZstdError.BlockTooLarge
-            || (error == ZstdError.OffsetTooLarge && RefusedByLibzstd160(frame, dictionary, windowLogMax))
-            || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, native, windowLogMax))
-            || (error is ZstdError.LiteralsHeader or ZstdError.ContentSizeMismatch && Native.ZstdDecompress(frame, OneShot, native, out _) < 0);
-    }
-
-    /// <summary>
-    /// Whether libzstd 1.6.0's streaming decoder refuses the frame too, where tools/native-ref built it
-    /// (CI's fuzzing does): it refuses the offsets past the window 1.5.7 lets through. Without it, the
-    /// refusal is taken on trust.
-    /// </summary>
-    /// <summary>
-    /// Whether libzstd 1.6.0's one-shot decoder refuses the frame with the dictionary, where tools/native-ref
-    /// built it: 1.5.7's prepared dictionaries let an offset reach their header, which 1.6.0 refuses
-    /// (zstd's commit 56b0b168) as the decoder does. Without it, the refusal is taken on trust.
-    /// </summary>
-    private static bool RefusedOneShotByLibzstd160(ReadOnlySpan<byte> frame, int capacity) =>
-        LibzstdDecoder.Instance is not { } decoder || decoder.Decompress(frame, Expected.AsSpan(0, capacity), Dictionary) < 0;
-
-    private static bool RefusedByLibzstd160(ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
-        LibzstdDecoder.Instance is not { } decoder
-        || !decoder.DecompressStream(frame, MaxContent, dictionary ? Dictionary : default, windowLogMax, out _);
+    private static bool Excused(ZstdError error, Native.StreamEnd theirs, ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
+        IsLegacy(frame)
+        || error == ZstdError.HuffmanStream
+        || (error is ZstdError.BlockTooLarge or ZstdError.ContentSizeMismatch && theirs == Native.StreamEnd.Incomplete)
+        || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, dictionary ? NativeDictionary : null, windowLogMax));
 
     /// <summary>
     /// A piece's size, or a destination's: <paramref name="mode"/> 0, all there is; 1, a byte; 2, up to

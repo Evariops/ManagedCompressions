@@ -143,7 +143,41 @@ internal sealed unsafe class CompressionDictionary
         FullContent = content;
         FullContentLength = contentSize;
         LoadContent(ref *state, content, contentSize, preparedDictionary: true);
+        if (!IsRawContent)
+        {
+            CheckRepeatOffsets(Entropy.Rep[0], Entropy.Rep[1], Entropy.Rep[2], state->End - state->LowLimit);
+        }
     }
+
+    /// <summary>
+    /// libzstd's recheck of a prepared zstd-format dictionary's repeat offsets (<c>ZSTD_loadZstdDictionary</c>
+    /// for a CDict): each within the content its window keeps, which, for tables that tag their indices,
+    /// is a suffix of 16 MiB of a larger content. A frame's first sequences would reach past it.
+    /// </summary>
+    /// <exception cref="System.IO.InvalidDataException">An offset reaches past the content kept.</exception>
+    public static void CheckRepeatOffsets(uint rep0, uint rep1, uint rep2, ulong keptContent)
+    {
+        if (rep0 > keptContent || rep1 > keptContent || rep2 > keptContent)
+        {
+            Throw.Dictionary("its repeat offsets reach past the content its tables keep");
+        }
+    }
+
+    /// <summary>
+    /// The bytes of a <paramref name="contentSize"/>-byte content a dictionary of <paramref name="dictionarySize"/>
+    /// bytes prepared at <paramref name="level"/> keeps in its window (<see cref="LoadContent"/>).
+    /// </summary>
+    public static ulong KeptContent(int level, int dictionarySize, ulong contentSize) =>
+        Math.Min(contentSize, MaxContentSize(CompressionParameters.ForDictionary(level, dictionarySize), preparedDictionary: true));
+
+    /// <summary>
+    /// libzstd's bound on the content <c>ZSTD_loadDictionaryContent</c> loads: the indices up to its
+    /// maximum, and for a prepared dictionary whose fast tables tag their indices, those below the tags.
+    /// </summary>
+    private static ulong MaxContentSize(in CompressionParameters parameters, bool preparedDictionary) =>
+        preparedDictionary && parameters.Strategy <= Strategy.DoubleFast
+            ? Math.Min(MaxContent, (1UL << (32 - CompressionParameters.DictionaryTagBits)) - WindowStartIndex) // the tags take the indices' top 8 bits
+            : MaxContent;
 
     /// <summary>
     /// libzstd's <c>ZSTD_loadCEntropy</c>: the Huffman table, then the offset, match length and
@@ -164,17 +198,18 @@ internal sealed unsafe class CompressionDictionary
             short* offsetCounts = stackalloc short[SequenceCodes.MaxOffset + 1];
             int offsetMax = ReadTable(dictionary, ref position, offsetCounts, SequenceCode.Offset, out int offsetLog);
 
-            // Every offset code gets a state, those past the counts' last included.
+            // Every code gets a state, those past the counts' last included: the optimal parser reads
+            // the cost of each, an absent one costing the table's log plus one.
             FseEncoder.BuildCTable(entropy.Offsets, offsetCounts, SequenceCodes.MaxOffset, (uint)offsetLog);
 
             short* matchLengthCounts = stackalloc short[SequenceCodes.MaxMatchLength + 1];
             int matchLengthMax = ReadTable(dictionary, ref position, matchLengthCounts, SequenceCode.MatchLength, out int matchLengthLog);
-            FseEncoder.BuildCTable(entropy.MatchLengths, matchLengthCounts, (uint)matchLengthMax, (uint)matchLengthLog);
+            FseEncoder.BuildCTable(entropy.MatchLengths, matchLengthCounts, SequenceCodes.MaxMatchLength, (uint)matchLengthLog);
             entropy.MatchLengthRepeat = RepeatMode(matchLengthCounts, matchLengthMax, SequenceCodes.MaxMatchLength);
 
             short* literalLengthCounts = stackalloc short[SequenceCodes.MaxLiteralLength + 1];
             int literalLengthMax = ReadTable(dictionary, ref position, literalLengthCounts, SequenceCode.LiteralLength, out int literalLengthLog);
-            FseEncoder.BuildCTable(entropy.LiteralLengths, literalLengthCounts, (uint)literalLengthMax, (uint)literalLengthLog);
+            FseEncoder.BuildCTable(entropy.LiteralLengths, literalLengthCounts, SequenceCodes.MaxLiteralLength, (uint)literalLengthLog);
             entropy.LiteralLengthRepeat = RepeatMode(literalLengthCounts, literalLengthMax, SequenceCodes.MaxLiteralLength);
 
             if (position + 12 > dictionary.Length)
@@ -269,13 +304,7 @@ internal sealed unsafe class CompressionDictionary
     public static void LoadContent(ref MatchState state, byte* content, nuint size, bool preparedDictionary)
     {
         CompressionParameters parameters = state.Parameters;
-        ulong maxSize = MaxContent;
-        if (preparedDictionary && parameters.Strategy <= Strategy.DoubleFast)
-        {
-            // The tags take the indices' top 8 bits.
-            maxSize = Math.Min(maxSize, (1UL << (32 - CompressionParameters.DictionaryTagBits)) - WindowStartIndex);
-        }
-
+        ulong maxSize = MaxContentSize(parameters, preparedDictionary);
         if (size > maxSize)
         {
             content += size - (nuint)maxSize;

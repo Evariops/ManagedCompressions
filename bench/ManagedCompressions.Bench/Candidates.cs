@@ -84,7 +84,7 @@ internal static unsafe class Candidates
     }
 
     /// <summary>
-    /// libzstd 1.5.7 as NativeCompressions ships it, on its fastest path: one compression and one
+    /// libzstd 1.6.0 as NativeCompressions ships it, on its fastest path: one compression and one
     /// decompression context reused for every record, the dictionary prepared once at the level
     /// (<c>ZSTD_createCDict</c>, <c>ZSTD_CCtx_refCDict</c>), as ManagedCompressions.Zstd prepares it.
     /// </summary>
