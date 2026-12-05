@@ -38,9 +38,9 @@
   </PropertyGroup>
 
   <!-- These files sit at the root and belong in every package: the readme because NuGet renders it on
-       the package page, NOTICE because the licenses of zstd and lz4 (BSD) and of brotli (MIT) ask that
-       a distribution reproduce their notices, and LICENSE, which NOTICE refers to. The Pack metadata is
-       inert wherever IsPackable stays false. -->
+       the package page, NOTICE because the licenses of zstd and lz4 (BSD), of brotli (MIT) and of zlib-ng
+       (zlib) ask that a distribution reproduce their notices, and LICENSE, which NOTICE refers to. The
+       Pack metadata is inert wherever IsPackable stays false. -->
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)README.md" Pack="true" PackagePath="/" Visible="false" />
     <None Include="$(MSBuildThisFileDirectory)NOTICE" Pack="true" PackagePath="/" Visible="false" />

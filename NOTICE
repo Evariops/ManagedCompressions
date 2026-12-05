@@ -141,3 +141,42 @@ notice; this one is given for courtesy and traceability.
 ManagedCompressions.Xz's tests read xz-utils' test files (tests/files at tag
 v5.8.4), which tools/native-ref/xz-testdata.sh writes. The repository does not
 distribute them; they remain under the 0BSD license.
+
+
+zlib-ng
+-------
+
+src/ManagedCompressions.Zlib is an independent implementation of the DEFLATE
+(RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) formats. Its decoder accepts and
+refuses the streams zlib-ng 2.2.5's inflate does (https://github.com/zlib-ng/zlib-ng).
+Its compressor reproduces zlib-ng's deflate, its strategies, match finder and
+Huffman trees, so that both write the same streams; that part is derived from
+zlib-ng 2.2.5, itself derived from zlib (https://zlib.net), and remains under
+the zlib license, quoted below. The code is altered from the original: it is a
+port to C#.
+
+ManagedCompressions.Zlib's tests compare it with the zlib-ng .NET ships in
+System.IO.Compression.Native; the repository holds none of zlib-ng's files.
+
+zlib-ng is licensed under the zlib license, whose text, from zlib-ng 2.2.5's
+LICENSE.md file, follows:
+
+    (C) 1995-2024 Jean-loup Gailly and Mark Adler
+
+    This software is provided 'as-is', without any express or implied
+    warranty. In no event will the authors be held liable for any damages
+    arising from the use of this software.
+
+    Permission is granted to anyone to use this software for any purpose,
+    including commercial applications, and to alter it and redistribute it
+    freely, subject to the following restrictions:
+
+    1. The origin of this software must not be misrepresented; you must not
+       claim that you wrote the original software. If you use this software
+       in a product, an acknowledgment in the product documentation would be
+       appreciated but is not required.
+
+    2. Altered source versions must be plainly marked as such, and must not be
+       misrepresented as being the original software.
+
+    3. This notice may not be removed or altered from any source distribution.

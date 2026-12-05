@@ -1,0 +1,113 @@
+using System;
+using System.Buffers;
+using ManagedCompressions.Zlib.Tests.Support;
+using Xunit;
+
+namespace ManagedCompressions.Zlib.Tests;
+
+/// <summary>
+/// The codec's sources and destinations placed against inaccessible pages, so that one byte read or
+/// written past either end faults: streams mutated a few bytes and decoded, and contents compressed,
+/// into destinations of the edge sizes.
+/// </summary>
+public sealed class GuardedTests
+{
+    [Theory]
+    [InlineData(ZlibFormat.Deflate, 1)]
+    [InlineData(ZlibFormat.Deflate, 2)]
+    [InlineData(ZlibFormat.Zlib, 3)]
+    [InlineData(ZlibFormat.Zlib, 4)]
+    [InlineData(ZlibFormat.Gzip, 5)]
+    [InlineData(ZlibFormat.Gzip, 6)]
+    public void A_mutated_stream_is_read_or_refused_without_touching_past_either_end(ZlibFormat format, int seed)
+    {
+        Random random = new(seed * 7919);
+        using var source = new GuardedBuffer(1 << 19);
+        using var destination = new GuardedBuffer(1 << 19);
+        var decoder = new ZlibDecompressor(format);
+        for (int trial = 0; trial < 300; trial++)
+        {
+            int length = random.Next(4) == 0 ? random.Next(0, 200) : random.Next(0, 100_000);
+            byte[] data = DataKinds.Generate(DataKinds.All[random.Next(DataKinds.All.Length)], length, random.Next());
+            byte[] stream = NativeZlib.Compress(data, random.Next(10), format, 9 + random.Next(7), 1 + random.Next(9), random.Next(5) == 0 ? random.Next(5) : 0);
+            int edits = random.Next(0, 4);
+            for (int e = edits; e > 0 && stream.Length > 0; e--)
+            {
+                int at = random.Next(stream.Length);
+                stream[at] = random.Next(2) == 0 ? (byte)random.Next(256) : (byte)(stream[at] ^ (1 << random.Next(8)));
+            }
+
+            int sourceLength = random.Next(5) == 0 ? random.Next(stream.Length + 1) : stream.Length;
+            int[] capacities = [0, 1, Math.Max(0, length - 1), length, length + 1, length + 64, random.Next(length + 200)];
+            foreach (int capacity in capacities)
+            {
+                foreach (bool atEnd in new[] { true, false })
+                {
+                    Span<byte> src = atEnd ? source.AtEnd(sourceLength) : source.AtStart(sourceLength);
+                    stream.AsSpan(0, sourceLength).CopyTo(src);
+                    Span<byte> dst = atEnd ? destination.AtEnd(capacity) : destination.AtStart(capacity);
+                    OperationStatus status = decoder.Decompress(src, dst, out int consumed, out int written);
+                    Assert.True(consumed <= sourceLength && written <= capacity, $"seed {seed}, trial {trial}: {status}, {consumed}/{sourceLength} read, {written}/{capacity} written");
+                    if (edits == 0 && sourceLength == stream.Length && capacity >= length)
+                    {
+                        // A stream left whole decodes, to its content.
+                        Assert.Equal(OperationStatus.Done, status);
+                        Assert.True(data.AsSpan().SequenceEqual(dst[..written]), $"seed {seed}, trial {trial}: content differs");
+                    }
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(ZlibFormat.Deflate, 1)]
+    [InlineData(ZlibFormat.Zlib, 2)]
+    [InlineData(ZlibFormat.Gzip, 3)]
+    public void A_compressor_writes_its_stream_or_refuses_without_touching_past_either_end(ZlibFormat format, int seed)
+    {
+        Random random = new(seed * 104_729);
+        using var source = new GuardedBuffer(1 << 18);
+        using var destination = new GuardedBuffer(1 << 19);
+        for (int trial = 0; trial < 120; trial++)
+        {
+            int length = random.Next(4) == 0 ? random.Next(0, 300) : random.Next(0, 1 << 18);
+            byte[] data = DataKinds.Generate(DataKinds.All[random.Next(DataKinds.All.Length)], length, random.Next());
+            var options = new ZlibCompressionOptions
+            {
+                Level = random.Next(10),
+                WindowLog = 8 + random.Next(8),
+                MemoryLevel = 1 + random.Next(9),
+                Strategy = random.Next(4) == 0 ? (ZlibStrategy)random.Next(5) : ZlibStrategy.Default,
+            };
+            var compressor = new ZlibCompressor(options, format);
+            int bound = ZlibCompressor.GetMaxCompressedLength(length, format);
+            byte[] whole = new byte[bound];
+            Assert.True(compressor.TryCompress(data, whole, out int size));
+            int[] capacities = [0, 1, size - 1, size, size + 1, bound, random.Next(bound + 1)];
+            foreach (int capacity in capacities)
+            {
+                foreach (bool atEnd in new[] { true, false })
+                {
+                    // The same call into an ordinary array: the guards must change nothing.
+                    byte[] plain = new byte[capacity];
+                    OperationStatus expected = compressor.Compress(data, plain, out _, out int expectedWritten);
+                    Span<byte> src = atEnd ? source.AtEnd(length) : source.AtStart(length);
+                    data.CopyTo(src);
+                    Span<byte> dst = atEnd ? destination.AtEnd(capacity) : destination.AtStart(capacity);
+                    OperationStatus status = compressor.Compress(src, dst, out int consumed, out int written);
+                    string where = $"seed {seed}, trial {trial}, l{options.Level} {options.Strategy}, {length} bytes into {capacity}";
+                    Assert.True(status == expected && written == expectedWritten, $"{where}: {status} with {written} bytes, {expected} with {expectedWritten} unguarded");
+                    if (status == OperationStatus.Done)
+                    {
+                        Assert.Equal(length, consumed);
+                        Assert.True(plain.AsSpan(0, written).SequenceEqual(dst[..written]), $"{where}: other bytes");
+                    }
+                    else
+                    {
+                        Assert.True(status == OperationStatus.DestinationTooSmall && consumed == 0 && written == 0, $"{where}: {status}, {consumed} read, {written} written");
+                    }
+                }
+            }
+        }
+    }
+}
