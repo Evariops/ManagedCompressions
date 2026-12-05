@@ -222,11 +222,12 @@ internal static unsafe class NativeLz4
             byte[] buffer = new byte[1 << 16];
             byte[] source = data.ToArray();
 
-            // lz4frame reads the dictionary where it lies, not a copy (LZ4_loadDict, LZ4_loadDictHC), up
-            // to the frame's end: a copy on the pinned object heap, which the garbage collector never
-            // moves, kept alive until LZ4F_compressEnd. Pinned for LZ4F_compressBegin_usingDict alone,
-            // the array could move before the next call, which then read where it had been: now and
-            // then a fault in LZ4F_flush, which took the whole test process down.
+            // With independent blocks, lz4frame reads the dictionary where it lies, not a copy
+            // (LZ4F_digestRawDict: "it must outlive the compression session"), up to the frame's end;
+            // linked blocks copy it. So a copy on the pinned object heap, which the garbage collector
+            // never moves, kept alive until LZ4F_compressEnd. Pinned for LZ4F_compressBegin_usingDict
+            // alone, the array could move before the next call, which then read where it had been: now
+            // and then a fault in LZ4F_flush, which took the whole test process down.
             byte[]? pinnedDictionary = dictionary is null ? null : GC.AllocateUninitializedArray<byte>(dictionary.Length, pinned: true);
             dictionary?.CopyTo(pinnedDictionary!, 0);
 
