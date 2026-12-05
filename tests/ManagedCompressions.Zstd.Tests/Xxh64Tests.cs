@@ -1,5 +1,6 @@
 using System;
 using System.IO.Hashing;
+using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Zstd.Internal;
 using Xunit;
 
@@ -18,6 +19,25 @@ public sealed class Xxh64Tests
         {
             Assert.Equal(XxHash64.HashToUInt64(data.AsSpan(0, length)), Xxh64.HashToUInt64(data.AsSpan(0, length)));
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BothWaysOverTheStripesHashAsSystemIOHashing(bool vector)
+    {
+        Assert.SkipWhen(vector && !Avx512DQ.VL.IsSupported, "the stripes in one vector need AVX-512 DQ and VL");
+        Random random = new(67);
+        byte[] data = new byte[1100];
+        random.NextBytes(data);
+        for (int length = 0; length <= data.Length; length++)
+        {
+            Assert.Equal(XxHash64.HashToUInt64(data.AsSpan(0, length)), Xxh64.HashToUInt64(data.AsSpan(0, length), vector));
+        }
+
+        byte[] large = new byte[(1 << 20) + 13];
+        random.NextBytes(large);
+        Assert.Equal(XxHash64.HashToUInt64(large), Xxh64.HashToUInt64(large, vector));
     }
 
     [Fact]
