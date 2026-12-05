@@ -76,6 +76,14 @@ into the caller's destination may leave bytes there: they come from the input an
 The history a dictionary gives the frames is its content: an offset into the header of a zstd-format
 dictionary is corrupt.
 
+Here the zlib codecs depart from zlib-ng 2.2.5, which .NET 11 ships. Its `deflateReset`, which .NET's
+encoders call on `Reset`, keeps the stream before in the window, whose bytes past the end of the input
+the match search reads, and at level 1 may leave a block of the stream before open: after a reset,
+.NET's `DeflateEncoder`, `ZLibEncoder` and `GZipEncoder` may write other bytes than a new encoder, and so
+other sizes, which tell something of the stream before. After `Reset`, `ZlibStreamEncoder` writes what a
+new encoder writes; the tests and the fuzzers compare it with a new zlib-ng stream. `ZlibStreamDecoder`
+clears on `Reset` what its window holds of the stream before, which its copies read past a match.
+
 The codecs are not thread-safe: one per thread, or per operation. What the libraries share, the streams'
 pools and the prepared `ZstdDictionary`, serves many threads at once. A stream runs one call at a time,
 synchronous or asynchronous: another one meanwhile, on any thread, throws `InvalidOperationException`

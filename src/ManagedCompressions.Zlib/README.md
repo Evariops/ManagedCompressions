@@ -11,7 +11,9 @@ fully managed C#.
   every strategy, window and memory level, so its ratios are zlib-ng's.
 - Its decompressor accepts and refuses the streams zlib-ng 2.2.5's `inflate` does, and reports why it
   refuses one with zlib-ng's own reason.
-- A warm compressor or decompressor allocates nothing.
+- Its streams write and read what .NET 11's `DeflateStream`, `ZLibStream` and `GZipStream` write and
+  read, and its stream encoder and decoder answer each call as .NET 11's encoders and decoders do.
+- A warm compressor, decompressor, stream encoder or stream decoder allocates nothing.
 
 ManagedCompressions.Zlib is an independent implementation of the formats. It is not affiliated with the
 zlib or zlib-ng projects.
@@ -95,16 +97,80 @@ distance too far back", and so on). It is `ZlibError.None` after a call that ret
 `TryDecompress(source, destination, out written)` is the same call as .NET 11's `TryDecompress`, true when
 the source is one whole stream and it decodes.
 
+### Streams
+
+`ZlibCompressionStream` is a managed `DeflateStream`, `ZLibStream` and `GZipStream` in one, the format
+`ZlibFormat` names: it compresses what is written to it, or decompresses what it reads, synchronously or
+asynchronously, with no size limit.
+
+```csharp
+using System.IO.Compression;
+using ManagedCompressions.Zlib;
+
+using (var output = new ZlibCompressionStream(file, CompressionLevel.Optimal, ZlibFormat.Gzip))   // or ZlibCompressionOptions
+{
+    input.CopyTo(output);   // the bytes GZipStream writes for the same writes and flushes
+}
+
+using var reader = new ZlibCompressionStream(compressedFile, CompressionMode.Decompress, ZlibFormat.Gzip);
+reader.CopyTo(destination);   // InvalidDataException for an invalid stream
+```
+
+It does what .NET 11's streams do, call by call:
+
+- Writing, the same bytes for the same writes, flushes and level, `CompressionLevel` mapped as .NET maps
+  it: `NoCompression` 0, `Fastest` 1, `Optimal` 6, `SmallestSize` 9. Disposing of the stream ends it,
+  even when nothing was written to it, as .NET 11's streams do (.NET 10's write nothing then).
+- Reading, the same counts and bytes for the same reads, and `CopyTo` the same writes to its
+  destination: it hands the underlying stream's bytes to the decoder as that stream's own `CopyTo` gives
+  them, as .NET's does. A gzip stream may hold several members, read as one content.
+- A stream cut short ends where the underlying stream ends, without an exception, unless .NET's
+  `System.IO.Compression.UseStrictValidation` switch is set. Invalid data throws `InvalidDataException`,
+  and a zlib stream that needs a preset dictionary an `IOException`, as .NET's `ZLibException` is one.
+  Once the stream has ended, a seekable underlying stream is moved back to just after it, as .NET 11's
+  streams move it.
+- One operation at a time, synchronous or asynchronous: another one meanwhile, on any thread, throws
+  `InvalidOperationException`.
+
+Underneath, `ZlibStreamEncoder` and `ZlibStreamDecoder` work piece by piece, as .NET 11's
+`DeflateEncoder`, `ZLibEncoder` and `GZipEncoder` and their decoders do:
+
+```csharp
+var encoder = new ZlibStreamEncoder(level: 6, ZlibFormat.Gzip);
+OperationStatus status = encoder.Compress(piece, destination, out int consumed, out int written, isFinalBlock: false);
+status = encoder.Flush(destination, out written);   // everything so far, decodable, ending on a byte boundary
+
+var decoder = new ZlibStreamDecoder(ZlibFormat.Gzip);
+status = decoder.Decompress(nextBytes, destination, out consumed, out written);   // NeedMoreData: give it more
+```
+
+`ZlibStreamEncoder` is zlib-ng's `deflate`, called as .NET 11 calls it: the same status, the same bytes
+consumed and written, call by call. `ZlibStreamDecoder` is zlib-ng's `inflate(Z_NO_FLUSH)`: the same
+status, counts and bytes, the same reason when it refuses a stream, the input it takes to the bit, and
+the last 32 KiB of content kept for the matches of the calls after. It decodes one gzip member, as
+`GZipDecoder` does.
+
+After `Reset`, an encoder writes what a new one writes. .NET 11's `Reset` calls zlib-ng 2.2.5's
+`deflateReset`, which keeps the stream before in its window, whose bytes past the end of the input its
+match search reads, and at level 1 a block of the stream before left open: after a reset, .NET's
+encoders may write other bytes than a new one, and so other sizes, which tell something of the stream
+before. Here, nothing of one stream reaches the next.
+
+An empty span made with `default` is taken as an empty array is. .NET hands zlib-ng a null pointer for
+it, which zlib-ng refuses: there, .NET's `Flush` throws, and its decoders refuse an empty source into an
+empty destination.
+
 The names do not clash with `System.IO.Compression`'s: both namespaces can be imported at once.
 
 ## What it supports
 
 | | |
 |:--|:--|
-| Formats | raw DEFLATE, zlib, gzip (one member, as `GZipDecoder`) |
+| Formats | raw DEFLATE, zlib, gzip: one member per stream for the decoders, as `GZipDecoder`; several in `ZlibCompressionStream`, as `GZipStream` |
 | Compression | levels 0 to 9, the five strategies, windows of 8 to 15 bits, memory levels 1 to 9: zlib-ng 2.2.5's bytes at each |
 | Preset dictionaries | no: a zlib stream that needs one is refused (`ZlibError.NeedDictionary`), as .NET refuses it |
 | gzip headers | read and checked whole (extra field, name, comment, header CRC); written as zlib-ng writes them, without |
+| Streaming | `ZlibCompressionStream`, both ways: .NET 11's streams' bytes, reads and copies; `ZlibStreamEncoder`, zlib-ng's streamed bytes, flushes included; `ZlibStreamDecoder`, any size, a window of 32 KiB |
 | Validation | accepts and refuses what zlib-ng 2.2.5's `inflate` does, with its reasons, in its order |
 | Processors | little-endian, in 64-bit processes: x64 and arm64; 32-bit processes and big-endian processors refused |
 
@@ -119,16 +185,17 @@ gzip CRC-32 folds with carry-less multiplications, 512 bits at a time with AVX-5
 
 - **State kept between calls.** .NET's `TryCompress` initializes a zlib-ng stream at every call,
   allocating its window, hash tables and buffers (some 340 KiB with the default window and memory
-  level), and frees them at the end; a `ZlibCompressor` keeps them, and clears what a new stream needs
-  cleared.
+  level), and frees them at the end; a `ZlibCompressor` or a `ZlibStreamEncoder` keeps them, and clears
+  what a new stream needs cleared.
 
 ### Decompression
 
 The decoder is not zlib-ng's `inflate`: it gives the same verdicts on the same streams, and decodes
 the way libdeflate does.
 
-- **Straight into the destination.** A call decodes one whole stream into the caller's buffer, which
-  holds every byte a match can refer to: no window to copy through, no state to save between calls.
+- **Straight into the destination.** A call of `ZlibDecompressor` decodes one whole stream into the
+  caller's buffer, which holds every byte a match can refer to: no window to copy through, no state to
+  save between calls.
 - **A fast loop and a careful one.** While 32 bytes of input and 293 of output remain, a loop decodes
   without checks but the stream's own. It refills its 64-bit bit buffer with one 8-byte load and no
   branch, decodes up to three literals per refill, and copies a match 16 or 32 bytes at a time, past
@@ -145,6 +212,11 @@ the way libdeflate does.
   800 bytes, a block's header and tables take longer than decoding its content.
 - **Short distances on vectors.** A match from 1 to 7 bytes back repeats the distance's bytes in a
   16-byte pattern made with one byte shuffle, as zlib-ng's `chunkmemset` does.
+- **Streams through the same loop.** `ZlibStreamDecoder` keeps zlib-ng's state machine for the headers,
+  the blocks' boundaries and the ends of the input and of the destination, and decodes a block's body
+  with the fast loop, given the window as the content before the destination: a match that reaches
+  back past the destination's start copies from the window 32 bytes at a time. The window takes only
+  what each call wrote, once.
 
 ## Performance
 
@@ -197,4 +269,17 @@ The tests check the compressor and the decoder against zlib-ng 2.2.5, the librar
 strategy, window and memory level, in the three formats, on ten kinds of data of 0 bytes to 300 KB, fit
 or refuse the destinations zlib-ng fits or refuses, and its streams must decode back. The decoder must
 decode every stream zlib-ng writes, and give truncated, damaged and random streams zlib-ng's verdict and
-reason. The fuzzing runs the decoder's comparison with each buffer against an inaccessible memory page.
+reason.
+
+The stream encoder and decoder are driven as .NET 11 drives zlib-ng, with random pieces of input and of
+room, flushes and resets, and must give zlib-ng's status, counts and bytes at each call; on .NET 11, those
+of .NET's own encoders and decoders too. `ZlibCompressionStream` must write the bytes .NET's
+`DeflateStream`, `ZLibStream` and `GZipStream` write, at every level and with every option, and read
+what they read, read by read and copy by copy, from underlying streams that give a few bytes at a time,
+seekable or not, on streams damaged, cut short, followed by other bytes or by more gzip members: the same
+counts, bytes and exceptions, and the underlying stream left at the same place.
+
+A compressor, an encoder or a decoder kept from stream to stream, or made on memory other arrays left
+dirty, must give what a new one gives on clean memory: the same bytes, and for a decoder the same bytes
+in the whole destination, past the content too. The fuzzing runs the comparisons with zlib-ng, call by
+call for the stream encoder and decoder, with each buffer against an inaccessible memory page.
