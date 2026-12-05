@@ -1,8 +1,10 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO;
 using System.IO.Compression;
 using System.Threading.Tasks;
+using ManagedCompressions.Zstd.Internal;
 using ManagedCompressions.Zstd.Tests.Differential;
 using ManagedCompressions.Zstd.Tests.Support;
 using Xunit;
@@ -112,6 +114,43 @@ public sealed class PreparedDictionaryTests
         Assert.Throws<ArgumentException>(() => new ZstdCompressor(new ZstdCompressionOptions { PreparedDictionary = prepared, Experimental = ZstdExperimentalOptions.EntropyAwareMatches }));
         Assert.Throws<ArgumentNullException>(() => new ZstdCompressor((ZstdDictionary)null!));
         Assert.Throws<ArgumentNullException>(() => new ZstdDecompressor((ZstdDictionary)null!));
+    }
+
+    /// <summary>
+    /// A zstd-format dictionary of more than 16 MiB of content: the tables of the fast and double-fast
+    /// levels tag their indices and keep only its last 16 MiB less 2 bytes. libzstd refuses to prepare it
+    /// at those levels when a repeat offset reaches past that suffix, and so does the compressor; at the
+    /// next levels, which keep it whole, and with offsets within the suffix, the frames are libzstd's.
+    /// </summary>
+    [Fact]
+    public void Repeat_offsets_stay_within_the_content_the_tables_keep()
+    {
+        const int Kept = (1 << 24) - 2;
+        (byte[] trained, _) = Dictionaries.Get("json", "trained");
+        int contentStart = DecoderDictionary.Load(trained, shared: false).ContentStart;
+        byte[] content = DataKinds.Generate("json", Kept + 4096, 1);
+        byte[] data = DataKinds.Generate("json", 20_000, 2);
+        foreach (uint offset in (uint[])[Kept, Kept + 1])
+        {
+            byte[] bytes = [.. trained.AsSpan(0, contentStart), .. content];
+            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(contentStart - 4), offset); // the third repeat offset
+            foreach (int level in (int[])[1, 3, 5])
+            {
+                string name = $"offset {offset}, level {level}";
+                using NativeZstdDictionary native = NativeZstdDictionary.Create(bytes, level);
+                if (offset > Kept && level < 5)
+                {
+                    Assert.Throws<InvalidDataException>(() => NativeZstd.Compress(data, new NativeZstdOptions { Dictionary = native }));
+                    Assert.Throws<InvalidDataException>(() => ZstdDictionary.Create(bytes, level));
+                    Assert.Throws<InvalidDataException>(() => new ZstdCompressor(level, bytes));
+                    continue;
+                }
+
+                byte[] expected = NativeZstd.Compress(data, new NativeZstdOptions { Dictionary = native });
+                Corpus.AssertSameBytes(expected, Compress(new ZstdCompressor(ZstdDictionary.Create(bytes, level)), data), name + ", prepared");
+                Corpus.AssertSameBytes(expected, Compress(new ZstdCompressor(level, bytes), data), name);
+            }
+        }
     }
 
     private static byte[] Compress(ZstdCompressor compressor, byte[] data)
