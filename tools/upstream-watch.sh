@@ -7,12 +7,13 @@
 #   tools/upstream-watch.sh brotli v1.1.0 v1.2.0
 #   tools/upstream-watch.sh lz4    v1.11.1 dev
 #   tools/upstream-watch.sh xz     v5.8.4 master
+#   tools/upstream-watch.sh zlib-ng 2.2.5 develop
 #
 # Needs git; reads the upstream repository's history without its files (a blobless clone).
 set -euo pipefail
 
 if [[ $# -lt 2 ]]; then
-  echo "usage: $0 zstd|brotli|lz4|xz <from-tag> [<to-ref>]" >&2
+  echo "usage: $0 zstd|brotli|lz4|xz|zlib-ng <from-tag> [<to-ref>]" >&2
   exit 2
 fi
 
@@ -21,6 +22,8 @@ case "$1" in
   brotli) url=https://github.com/google/brotli.git; paths=(c/dec c/enc c/common) ;;
   lz4) url=https://github.com/lz4/lz4.git; paths=(lib) ;;
   xz) url=https://github.com/tukaani-project/xz.git; paths=(src/liblzma doc/xz-file-format.txt doc/lzma-file-format.txt) ;;
+  # zlib-ng keeps its sources at the root; the patterns match deflate's and inflate's files there.
+  zlib-ng) url=https://github.com/zlib-ng/zlib-ng.git; paths=('deflate*' 'inflate*' 'inffast*' 'inftrees*' 'trees*' match_tpl.h 'insert_string*' arch/generic) ;;
   *) echo "unknown library: $1" >&2; exit 2 ;;
 esac
 

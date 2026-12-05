@@ -1,15 +1,16 @@
 # ManagedCompressions
 
-**Zstandard, LZ4, Brotli and XZ written entirely in C#.** No native library and no P/Invoke: the code
-runs wherever .NET runs on a little-endian processor, trims, and compiles with Native AOT.
+**Zstandard, LZ4, Brotli, XZ and zlib (DEFLATE, gzip) written entirely in C#.** No native library and
+no P/Invoke: the code runs wherever .NET runs on a little-endian processor, trims, and compiles with
+Native AOT.
 
 - **Brotli at least as fast as the brotli .NET ships at every quality**, on x64: compression 1.00 to 1.29×
   on large inputs and 1.03 to 21× on small ones, with brotli 1.1.1's bytes; decompression 1.07 to 1.37×,
   with brotli's verdict and error code for every stream ([`src/ManagedCompressions.Brotli`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Brotli/README.md)).
 
 - **Same bytes as the native libraries.** Every frame, block and stream is byte-for-byte what libzstd
-  1.6.0, lz4 1.11.1, brotli 1.1.1 and liblzma 5.8.4 write, at every level, so the compression ratios are
-  theirs. The tests check this.
+  1.6.0, lz4 1.11.1, brotli 1.1.1, liblzma 5.8.4 and zlib-ng 2.2.5 write, at every level, so the
+  compression ratios are theirs. The tests check this.
 - **Faster where it counts.** Zstandard decompresses **1.3 to 1.5× faster** than native libzstd on arm64,
   and 1.0 to 1.2× on x64, where native libzstd has hand-written assembly. LZ4 decompresses 2 to 4 % faster
   than native lz4 on arm64. On x64 it is within 2 % of it on large blocks, and on 64 KiB pages at its
@@ -110,6 +111,8 @@ The packages target .NET 10 and .NET 11:
 dotnet add package ManagedCompressions.Zstd
 dotnet add package ManagedCompressions.Lz4
 dotnet add package ManagedCompressions.Brotli
+dotnet add package ManagedCompressions.Xz
+dotnet add package ManagedCompressions.Zlib
 ```
 
 ### Zstandard
@@ -207,6 +210,26 @@ the file declares. `XzStream` and `XzDecoder` read files of any size as they arr
 the files of `xz -T`, liblzma's bytes in blocks compressed on several threads, which `DecompressAsync`
 decodes on several threads
 ([`src/ManagedCompressions.Xz`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Xz/README.md)).
+
+### zlib, DEFLATE and gzip
+
+```csharp
+using ManagedCompressions.Zlib;
+
+var compressor = new ZlibCompressor(level: 6, ZlibFormat.Gzip);   // 0 to 9; zlib-ng's bytes at each
+byte[] stream = new byte[ZlibCompressor.GetMaxCompressedLength(data.Length, ZlibFormat.Gzip)];
+compressor.Compress(data, stream, out _, out int streamLength);
+
+var decompressor = new ZlibDecompressor(ZlibFormat.Gzip);         // reuse it
+byte[] content = new byte[data.Length];                           // none of the formats records the size
+decompressor.Decompress(stream.AsSpan(0, streamLength), content, out _, out int written);
+```
+
+One set of types serves raw DEFLATE (`DeflateStream`'s format), zlib (`ZLibStream`'s) and gzip
+(`GZipStream`'s). The compressor writes the bytes of the zlib-ng 2.2.5 .NET ships, those of .NET 11's
+`DeflateEncoder`, `ZLibEncoder` and `GZipEncoder.TryCompress`, at every level, strategy, window and memory
+level; the decompressor accepts and refuses what zlib-ng's `inflate` does, and `LastError` gives its
+reason ([`src/ManagedCompressions.Zlib`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Zlib/README.md)).
 
 ## Performance, level by level
 
@@ -364,20 +387,20 @@ x64 alike.
 
 ## What it supports
 
-| | Zstandard (`ManagedCompressions.Zstd`) | LZ4 (`ManagedCompressions.Lz4`) | Brotli (`ManagedCompressions.Brotli`) | XZ (`ManagedCompressions.Xz`) |
-|:--|:--|:--|:--|:--|
-| Format | RFC 8878 frames, skippable frames | the LZ4 block format (Parquet's `LZ4_RAW`); LZ4 frames, lz4frame's bytes (`Lz4FrameCompressor`, `Lz4FrameEncoder`, `Lz4FrameDecoder`), skippable frames, legacy frames read on request | RFC 7932 streams, metadata blocks | `.xz` files (format 1.2.1): concatenated streams and their padding, LZMA2 alone or after delta and the eight branch filters; `.lzma` files (`LzmaEncoder`, `LzmaDecompressor`, `LzmaDecoder`, `LzmaStream`); raw LZMA1 and LZMA2 (`LzmaRawEncoder`, `LzmaRawDecoder`) |
-| Compression levels | -131072 to 22, libzstd's bytes at each | acceleration 65537 to level 12, lz4's bytes at each | qualities 0 to 11, brotli's bytes at each | presets 0 to 9 and extreme, liblzma's bytes at each |
-| Dictionaries | yes, at compression and decompression | frames: at compression and decompression | the static dictionary; no shared dictionaries (RFC 9841) | – |
-| Parameters | the level, the window, the long-distance matcher, the header's flags (`ZstdCompressionOptions`) | the level; frames: lz4frame's preferences (`Lz4FrameCompressionOptions`) | the quality, the window (10 to 24 bits), the mode (generic, text, font) | the preset, the check, or LZMA2's options (`LzmaOptions`: dictionary, `lc`, `lp`, `pb`, mode, match finder, nice length, depth) |
-| Checksums | XXH64, written on request, always verified | not in the block format; a frame's XXH32 of its blocks and of its content, written on request, verified | not in the format | CRC32, CRC64, SHA-256, written (CRC64 by default), verified unless `IgnoreChecks`; the reserved check IDs skipped, as liblzma does, or refused on request; each index verified against its blocks |
-| Parallel compression | `CompressAsync`, libzstd's multithreaded frames | no | – | `CompressAsync`, liblzma's multithreaded files (`xz -T`); their blocks decode in parallel (`DecompressAsync`) |
-| Streaming | decompression (`ZstdDecoder`), any size, its memory bounded by the window; compression (`ZstdEncoder`), libzstd's streamed frames; `ZstdStream`, both ways | frames: compression (`Lz4FrameEncoder`), lz4frame's streamed bytes; decompression (`Lz4FrameDecoder`), any size, its memory bounded by a block; `Lz4Stream`, both ways | `BrotliCompressionStream`, both ways; compression (`BrotliStreamEncoder`), brotli's streamed bytes; decompression (`BrotliStreamDecoder`), any size, its memory bounded by the window and a meta-block | compression (`XzEncoder`), liblzma's streamed bytes; decompression (`XzDecoder`), any size, its memory bounded by the dictionary a block declares; `XzStream`, both ways |
-| Validation | accepts and refuses what libzstd does | refuses any literal or match past either end; frames: accepts and refuses what lz4frame does, with its error codes | accepts and refuses what brotli 1.1.1 does, with its error codes; refuses the large window | accepts and refuses what liblzma 5.8.4 does, with the check that failed |
-| Processors | little-endian, in 64-bit processes: x64 and arm64; 32-bit processes and big-endian processors refused | the same | the same | the same |
+| | Zstandard (`ManagedCompressions.Zstd`) | LZ4 (`ManagedCompressions.Lz4`) | Brotli (`ManagedCompressions.Brotli`) | XZ (`ManagedCompressions.Xz`) | zlib (`ManagedCompressions.Zlib`) |
+|:--|:--|:--|:--|:--|:--|
+| Format | RFC 8878 frames, skippable frames | the LZ4 block format (Parquet's `LZ4_RAW`); LZ4 frames, lz4frame's bytes (`Lz4FrameCompressor`, `Lz4FrameEncoder`, `Lz4FrameDecoder`), skippable frames, legacy frames read on request | RFC 7932 streams, metadata blocks | `.xz` files (format 1.2.1): concatenated streams and their padding, LZMA2 alone or after delta and the eight branch filters; `.lzma` files (`LzmaEncoder`, `LzmaDecompressor`, `LzmaDecoder`, `LzmaStream`); raw LZMA1 and LZMA2 (`LzmaRawEncoder`, `LzmaRawDecoder`) | raw DEFLATE (RFC 1951), zlib (RFC 1950), gzip (RFC 1952), one member per call |
+| Compression levels | -131072 to 22, libzstd's bytes at each | acceleration 65537 to level 12, lz4's bytes at each | qualities 0 to 11, brotli's bytes at each | presets 0 to 9 and extreme, liblzma's bytes at each | 0 to 9, zlib-ng 2.2.5's bytes at each |
+| Dictionaries | yes, at compression and decompression | frames: at compression and decompression | the static dictionary; no shared dictionaries (RFC 9841) | – | no: a zlib stream that needs one is refused, as .NET refuses it |
+| Parameters | the level, the window, the long-distance matcher, the header's flags (`ZstdCompressionOptions`) | the level; frames: lz4frame's preferences (`Lz4FrameCompressionOptions`) | the quality, the window (10 to 24 bits), the mode (generic, text, font) | the preset, the check, or LZMA2's options (`LzmaOptions`: dictionary, `lc`, `lp`, `pb`, mode, match finder, nice length, depth) | the level, the window (8 to 15 bits), the memory level, the five strategies (`ZlibCompressionOptions`) |
+| Checksums | XXH64, written on request, always verified | not in the block format; a frame's XXH32 of its blocks and of its content, written on request, verified | not in the format | CRC32, CRC64, SHA-256, written (CRC64 by default), verified unless `IgnoreChecks`; the reserved check IDs skipped, as liblzma does, or refused on request; each index verified against its blocks | zlib's Adler-32 and gzip's CRC-32, written and verified; a gzip header's CRC-16 verified; none in raw DEFLATE |
+| Parallel compression | `CompressAsync`, libzstd's multithreaded frames | no | – | `CompressAsync`, liblzma's multithreaded files (`xz -T`); their blocks decode in parallel (`DecompressAsync`) | no |
+| Streaming | decompression (`ZstdDecoder`), any size, its memory bounded by the window; compression (`ZstdEncoder`), libzstd's streamed frames; `ZstdStream`, both ways | frames: compression (`Lz4FrameEncoder`), lz4frame's streamed bytes; decompression (`Lz4FrameDecoder`), any size, its memory bounded by a block; `Lz4Stream`, both ways | `BrotliCompressionStream`, both ways; compression (`BrotliStreamEncoder`), brotli's streamed bytes; decompression (`BrotliStreamDecoder`), any size, its memory bounded by the window and a meta-block | compression (`XzEncoder`), liblzma's streamed bytes; decompression (`XzDecoder`), any size, its memory bounded by the dictionary a block declares; `XzStream`, both ways | not yet: one stream per call |
+| Validation | accepts and refuses what libzstd does | refuses any literal or match past either end; frames: accepts and refuses what lz4frame does, with its error codes | accepts and refuses what brotli 1.1.1 does, with its error codes; refuses the large window | accepts and refuses what liblzma 5.8.4 does, with the check that failed | accepts and refuses what zlib-ng 2.2.5's `inflate` does, with its reason |
+| Processors | little-endian, in 64-bit processes: x64 and arm64; 32-bit processes and big-endian processors refused | the same | the same | the same | the same |
 
 Not supported: lz4frame's multithreaded compression, Brotli's large window and shared
-dictionaries, lzip's `.lz` files, one-shot inputs over 2 GiB
+dictionaries, lzip's `.lz` files, zlib's preset dictionaries, one-shot inputs over 2 GiB
 (`ZstdEncoder`, `BrotliStreamEncoder` and `XzEncoder` stream them), libzstd's finer parameters
 (strategy, hash and chain logs, target block size), big-endian processors (IBM Z) and 32-bit processes
 (x86, 32-bit Arm, WebAssembly), where the constructors throw `PlatformNotSupportedException`: the
@@ -488,7 +511,8 @@ then pushes the packages to nuget.org.
 | `src/ManagedCompressions.Lz4` | LZ4 block format: `Lz4Block` (decoder, default compressor), `Lz4Compressor` (every level) |
 | `src/ManagedCompressions.Brotli` | Brotli: `BrotliCompressor` (every quality), `BrotliDecompressor`, streaming (`BrotliCompressionStream`, `BrotliStreamEncoder`, `BrotliStreamDecoder`) |
 | `src/ManagedCompressions.Xz` | XZ: `XzCompressor` (every preset), `XzDecompressor`, every stream of an `.xz` file, LZMA2 and its filters; streaming (`XzDecoder`, `XzStream`); parallel compression and decompression; `.lzma` files; raw LZMA1 and LZMA2 |
-| `src/Shared` | what the four libraries compile in: the unchecked accesses and the bounds they assert |
+| `src/ManagedCompressions.Zlib` | raw DEFLATE, zlib and gzip: `ZlibCompressor` (every level and strategy), `ZlibDecompressor` |
+| `src/Shared` | what the five libraries compile in: the unchecked accesses and the bounds they assert |
 | `tests/` | differential tests against the native libraries, golden files, fuzzing |
 | `fuzz/` | coverage-guided fuzzing with libFuzzer, against the native libraries |
 | `bench/ManagedCompressions.Bench` | level-by-level comparison with NativeCompressions |
@@ -503,10 +527,11 @@ then pushes the packages to nuget.org.
 
 ManagedCompressions is licensed under the
 [MIT License](https://github.com/Evariops/ManagedCompressions/blob/main/LICENSE). The compressors are
-derived from libzstd (BSD-3-Clause) and lz4 (BSD-2-Clause), and Brotli's tables from brotli (MIT), and
-those parts remain under their licenses: see
+derived from libzstd (BSD-3-Clause), lz4 (BSD-2-Clause) and zlib-ng (zlib), and Brotli's tables from
+brotli (MIT), and those parts remain under their licenses: see
 [NOTICE](https://github.com/Evariops/ManagedCompressions/blob/main/NOTICE), which each package carries.
-This project is not affiliated with the zstd, lz4 or brotli projects, nor with Cysharp or Google.
+This project is not affiliated with the zstd, lz4, brotli, zlib or zlib-ng projects, nor with Cysharp
+or Google.
 
 What the decoders guarantee on untrusted input, and how to report a vulnerability, is in
 [SECURITY.md](https://github.com/Evariops/ManagedCompressions/blob/main/SECURITY.md).
