@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <RootNamespace>ManagedCompressions.Zlib</RootNamespace>
+    <AssemblyName>ManagedCompressions.Zlib</AssemblyName>
+    <IsPackable>true</IsPackable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <Description>DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952) in fully managed C#: zlib-ng's verdicts, no native code, no P/Invoke.</Description>
+    <PackageTags>zlib;deflate;gzip;compression;rfc1950;rfc1951;rfc1952;aot</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <!-- Its own readme on the package page, which covers zlib alone. -->
+  <ItemGroup>
+    <None Remove="$(MSBuildThisFileDirectory)../../README.md" />
+    <None Include="README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="ManagedCompressions.Zlib.Tests" />
+    <InternalsVisibleTo Include="ManagedCompressions.Fuzz" />
+  </ItemGroup>
+
+</Project>
