@@ -4,12 +4,14 @@
     <Project Path="src/ManagedCompressions.Lz4/ManagedCompressions.Lz4.csproj" />
     <Project Path="src/ManagedCompressions.Brotli/ManagedCompressions.Brotli.csproj" />
     <Project Path="src/ManagedCompressions.Xz/ManagedCompressions.Xz.csproj" />
+    <Project Path="src/ManagedCompressions.Zlib/ManagedCompressions.Zlib.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/ManagedCompressions.Zstd.Tests/ManagedCompressions.Zstd.Tests.csproj" />
     <Project Path="tests/ManagedCompressions.Lz4.Tests/ManagedCompressions.Lz4.Tests.csproj" />
     <Project Path="tests/ManagedCompressions.Brotli.Tests/ManagedCompressions.Brotli.Tests.csproj" />
     <Project Path="tests/ManagedCompressions.Xz.Tests/ManagedCompressions.Xz.Tests.csproj" />
+    <Project Path="tests/ManagedCompressions.Zlib.Tests/ManagedCompressions.Zlib.Tests.csproj" />
   </Folder>
   <Folder Name="/fuzz/">
     <Project Path="fuzz/ManagedCompressions.Fuzz/ManagedCompressions.Fuzz.csproj" />

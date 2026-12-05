@@ -1,0 +1,58 @@
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using ManagedCompressions.Zlib.Tests.Support;
+using Xunit;
+
+namespace ManagedCompressions.Zlib.Tests;
+
+/// <summary>
+/// A ratchet: a warm decompressor allocates nothing per stream, and the bound below only
+/// ever goes down.
+/// </summary>
+public sealed class AllocationTests
+{
+    /// <summary>Bytes a warm codec may allocate per stream. Never raise it.</summary>
+    private const long MaxBytesPerStream = 0;
+
+    public static IEnumerable<TheoryDataRow<ZlibFormat, string, int, int>> Streams()
+    {
+        yield return new(ZlibFormat.Deflate, "text", 400_000, 6);
+        yield return new(ZlibFormat.Zlib, "json", 131_073, 9);
+        yield return new(ZlibFormat.Gzip, "repeats", 400_000, 1);
+        yield return new(ZlibFormat.Gzip, "mixed", 400_000, 0);
+        yield return new(ZlibFormat.Zlib, "urls", 4096, 4);
+    }
+
+    [Theory]
+    [MemberData(nameof(Streams))]
+    public void A_warm_decompressor_allocates_nothing(ZlibFormat format, string kind, int size, int level)
+    {
+        Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
+        byte[] data = DataKinds.Generate(kind, size);
+        byte[] stream = NativeZlib.Compress(data, level, format);
+        var decompressor = new ZlibDecompressor(format);
+        byte[] output = new byte[size];
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal(OperationStatus.Done, decompressor.Decompress(stream, output, out _, out _));
+        }
+
+        // The least of several rounds: an allocation the decoder makes shows in every round, while
+        // the runtime's own (tiering, the test framework on a shared thread) come and go.
+        const int Streams = 20;
+        long perStream = long.MaxValue;
+        for (int round = 0; round < 5; round++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < Streams; i++)
+            {
+                decompressor.Decompress(stream, output, out _, out _);
+            }
+
+            perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / Streams);
+        }
+
+        Assert.True(perStream <= MaxBytesPerStream, $"{format} {kind} l{level}: {perStream} bytes allocated per stream");
+    }
+}

@@ -9,3 +9,13 @@ repos:
     hooks:
       - id: zizmor
         files: ^\.github/
+  # The zlib package is an implementation of its own: zlib-ng is its oracle, called as a binary by the
+  # tests, never a source, and neither is any other implementation. Its code names none of their
+  # functions, fields or private members.
+  - repo: local
+    hooks:
+      - id: zlib-own-implementation
+        name: zlib package names no other implementation's internals
+        language: pygrep
+        files: ^src/ManagedCompressions\.Zlib/
+        entry: '(zng_|deflate_|inflate_|longest_match|fill_window|slide_hash|insert_string|chunkmemset|chunkcopy|compare256|_tr_|send_bits|gen_bitlen|gen_codes|build_tree|pqdownheap|scan_tree|send_tree|updatewindow|inflate_mode|whave|wnext|wsize|lit_bufsize|good_match|nice_match|max_lazy|max_chain|InflatorIsFinished|NonEmptyInput|NeedsInput|CopyToStream|ZLibNative|ResolveWindowBits|build_decode_table|(?i:libdeflate|line for line|state for state))'

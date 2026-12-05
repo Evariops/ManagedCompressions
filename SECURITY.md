@@ -31,6 +31,10 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
 - `LzmaDecompressor.Decompress` and `LzmaDecoder.Decompress` return `OperationStatus.InvalidData` for a
   `.lzma` file liblzma's `lzma_alone_decoder` refuses, and for data after it, as the `xz` program
   refuses it; `LzmaRawDecoder.Decompress` for raw data `lzma_raw_decoder` refuses.
+- `ZlibDecompressor.Decompress` returns `OperationStatus.InvalidData` for a raw DEFLATE, zlib or gzip
+  stream zlib-ng's `inflate` refuses, with its reason (`LastError`), a zlib stream that needs a preset
+  dictionary among them, and `OperationStatus.DestinationTooSmall` for one whose content does not fit,
+  without writing past the destination's end.
 
 None reads nor writes outside the spans it is given, and none allocates what the input asks for:
 a decompressor's memory is bounded by the format's block size and by the dictionary the caller passes,
@@ -47,7 +51,8 @@ former verifies each index against its stream's blocks in constant memory. An `X
 and half as much again, at most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB by
 default): a block or a header that declares more is refused. An `XzDecoder` also holds a chunk of input,
 64 KiB, and on several threads its blocks in flight, `XzDecompressionOptions.MaxParallelMemory`
-together (512 MiB by default). The tests fuzz the decoders with each buffer placed against an
+together (512 MiB by default). A `ZlibDecompressor` holds its decode tables, 32 KiB, whatever the
+stream: the destination is its window. The tests fuzz the decoders with each buffer placed against an
 inaccessible memory page, so that a single byte read or written out of bounds faults.
 
 The libraries run in 64-bit processes on little-endian processors, and refuse to start anywhere else
@@ -84,13 +89,15 @@ to break them; the fuzzers check them too (`isolation-decompress`, `isolation-co
 
 ### The formats' rules
 
-The decoders refuse what RFC 8878, RFC 7932, the LZ4 block and frame formats and the `.xz` and `.lzma`
-formats refuse, but for two inputs the references accept too: Zstandard Huffman codes of 12 bits, which
-RFC 8878 caps at 11 and libzstd decodes, and LZ4 blocks that break the format's end-of-block rules,
-which lz4 refuses and these decoders decode within their bounds. Elsewhere they are at least as strict
-as the references, and stricter in places: the tests compare them with libzstd 1.6.0, with
-zstd's educational decoder, which follows RFC 8878 rather than libzstd, with brotli 1.1.1, with lz4
-1.11.1 and with liblzma 5.8.4.
+The decoders refuse what RFC 8878, RFC 7932, the LZ4 block and frame formats, the `.xz` and `.lzma`
+formats and RFC 1950 to 1952 refuse, but for three inputs the references accept too: Zstandard Huffman
+codes of 12 bits, which RFC 8878 caps at 11 and libzstd decodes; LZ4 blocks that break the format's
+end-of-block rules, which lz4 refuses and these decoders decode within their bounds; and DEFLATE's length
+code 284 with extra bits of 31, a length of 258 that RFC 1951 gives to code 285 alone, which zlib-ng
+decodes, and so does the zlib decoder. Elsewhere they are at least as strict as the references, and
+stricter in places: the tests compare them with libzstd 1.6.0, with zstd's educational decoder, which
+follows RFC 8878 rather than libzstd, with brotli 1.1.1, with lz4 1.11.1, with liblzma 5.8.4 and with
+zlib-ng, the zlib .NET ships.
 
 ## What is not
 
@@ -102,8 +109,9 @@ zstd's educational decoder, which follows RFC 8878 rather than libzstd, with bro
 - **Integrity without a checksum.** A Zstandard frame's checksum is verified when the frame has one,
   and so are an LZ4 frame's checksums, of its blocks and of its content, when it has them, but a
   corruption that leaves a frame without one valid decodes to wrong content, as it does in an `.xz` block
-  whose stream has no check (the format allows it), and neither the LZ4
-  block format nor Brotli has a checksum at all: a Brotli stream's corruption that stays valid decodes
+  whose stream has no check (the format allows it). A zlib stream's Adler-32 and a gzip member's CRC-32
+  are verified, and a gzip header's CRC-16 when it has one, but neither the LZ4 block format, Brotli nor
+  raw DEFLATE has a checksum at all: a Brotli or DEFLATE stream's corruption that stays valid decodes
   to wrong content too. No format authenticates anything: protection against tampering
   needs a MAC or a signature around the compressed data.
 - **Confidentiality within an input.** Compressing a secret together with data an attacker controls,
