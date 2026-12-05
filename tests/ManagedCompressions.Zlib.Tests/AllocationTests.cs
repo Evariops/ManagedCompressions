@@ -7,7 +7,7 @@ using Xunit;
 namespace ManagedCompressions.Zlib.Tests;
 
 /// <summary>
-/// A ratchet: a warm decompressor or compressor allocates nothing per stream, and the bound below only
+/// A ratchet: a warm codec, one-shot or streaming, allocates nothing per stream, and the bound below only
 /// ever goes down.
 /// </summary>
 public sealed class AllocationTests
@@ -84,6 +84,106 @@ public sealed class AllocationTests
             }
 
             perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / (2 * Streams));
+        }
+
+        Assert.True(perStream <= MaxBytesPerStream, $"{format} {kind} l{level}: {perStream} bytes allocated per stream");
+    }
+
+    [Theory]
+    [MemberData(nameof(Streams))]
+    public void A_warm_stream_decoder_allocates_nothing(ZlibFormat format, string kind, int size, int level)
+    {
+        Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
+        byte[] stream = NativeZlib.Compress(DataKinds.Generate(kind, size), level, format);
+        var decoder = new ZlibStreamDecoder(format);
+        byte[] output = new byte[5000];
+
+        // In pieces of 3000 bytes into 5000 bytes of room: the window, the careful states and the fast loop.
+        void Decode()
+        {
+            decoder.Reset();
+            int at = 0;
+            OperationStatus status;
+            do
+            {
+                status = decoder.Decompress(stream.AsSpan(at, Math.Min(3000, stream.Length - at)), output, out int consumed, out _);
+                at += consumed;
+            }
+            while (status is OperationStatus.DestinationTooSmall or OperationStatus.NeedMoreData);
+
+            // Assert.True: xunit's Assert.Equal allocates.
+            Assert.True(status == OperationStatus.Done);
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            Decode();
+        }
+
+        const int Streams = 10;
+        long perStream = long.MaxValue;
+        for (int round = 0; round < 5; round++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < Streams; i++)
+            {
+                Decode();
+            }
+
+            perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / Streams);
+        }
+
+        Assert.True(perStream <= MaxBytesPerStream, $"{format} {kind} l{level}: {perStream} bytes allocated per stream");
+    }
+
+    [Theory]
+    [MemberData(nameof(Streams))]
+    public void A_warm_stream_encoder_allocates_nothing(ZlibFormat format, string kind, int size, int level)
+    {
+        Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
+        byte[] data = DataKinds.Generate(kind, size);
+        var encoder = new ZlibStreamEncoder(level, format);
+        byte[] output = new byte[8192];
+
+        // In pieces of 10000 bytes into 8192 bytes of room, a flush halfway, as a stream writes.
+        void Encode()
+        {
+            encoder.Reset();
+            for (int at = 0; at < data.Length;)
+            {
+                OperationStatus status = encoder.Compress(data.AsSpan(at, Math.Min(10_000, data.Length - at)), output, out int consumed, out _, isFinalBlock: false);
+                at += consumed;
+                if (at >= data.Length / 2 && at - consumed < data.Length / 2)
+                {
+                    while (encoder.Flush(output, out _) == OperationStatus.DestinationTooSmall)
+                    {
+                    }
+                }
+            }
+
+            while (encoder.Compress(default, output, out _, out _, isFinalBlock: true) == OperationStatus.DestinationTooSmall)
+            {
+            }
+
+            Assert.True(encoder.IsFinished);
+        }
+
+        for (int i = 0; i < 3; i++)
+        {
+            Encode();
+        }
+
+        const int Streams = 10;
+        long perStream = long.MaxValue;
+        for (int round = 0; round < 5; round++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < Streams; i++)
+            {
+                Encode();
+            }
+
+            perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / Streams);
         }
 
         Assert.True(perStream <= MaxBytesPerStream, $"{format} {kind} l{level}: {perStream} bytes allocated per stream");

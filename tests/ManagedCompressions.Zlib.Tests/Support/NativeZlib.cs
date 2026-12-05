@@ -47,6 +47,16 @@ internal static unsafe class NativeZlib
     private static readonly delegate* unmanaged<ZStream*, int> InflateEndFn = (delegate* unmanaged<ZStream*, int>)Export("CompressionNative_InflateEnd");
     private static readonly delegate* unmanaged<uint, byte*, int, uint> Crc32Fn = (delegate* unmanaged<uint, byte*, int, uint>)Export("CompressionNative_Crc32");
 
+    /// <summary><c>deflateReset</c>, which .NET 11's encoders call in <c>Reset</c>: exported from .NET 11 on, null before.</summary>
+    private static readonly delegate* unmanaged<ZStream*, int> DeflateResetFn =
+        NativeLibrary.TryGetExport(Handle, "CompressionNative_DeflateReset", out nint reset) ? (delegate* unmanaged<ZStream*, int>)reset : null;
+
+    /// <summary>Whether the runtime's library exports <c>deflateReset</c>: .NET 11's does.</summary>
+    public static bool HasDeflateReset => DeflateResetFn != null;
+
+    /// <summary><c>inflateReset2</c>, which .NET's decoders call in <c>Reset</c>: exported from .NET 10 on.</summary>
+    private static readonly delegate* unmanaged<ZStream*, int, int> InflateReset2Fn = (delegate* unmanaged<ZStream*, int, int>)Export("CompressionNative_InflateReset2_");
+
     private static nint Export(string name) => NativeLibrary.GetExport(Handle, name);
 
     /// <summary>
@@ -190,6 +200,19 @@ internal static unsafe class NativeZlib
             }
         }
 
+        /// <summary><c>deflateReset</c>; .NET 11's library only (<see cref="HasDeflateReset"/>).</summary>
+        public void Reset()
+        {
+            fixed (ZStream* s = &_stream)
+            {
+                int result = DeflateResetFn(s);
+                if (result != Ok)
+                {
+                    throw new InvalidOperationException($"deflateReset returned {result}");
+                }
+            }
+        }
+
         public void Dispose()
         {
             fixed (ZStream* s = &_stream)
@@ -243,13 +266,15 @@ internal static unsafe class NativeZlib
     /// <summary>An inflate stream driven call by call.</summary>
     public sealed class Inflater : IDisposable
     {
+        private readonly int _windowBits;
         private ZStream _stream;
 
         public Inflater(ZlibFormat format, int windowLog = 15)
         {
+            _windowBits = WindowBits(format, windowLog);
             fixed (ZStream* s = &_stream)
             {
-                int result = InflateInit2Fn(s, WindowBits(format, windowLog));
+                int result = InflateInit2Fn(s, _windowBits);
                 if (result != Ok)
                 {
                     throw new InvalidOperationException($"inflateInit2 returned {result}");
@@ -274,6 +299,19 @@ internal static unsafe class NativeZlib
                 written = output.Length - (int)s->AvailOut;
                 message = s->Message == null ? null : new string(s->Message);
                 return result;
+            }
+        }
+
+        /// <summary><c>inflateReset2</c> with the same window: a new stream, the stream before forgotten.</summary>
+        public void Reset()
+        {
+            fixed (ZStream* s = &_stream)
+            {
+                int result = InflateReset2Fn(s, _windowBits);
+                if (result != Ok)
+                {
+                    throw new InvalidOperationException($"inflateReset2 returned {result}");
+                }
             }
         }
 

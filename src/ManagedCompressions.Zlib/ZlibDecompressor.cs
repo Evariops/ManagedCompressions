@@ -356,12 +356,12 @@ public sealed unsafe partial class ZlibDecompressor
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static T* Pointer<T>(T[] array)
+    internal static T* Pointer<T>(T[] array)
         where T : unmanaged =>
         (T*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(array));
 
     /// <summary>An array on the pinned heap, so that the pointers taken to it hold for its life.</summary>
-    private static T[] Pinned<T>(int length)
+    internal static T[] Pinned<T>(int length)
         where T : unmanaged =>
         GC.AllocateUninitializedArray<T>(length, pinned: true);
 }

@@ -37,22 +37,22 @@ public sealed unsafe partial class ZlibDecompressor
     /// The refill before the loop and the two of an iteration, each of which reads 8 bytes and moves
     /// at most 7: 22 bytes.
     /// </summary>
-    private const int FastInputMargin = 32;
+    internal const int FastInputMargin = 32;
 
     /// <summary>
     /// Three literals, or two and a match of 258 bytes, whose copy writes up to 31 bytes past its end.
     /// </summary>
-    private const int FastOutputMargin = 3 + 258 + 32;
+    internal const int FastOutputMargin = 3 + 258 + 32;
 
     private const uint LiteralMask = (1u << LiteralBits) - 1;
     private const uint DistanceMask = (1u << DistanceBits) - 1;
 
 
     /// <summary>What <see cref="FastLoop"/> returns when less than its margins remain: the careful loop goes on.</summary>
-    private const int MarginReached = -1;
+    internal const int MarginReached = -1;
 
     /// <summary>What the loops return at the end of the block; otherwise they return a <see cref="ZlibError"/>.</summary>
-    private const int BlockEnded = -2;
+    internal const int BlockEnded = -2;
 
     private ZlibError DecodeBlocks(ref byte* inNextRef, byte* inEnd, byte* outStart, ref byte* outNextRef, byte* outEnd)
     {
@@ -112,7 +112,7 @@ public sealed unsafe partial class ZlibDecompressor
                 goto Leave;
             }
 
-            int result = FastLoop(lit, dist, ref bits, ref count, ref inNext, inEnd, outStart, ref outNext, outEnd);
+            int result = FastLoop(lit, dist, ref bits, ref count, ref inNext, inEnd, outStart, ref outNext, outEnd, default(NoHistory));
             if (result == MarginReached)
             {
                 result = CarefulLoop(lit, dist, ref bits, ref count, ref inNext, inEnd, outStart, ref outNext, outEnd);
@@ -142,6 +142,7 @@ public sealed unsafe partial class ZlibDecompressor
     /// copied into locals, which the JIT keeps in registers, and written back on return.
     /// </summary>
     /// <remarks>
+    /// <para>
     /// As libdeflate's fast loop: the entry of the next code is looked up before the bits of the one
     /// before are put to use, a length's and a distance's extra bits are taken from the buffer as it
     /// was before their entry was consumed, and the entry after a match is looked up, and the buffer
@@ -151,9 +152,16 @@ public sealed unsafe partial class ZlibDecompressor
     /// (22 bits) and a length (20, with a subtable and extra bits) leave 14, enough to look up a
     /// distance's entry (8); the distance (up to 28 bits, 21 without a subtable) is consumed after
     /// another refill unless the buffer holds enough for it and the next code's lookup (11).
+    /// </para>
+    /// <para>
+    /// A match may reach before <paramref name="outStart"/> into <paramref name="history"/>, the output
+    /// of the calls before, when the history has it: a streaming decoder's window. The one-shot decoder
+    /// has none (<see cref="NoHistory"/>), and the code for it is compiled away.
+    /// </para>
     /// </remarks>
     /// <returns><see cref="BlockEnded"/>, <see cref="MarginReached"/>, or the error that stopped it.</returns>
-    private static int FastLoop(uint* lit, uint* dist, ref ulong bitsRef, ref int countRef, ref byte* inNextRef, byte* inEnd, byte* outStart, ref byte* outNextRef, byte* outEnd)
+    internal static int FastLoop<THistory>(uint* lit, uint* dist, ref ulong bitsRef, ref int countRef, ref byte* inNextRef, byte* inEnd, byte* outStart, ref byte* outNextRef, byte* outEnd, THistory history)
+        where THistory : struct, IHistory
     {
         byte* inNext = inNextRef;
         byte* outNext = outNextRef;
@@ -256,8 +264,12 @@ public sealed unsafe partial class ZlibDecompressor
                     count |= 56;
                 }
 
+                // An invalid code's bits are consumed before it is refused, as zlib-ng does: the streaming
+                // decoder reports the input taken.
                 if ((d & SubtableFlag) == 0)
                 {
+                    bits >>= (byte)d;
+                    count -= (byte)d;
                     result = (int)ZlibError.InvalidDistanceCode;
                     break;
                 }
@@ -267,6 +279,8 @@ public sealed unsafe partial class ZlibDecompressor
                 d = dist[(d >> 16) + ((uint)bits & ((1u << (int)((d >> 8) & 0xF)) - 1))];
                 if ((d & ExceptionalFlag) != 0)
                 {
+                    bits >>= (byte)d;
+                    count -= (byte)d;
                     result = (int)ZlibError.InvalidDistanceCode;
                     break;
                 }
@@ -283,7 +297,8 @@ public sealed unsafe partial class ZlibDecompressor
             bits >>= (byte)d;
             count -= (byte)d;
             nuint distance = (d >> 16) + (uint)(LowBits(saved, (byte)d) >> (int)((d >> 8) & 0xF));
-            if (distance > (nuint)(outNext - outStart))
+            nuint produced = (nuint)(outNext - outStart);
+            if (distance > produced && (!THistory.Enabled || distance - produced > history.Available))
             {
                 result = (int)ZlibError.InvalidDistanceTooFarBack;
                 break;
@@ -298,6 +313,12 @@ public sealed unsafe partial class ZlibDecompressor
             count |= 56;
 
             Bounds.Within(to, (nint)length + 31, to, outEnd);
+            if (THistory.Enabled && distance > produced)
+            {
+                history.Copy(to, distance - produced, distance, length);
+                continue;
+            }
+
             CopyMatch(to, distance, outNext);
         }
         while (inNext < inLimit && outNext < outLimit);
@@ -615,7 +636,7 @@ public sealed unsafe partial class ZlibDecompressor
     /// the root are consumed; the code's own bits, and its extra bits, are left to the caller.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Decode(uint* table, int rootBits, ref ulong bits, ref int count, ref byte* inNext, byte* inEnd, out uint entry)
+    internal static bool Decode(uint* table, int rootBits, ref ulong bits, ref int count, ref byte* inNext, byte* inEnd, out uint entry)
     {
         uint rootMask = (1u << rootBits) - 1;
         for (;;)
@@ -651,7 +672,7 @@ public sealed unsafe partial class ZlibDecompressor
 
     /// <summary>Pulls bytes until the buffer holds <paramref name="needed"/> bits: false when the input ends first.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool Need(ref ulong bits, ref int count, ref byte* inNext, byte* inEnd, int needed)
+    internal static bool Need(ref ulong bits, ref int count, ref byte* inNext, byte* inEnd, int needed)
     {
         while (count < needed)
         {
@@ -669,7 +690,7 @@ public sealed unsafe partial class ZlibDecompressor
 
     /// <summary>The low <paramref name="count"/> bits of <paramref name="bits"/>, <paramref name="count"/> below 64.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong LowBits(ulong bits, int count) =>
+    internal static ulong LowBits(ulong bits, int count) =>
         Bmi2.X64.IsSupported ? Bmi2.X64.ZeroHighBits(bits, (ulong)count) : bits & ((1UL << count) - 1);
 
     /// <summary>
@@ -681,7 +702,7 @@ public sealed unsafe partial class ZlibDecompressor
     /// distance, as libdeflate does.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void CopyMatch(byte* dst, nuint distance, byte* end)
+    internal static void CopyMatch(byte* dst, nuint distance, byte* end)
     {
         byte* src = dst - distance;
         if (distance >= 16)
