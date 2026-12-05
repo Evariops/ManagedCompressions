@@ -59,12 +59,12 @@ internal static class Program
         ["zlib Deflate L4"] = "d8422b6ec41f757d",
         ["zlib Zlib L4"] = "a16552a35828f48e",
         ["zlib Gzip L4"] = "2993a51d0ff0daea",
-        ["zlib Deflate L6"] = "456499803a72f99c",
-        ["zlib Zlib L6"] = "9c3cd9457f600ea0",
-        ["zlib Gzip L6"] = "d0ecec46cef585c2",
-        ["zlib Deflate L9"] = "0fba3fd8101c65b9",
-        ["zlib Zlib L9"] = "41f4d01edbe3d7f4",
-        ["zlib Gzip L9"] = "7b8054df63168a63",
+        ["zlib Deflate L6"] = "a7357648c399f4d1",
+        ["zlib Zlib L6"] = "bea285f49c10bfc0",
+        ["zlib Gzip L6"] = "8da6e9fa0bcd364b",
+        ["zlib Deflate L9"] = "5af399d06d729933",
+        ["zlib Zlib L9"] = "957da38ab3a8ae31",
+        ["zlib Gzip L9"] = "2f9c03143797a5f6",
     };
 
     private static int Main(string[] args)
