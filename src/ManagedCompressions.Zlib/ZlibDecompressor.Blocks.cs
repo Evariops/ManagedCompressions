@@ -1,6 +1,8 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Zlib.Internal;
@@ -14,8 +16,8 @@ namespace ManagedCompressions.Zlib;
 /// The bits are read LSB first into a 64-bit buffer. While the input has <see cref="FastInputMargin"/>
 /// bytes left and the output <see cref="FastOutputMargin"/>, a fast loop decodes without checks: it
 /// refills with one 8-byte load (libdeflate's branchless refill: the buffer then holds 56 to 63 bits,
-/// enough for three literals or one length and distance), and copies matches in 16-byte or 8-byte
-/// steps that may write past their end, into the margin. Within it every bit is a bit of the input and
+/// enough for three literals or one length and distance), and copies matches in steps of up to 32
+/// bytes that may write past their end, into the margin. Within it every bit is a bit of the input and
 /// every write has room, so the checks it keeps are those of the stream itself.
 /// </para>
 /// <para>
@@ -31,11 +33,16 @@ namespace ManagedCompressions.Zlib;
 /// </remarks>
 public sealed unsafe partial class ZlibDecompressor
 {
-    /// <summary>Two refills of 8 bytes, each of which moves at most 7.</summary>
+    /// <summary>
+    /// The refill before the loop and the two of an iteration, each of which reads 8 bytes and moves
+    /// at most 7: 22 bytes.
+    /// </summary>
     private const int FastInputMargin = 32;
 
-    /// <summary>Three literals and a match of 258 bytes, whose copy writes up to 15 bytes past its end.</summary>
-    private const int FastOutputMargin = 3 + 258 + 16;
+    /// <summary>
+    /// Three literals, or two and a match of 258 bytes, whose copy writes up to 31 bytes past its end.
+    /// </summary>
+    private const int FastOutputMargin = 3 + 258 + 32;
 
     private const uint LiteralMask = (1u << LiteralBits) - 1;
     private const uint DistanceMask = (1u << DistanceBits) - 1;
@@ -134,119 +141,166 @@ public sealed unsafe partial class ZlibDecompressor
     /// The symbols of a block while the margins last, without checks but the stream's own. The state is
     /// copied into locals, which the JIT keeps in registers, and written back on return.
     /// </summary>
+    /// <remarks>
+    /// As libdeflate's fast loop: the entry of the next code is looked up before the bits of the one
+    /// before are put to use, a length's and a distance's extra bits are taken from the buffer as it
+    /// was before their entry was consumed, and the entry after a match is looked up, and the buffer
+    /// refilled, before the match is copied, so that the copy overlaps the next lookup. After a refill
+    /// the buffer holds 64 bits of the input, one more at least than <c>count</c>: a lookup may reach
+    /// one bit past the ones the code consumes. The budget, from the 56 bits of a refill: two literals
+    /// (22 bits) and a length (20, with a subtable and extra bits) leave 14, enough to look up a
+    /// distance's entry (8); the distance (up to 28 bits, 21 without a subtable) is consumed after
+    /// another refill unless the buffer holds enough for it and the next code's lookup (11).
+    /// </remarks>
     /// <returns><see cref="BlockEnded"/>, <see cref="MarginReached"/>, or the error that stopped it.</returns>
     private static int FastLoop(uint* lit, uint* dist, ref ulong bitsRef, ref int countRef, ref byte* inNextRef, byte* inEnd, byte* outStart, ref byte* outNextRef, byte* outEnd)
     {
+        byte* inNext = inNextRef;
+        byte* outNext = outNextRef;
+        if (inEnd - inNext < FastInputMargin || outEnd - outNext < FastOutputMargin)
+        {
+            return MarginReached;
+        }
+
         ulong bits = bitsRef;
         int count = countRef;
-        byte* inNext = inNextRef;
         byte* inStart = inNext;
-        byte* outNext = outNextRef;
+        byte* inLimit = inEnd - FastInputMargin;
+        byte* outLimit = outEnd - FastOutputMargin;
         int result = MarginReached;
-        while (inEnd - inNext >= FastInputMargin && outEnd - outNext >= FastOutputMargin)
-        {
-            Bounds.Within(inNext, 8, inStart, inEnd);
-            bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
-            inNext += (63 - count) >> 3;
-            count |= 56;
 
-            uint entry = lit[bits & LiteralMask];
+        Bounds.Within(inNext, 8, inStart, inEnd);
+        bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+        inNext += (63 - count) >> 3;
+        count |= 56;
+        uint entry = lit[bits & LiteralMask];
+        do
+        {
+            ulong saved = bits;
+            bits >>= (byte)entry;
+            count -= (byte)entry;
             if ((int)entry < 0)
             {
+                uint literal = entry >> 16;
+                entry = lit[bits & LiteralMask];
+                saved = bits;
                 bits >>= (byte)entry;
                 count -= (byte)entry;
-                *outNext++ = (byte)(entry >> 16);
-                entry = lit[bits & LiteralMask];
+                *outNext++ = (byte)literal;
                 if ((int)entry < 0)
                 {
+                    literal = entry >> 16;
+                    entry = lit[bits & LiteralMask];
+                    saved = bits;
                     bits >>= (byte)entry;
                     count -= (byte)entry;
-                    *outNext++ = (byte)(entry >> 16);
-                    entry = lit[bits & LiteralMask];
+                    *outNext++ = (byte)literal;
                     if ((int)entry < 0)
                     {
-                        bits >>= (byte)entry;
-                        count -= (byte)entry;
-                        *outNext++ = (byte)(entry >> 16);
+                        literal = entry >> 16;
+                        entry = lit[bits & LiteralMask];
+                        Bounds.Within(inNext, 8, inStart, inEnd);
+                        bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+                        inNext += (63 - count) >> 3;
+                        count |= 56;
+                        *outNext++ = (byte)literal;
                         continue;
                     }
                 }
-
-                // A length, an end or a subtable follows: refill for its code and the distance's. The
-                // refill adds bits above the ones the entry was looked up with, which it keeps.
-                Bounds.Within(inNext, 8, inStart, inEnd);
-                bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
-                inNext += (63 - count) >> 3;
-                count |= 56;
             }
 
             if ((entry & ExceptionalFlag) != 0)
             {
-                if ((entry & SubtableFlag) != 0)
+                // The root bits of a code longer than the root are consumed: its subtable's entry follows.
+                if ((entry & SubtableFlag) == 0)
                 {
-                    bits >>= LiteralBits;
-                    count -= LiteralBits;
-                    entry = lit[(entry >> 16) + ((uint)bits & ((1u << (int)((entry >> 8) & 0xF)) - 1))];
-                    if ((int)entry < 0)
-                    {
-                        bits >>= (byte)entry;
-                        count -= (byte)entry;
-                        *outNext++ = (byte)(entry >> 16);
-                        continue;
-                    }
+                    result = (entry & EndOfBlockFlag) != 0 ? BlockEnded : (int)ZlibError.InvalidLiteralLengthCode;
+                    break;
+                }
+
+                entry = lit[(entry >> 16) + ((uint)bits & ((1u << (int)((entry >> 8) & 0xF)) - 1))];
+                saved = bits;
+                bits >>= (byte)entry;
+                count -= (byte)entry;
+                if ((int)entry < 0)
+                {
+                    uint literal = entry >> 16;
+                    entry = lit[bits & LiteralMask];
+                    Bounds.Within(inNext, 8, inStart, inEnd);
+                    bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+                    inNext += (63 - count) >> 3;
+                    count |= 56;
+                    *outNext++ = (byte)literal;
+                    continue;
                 }
 
                 if ((entry & ExceptionalFlag) != 0)
                 {
-                    if ((entry & EndOfBlockFlag) != 0)
-                    {
-                        bits >>= (byte)entry;
-                        count -= (byte)entry;
-                        result = BlockEnded;
-                        break;
-                    }
-
-                    result = (int)ZlibError.InvalidLiteralLengthCode;
+                    result = (entry & EndOfBlockFlag) != 0 ? BlockEnded : (int)ZlibError.InvalidLiteralLengthCode;
                     break;
                 }
             }
 
-            int total = (byte)entry;
-            uint length = (entry >> 16) + (uint)(LowBits(bits, total) >> (int)((entry >> 8) & 0xF));
-            bits >>= total;
-            count -= total;
+            uint length = (entry >> 16) + (uint)(LowBits(saved, (byte)entry) >> (int)((entry >> 8) & 0xF));
 
+            // A distance takes up to 15 bits of code and 13 extra, after which the next code's entry
+            // is looked up: refill when the buffer may hold less.
             uint d = dist[bits & DistanceMask];
             if ((d & ExceptionalFlag) != 0)
             {
-                if ((d & SubtableFlag) != 0)
+                if (count < 28 + LiteralBits - 1)
                 {
-                    bits >>= DistanceBits;
-                    count -= DistanceBits;
-                    d = dist[(d >> 16) + ((uint)bits & ((1u << (int)((d >> 8) & 0xF)) - 1))];
+                    Bounds.Within(inNext, 8, inStart, inEnd);
+                    bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+                    inNext += (63 - count) >> 3;
+                    count |= 56;
                 }
 
+                if ((d & SubtableFlag) == 0)
+                {
+                    result = (int)ZlibError.InvalidDistanceCode;
+                    break;
+                }
+
+                bits >>= DistanceBits;
+                count -= DistanceBits;
+                d = dist[(d >> 16) + ((uint)bits & ((1u << (int)((d >> 8) & 0xF)) - 1))];
                 if ((d & ExceptionalFlag) != 0)
                 {
                     result = (int)ZlibError.InvalidDistanceCode;
                     break;
                 }
             }
+            else if (count < DistanceBits + 13 + LiteralBits - 1)
+            {
+                Bounds.Within(inNext, 8, inStart, inEnd);
+                bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+                inNext += (63 - count) >> 3;
+                count |= 56;
+            }
 
-            total = (byte)d;
-            nuint distance = (d >> 16) + (uint)(LowBits(bits, total) >> (int)((d >> 8) & 0xF));
-            bits >>= total;
-            count -= total;
+            saved = bits;
+            bits >>= (byte)d;
+            count -= (byte)d;
+            nuint distance = (d >> 16) + (uint)(LowBits(saved, (byte)d) >> (int)((d >> 8) & 0xF));
             if (distance > (nuint)(outNext - outStart))
             {
                 result = (int)ZlibError.InvalidDistanceTooFarBack;
                 break;
             }
 
-            Bounds.Within(outNext, (nint)length + 15, outNext, outEnd);
-            CopyMatch(outNext, distance, length);
+            byte* to = outNext;
             outNext += length;
+            entry = lit[bits & LiteralMask];
+            Bounds.Within(inNext, 8, inStart, inEnd);
+            bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+            inNext += (63 - count) >> 3;
+            count |= 56;
+
+            Bounds.Within(to, (nint)length + 31, to, outEnd);
+            CopyMatch(to, distance, outNext);
         }
+        while (inNext < inLimit && outNext < outLimit);
 
         bitsRef = bits;
         countRef = count;
@@ -468,6 +522,16 @@ public sealed unsafe partial class ZlibDecompressor
         int have = 0;
         while (have < total)
         {
+            // A code and its extra bits take up to 14 bits. Far from the end of the input, one 8-byte
+            // load refills the buffer, the bits above count the input's next ones, which a byte pulled
+            // below writes again unchanged; near it, the bytes come one at a time, as zlib-ng pulls them.
+            if (count < 14 && inEnd - inNext >= 8)
+            {
+                bits |= Unsafe.ReadUnaligned<ulong>(inNext) << count;
+                inNext += (63 - count) >> 3;
+                count |= 56;
+            }
+
             uint entry;
             for (;;)
             {
@@ -609,32 +673,35 @@ public sealed unsafe partial class ZlibDecompressor
         Bmi2.X64.IsSupported ? Bmi2.X64.ZeroHighBits(bits, (ulong)count) : bits & ((1UL << count) - 1);
 
     /// <summary>
-    /// Copies a match of <paramref name="length"/> bytes from <paramref name="distance"/> bytes back,
-    /// in steps that may write up to 15 bytes past its end. A step reads only bytes written before it:
-    /// 16-byte steps from 16 bytes back or more, 8-byte ones from 8 back or more, the byte repeated for
-    /// a distance of 1, and one byte at a time below 8.
+    /// Copies a match from <paramref name="distance"/> bytes back up to <paramref name="end"/>, in steps
+    /// that may write up to 31 bytes past it. A step reads only bytes written before it: 32-byte steps
+    /// from 32 bytes back or more, 16-byte ones from 16 back, 8-byte ones from 8 back. Below 8, the
+    /// distance's bytes repeated into a 16-byte pattern, as zlib-ng's <c>chunkmemset</c> does, stored
+    /// again every multiple of the distance; without a byte shuffle, 8-byte steps that each move by the
+    /// distance, as libdeflate does.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void CopyMatch(byte* dst, nuint distance, uint length)
+    private static void CopyMatch(byte* dst, nuint distance, byte* end)
     {
         byte* src = dst - distance;
-        byte* end = dst + length;
         if (distance >= 16)
         {
+            if (distance >= 32 && Vector256.IsHardwareAccelerated)
+            {
+                do
+                {
+                    Vector256.Store(Vector256.Load(src), dst);
+                    src += 32;
+                    dst += 32;
+                }
+                while (dst < end);
+                return;
+            }
+
             do
             {
                 Vector128.Store(Vector128.Load(src), dst);
                 src += 16;
-                dst += 16;
-            }
-            while (dst < end);
-        }
-        else if (distance == 1)
-        {
-            Vector128<byte> run = Vector128.Create(*src);
-            do
-            {
-                Vector128.Store(run, dst);
                 dst += 16;
             }
             while (dst < end);
@@ -649,13 +716,47 @@ public sealed unsafe partial class ZlibDecompressor
             }
             while (dst < end);
         }
+        else if (Ssse3.IsSupported || AdvSimd.Arm64.IsSupported)
+        {
+            // The load reaches past the distance's bytes, into bytes not yet written; the indices,
+            // all below the distance, leave those out.
+            Vector128<byte> indices = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(PatternIndices), distance * 16);
+            Vector128<byte> pattern = Ssse3.IsSupported
+                ? Ssse3.Shuffle(Vector128.Load(src), indices)
+                : AdvSimd.Arm64.VectorTableLookup(Vector128.Load(src), indices);
+            nuint step = PatternSteps[(int)distance];
+            do
+            {
+                Vector128.Store(pattern, dst);
+                dst += step;
+            }
+            while (dst < end);
+        }
         else
         {
             do
             {
-                *dst++ = *src++;
+                Unsafe.WriteUnaligned(dst, Unsafe.ReadUnaligned<ulong>(src));
+                src += distance;
+                dst += distance;
             }
             while (dst < end);
         }
     }
+
+    /// <summary>For each distance below 8, the index of each of 16 bytes into the distance's bytes: <c>i % distance</c>.</summary>
+    private static ReadOnlySpan<byte> PatternIndices =>
+    [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+        0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0,
+        0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3,
+        0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0,
+        0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
+        0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1,
+    ];
+
+    /// <summary>For each distance below 8, how far a pattern of 16 bytes moves: the largest multiple of the distance up to 16.</summary>
+    private static ReadOnlySpan<byte> PatternSteps => [0, 16, 16, 15, 16, 15, 12, 14];
 }

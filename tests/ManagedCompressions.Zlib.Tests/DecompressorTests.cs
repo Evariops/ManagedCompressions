@@ -212,6 +212,129 @@ public sealed class DecompressorTests
         }
     }
 
+    /// <summary>
+    /// The incomplete codes zlib-ng accepts in a dynamic block, which zlib-ng's own compressor never
+    /// writes: a literal/length or distance code of a single code of one bit, whose other one-bit code
+    /// is invalid. Decoded, and read where the invalid code is, once where the careful loop decodes and
+    /// hundreds of times where the fast loop does.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(400)]
+    public void SingleCodesOfOneBitGetZlibNgsVerdict(int matches)
+    {
+        var decompressor = new ZlibDecompressor(ZlibFormat.Deflate);
+        int[] onlyEnd = new int[257];
+        onlyEnd[256] = 1;
+        int[] matchLiterals = new int[258];
+        matchLiterals['a'] = 2;
+        matchLiterals[256] = 2;
+        matchLiterals[257] = 1;
+
+        // The end of the block alone: its code, 0, and the invalid one, 1.
+        Check(decompressor, DynamicBlock(onlyEnd, [1], put => put(0, 1)), 10, ZlibFormat.Deflate, "end alone");
+        Check(decompressor, DynamicBlock(onlyEnd, [1], put => put(1, 1)), 10, ZlibFormat.Deflate, "end alone, invalid code");
+
+        // Matches of 3 (257, code 0) from the single distance code, symbol 0 (distance 1) or 1
+        // (distance 2), code 0; the end (code 11) or the invalid distance code, 1.
+        foreach ((int[] distances, int literals) in new[] { (new[] { 1 }, 1), (new[] { 0, 1 }, 2) })
+        {
+            foreach (bool invalid in new[] { false, true })
+            {
+                byte[] stream = DynamicBlock(matchLiterals, distances, put =>
+                {
+                    for (int i = 0; i < literals; i++)
+                    {
+                        put(0b10, 2);
+                    }
+
+                    for (int i = 0; i < matches; i++)
+                    {
+                        put(0, 1);
+                        put(invalid && i == matches - 1 ? 1 : 0, 1);
+                    }
+
+                    put(0b11, 2);
+                });
+                int content = literals + (3 * matches);
+                Assert.Equal(invalid ? OperationStatus.InvalidData : OperationStatus.Done, Oracle.Expected(stream, content, ZlibFormat.Deflate).Status);
+                foreach (int capacity in new[] { content, content - 1, content + 1000 })
+                {
+                    Check(decompressor, stream, capacity, ZlibFormat.Deflate, $"distances {distances.Length}, {matches} matches, invalid {invalid}, into {capacity}");
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// A last dynamic block of the code lengths given, its codes written by <paramref name="body"/> as
+    /// codes (MSB first). The code length code gives 0, 1 and 2 and 18 (a run of zeros) two bits each.
+    /// </summary>
+    private static byte[] DynamicBlock(int[] literalLengths, int[] distanceLengths, Action<Action<int, int>> body)
+    {
+        var bits = new List<int>();
+        void Put(int value, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                bits.Add((value >> i) & 1);
+            }
+        }
+
+        void PutCode(int code, int length)
+        {
+            for (int i = length - 1; i >= 0; i--)
+            {
+                bits.Add((code >> i) & 1);
+            }
+        }
+
+        Put(1, 1);
+        Put(2, 2);
+        Put(literalLengths.Length - 257, 5);
+        Put(distanceLengths.Length - 1, 5);
+        Put(18 - 4, 4);
+
+        // In the order of RFC 1951 (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1): 18,
+        // 0, 2 and 1 take two bits.
+        int[] order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1];
+        foreach (int symbol in order)
+        {
+            Put(symbol is 0 or 1 or 2 or 18 ? 2 : 0, 3);
+        }
+
+        int[] lengths = [.. literalLengths, .. distanceLengths];
+        for (int i = 0; i < lengths.Length;)
+        {
+            int run = 0;
+            while (i + run < lengths.Length && lengths[i + run] == 0 && run < 138)
+            {
+                run++;
+            }
+
+            if (run >= 11)
+            {
+                PutCode(0b11, 2);
+                Put(run - 11, 7);
+                i += run;
+            }
+            else
+            {
+                PutCode(lengths[i], 2);
+                i++;
+            }
+        }
+
+        body(PutCode);
+        byte[] stream = new byte[(bits.Count + 7) / 8];
+        for (int i = 0; i < bits.Count; i++)
+        {
+            stream[i >> 3] |= (byte)(bits[i] << (i & 7));
+        }
+
+        return stream;
+    }
+
     private static void Check(ZlibDecompressor decompressor, ReadOnlySpan<byte> input, int capacity, ZlibFormat format, string what)
     {
         var expected = Oracle.Expected(input, capacity, format);

@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using ManagedCompressions.Internal;
 
@@ -86,6 +87,13 @@ internal static unsafe class DecodeTables
     /// <summary>
     /// Checks the code lengths as zlib-ng does, and builds the table: false for a set zlib-ng refuses.
     /// </summary>
+    /// <remarks>
+    /// As libdeflate's <c>build_decode_table</c>: the codes are walked in canonical order with their
+    /// values kept bit-reversed, the order the stream holds them in, and incremented as such; the root
+    /// table starts as large as the shortest code needs, takes one entry per code, and doubles, a copy
+    /// of itself, each time the length grows, so that a short code's entry is repeated by copies rather
+    /// than written once for each index it covers.
+    /// </remarks>
     /// <param name="lengths">The code length of each symbol, 0 for none.</param>
     /// <param name="count">How many symbols the code has.</param>
     /// <param name="kind">What the code decodes, for its entries and for the incomplete codes it allows.</param>
@@ -139,10 +147,30 @@ internal static unsafe class DecodeTables
             return false;
         }
 
+        ReadOnlySpan<uint> results = kind switch
+        {
+            Kind.CodeLengths => CodeLengthResults,
+            Kind.LiteralLengths => LiteralResults,
+            _ => DistanceResults,
+        };
+
         if (left > 0)
         {
-            // A single code of one bit: the other one-bit code is invalid, and zlib-ng reads its one bit.
-            new Span<uint>(table, rootSize).Fill(ExceptionalFlag | InvalidFlag | (1u << 8) | 1u);
+            // A single code of one bit, 0: the other one-bit code is invalid, and zlib-ng reads its one bit.
+            int single = 0;
+            while (lengths[single] == 0)
+            {
+                single++;
+            }
+
+            uint entry = results[single] + (1u << 8) + 1u;
+            for (int i = 0; i < rootSize; i += 2)
+            {
+                table[i] = entry;
+                table[i + 1] = ExceptionalFlag | InvalidFlag | (1u << 8) | 1u;
+            }
+
+            return true;
         }
 
         // The symbols sorted by code length, then by value: the canonical order of RFC 1951.
@@ -164,115 +192,146 @@ internal static unsafe class DecodeTables
             }
         }
 
-        // Walk the codes in canonical order, MSB-first values that increase by one and double when the
-        // length grows; the stream holds them LSB first, so a table index is the value reversed.
-        int index = 0;
-        uint code = 0;
-        int rootMask = rootSize - 1;
-        int nextSubtable = rootSize;
-        int subtablePrefix = -1;
-        int subtableStart = 0;
-        int subtableBits = 0;
-        for (int length = 1; length <= max; length++)
+        // The codes no longer than the root. The code is complete: its last code is all ones, at the
+        // longest length, and every index of the root table is that of a code or of a subtable.
+        ushort* next = sorted;
+        uint codeword = 0;
+        int len = 1;
+        while (lengthCount[len] == 0)
         {
-            for (int n = lengthCount[length]; n > 0; n--, index++, code++)
+            len++;
+        }
+
+        int remaining = lengthCount[len];
+        uint tableEnd = 1u << len;
+        while (len <= rootBits)
+        {
+            uint lengthBits = ((uint)len << 8) | (uint)len;
+            do
             {
-                uint symbol = sorted[index];
-                uint reversed = Reverse(code, length);
-                if (length <= rootBits)
+                Bounds.Index((int)codeword, rootSize);
+                table[codeword] = results[*next++] + lengthBits;
+                if (codeword == tableEnd - 1)
                 {
-                    uint entry = Entry(kind, symbol, length);
-                    for (int i = (int)reversed; i < rootSize; i += 1 << length)
+                    for (; len < rootBits; len++)
                     {
-                        table[i] = entry;
+                        new Span<uint>(table, (int)tableEnd).CopyTo(new Span<uint>(table + tableEnd, (int)tableEnd));
+                        tableEnd <<= 1;
                     }
 
-                    continue;
+                    return true;
                 }
 
-                int prefix = (int)(reversed & (uint)rootMask);
-                if (prefix != subtablePrefix)
-                {
-                    // A new subtable, as large as the longest code that shares the prefix needs. The codes
-                    // that share it are the next ones in canonical order: count down the remaining codes at
-                    // each length, as zlib's inflate_table does, until they fill the subtable.
-                    subtablePrefix = prefix;
-                    subtableStart = nextSubtable;
-                    subtableBits = length - rootBits;
-                    int room = (1 << subtableBits) - n;
-                    while (room > 0 && subtableBits + rootBits < max)
-                    {
-                        subtableBits++;
-                        room = (room << 1) - lengthCount[subtableBits + rootBits];
-                    }
+                codeword = NextCodeword(codeword, tableEnd);
+            }
+            while (--remaining != 0);
 
-                    nextSubtable += 1 << subtableBits;
-                    Debug.Assert(nextSubtable <= (kind == Kind.LiteralLengths ? LiteralEnough : DistanceEnough), "a subtable within the table's size");
-                    table[prefix] = ExceptionalFlag | SubtableFlag | ((uint)subtableStart << 16) | ((uint)subtableBits << 8) | (uint)rootBits;
-                }
-
-                uint subEntry = Entry(kind, symbol, length - rootBits);
-                int subtableSize = 1 << subtableBits;
-                for (int i = (int)(reversed >> rootBits); i < subtableSize; i += 1 << (length - rootBits))
+            do
+            {
+                if (++len <= rootBits)
                 {
-                    Bounds.Index(subtableStart + i, kind == Kind.LiteralLengths ? LiteralEnough : DistanceEnough);
-                    table[subtableStart + i] = subEntry;
+                    new Span<uint>(table, (int)tableEnd).CopyTo(new Span<uint>(table + tableEnd, (int)tableEnd));
+                    tableEnd <<= 1;
                 }
             }
-
-            code <<= 1;
+            while ((remaining = lengthCount[len]) == 0);
         }
 
-        return true;
+        // The longer codes, in subtables. A subtable is as large as the longest code that shares its
+        // prefix needs: the codes that share it are the next ones in canonical order, counted at each
+        // length, as zlib's inflate_table does, until they fill it.
+        uint rootMask = (uint)rootSize - 1;
+        uint subtablePrefix = uint.MaxValue;
+        uint subtableStart = 0;
+        tableEnd = (uint)rootSize;
+        for (;;)
+        {
+            if ((codeword & rootMask) != subtablePrefix)
+            {
+                subtablePrefix = codeword & rootMask;
+                subtableStart = tableEnd;
+                int subtableBits = len - rootBits;
+                int used = remaining;
+                while (used < 1 << subtableBits)
+                {
+                    subtableBits++;
+                    used = (used << 1) + lengthCount[rootBits + subtableBits];
+                }
+
+                tableEnd = subtableStart + (1u << subtableBits);
+                Debug.Assert(tableEnd <= (kind == Kind.LiteralLengths ? LiteralEnough : DistanceEnough), "a subtable within the table's size");
+                table[subtablePrefix] = ExceptionalFlag | SubtableFlag | (subtableStart << 16) | ((uint)subtableBits << 8) | (uint)rootBits;
+            }
+
+            int subLength = len - rootBits;
+            uint entry = results[*next++] + ((uint)subLength << 8) + (uint)subLength;
+            uint i = subtableStart + (codeword >> rootBits);
+            do
+            {
+                Bounds.Index((int)i, kind == Kind.LiteralLengths ? LiteralEnough : DistanceEnough);
+                table[i] = entry;
+                i += 1u << subLength;
+            }
+            while (i < tableEnd);
+
+            uint all = (1u << len) - 1;
+            if (codeword == all)
+            {
+                return true;
+            }
+
+            codeword = NextCodeword(codeword, all + 1);
+            remaining--;
+            while (remaining == 0)
+            {
+                remaining = lengthCount[++len];
+            }
+        }
     }
 
-    /// <summary>The entry of a symbol whose code (or the part of it a subtable decodes) has <paramref name="length"/> bits.</summary>
+    /// <summary>
+    /// The next code in canonical order, as the stream holds it (bit-reversed), the code's length
+    /// <c>log2(size)</c>: the highest 0 bit is set and the ones above it cleared. A longer next code
+    /// takes zeros at its end, its high bits reversed: nothing changes.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint Entry(Kind kind, uint symbol, int length)
+    private static uint NextCodeword(uint codeword, uint size)
     {
-        switch (kind)
-        {
-            case Kind.CodeLengths:
-                return (symbol << 16) | (uint)length;
-            case Kind.LiteralLengths:
-                if (symbol < 256)
-                {
-                    return LiteralFlag | (symbol << 16) | ((uint)length << 8) | (uint)length;
-                }
-
-                if (symbol == 256)
-                {
-                    return ExceptionalFlag | EndOfBlockFlag | ((uint)length << 8) | (uint)length;
-                }
-
-                if (symbol >= 286)
-                {
-                    // 286 and 287 have codes in the fixed code only; zlib-ng reports them once read.
-                    return ExceptionalFlag | InvalidFlag | ((uint)length << 8) | (uint)length;
-                }
-
-                return ((uint)LengthBase[(int)symbol - 257] << 16) | ((uint)length << 8) | (uint)(length + LengthExtra[(int)symbol - 257]);
-            default:
-                if (symbol >= 30)
-                {
-                    return ExceptionalFlag | InvalidFlag | ((uint)length << 8) | (uint)length;
-                }
-
-                return ((uint)DistanceBase[(int)symbol] << 16) | ((uint)length << 8) | (uint)(length + DistanceExtra[(int)symbol]);
-        }
+        uint bit = 1u << BitOperations.Log2(codeword ^ (size - 1));
+        return (codeword & (bit - 1)) | bit;
     }
 
-    /// <summary>The low <paramref name="length"/> bits of <paramref name="code"/>, in reverse order.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint Reverse(uint code, int length)
+    /// <summary>
+    /// The entry of each symbol without its lengths, which <see cref="Build"/> adds: bits 0–7 the code's
+    /// length (and for a length or a distance its extra bits, which this holds), bits 8–11 the code's.
+    /// </summary>
+    private static readonly uint[] LiteralResults = Results(Kind.LiteralLengths, 288);
+
+    private static readonly uint[] DistanceResults = Results(Kind.Distances, 32);
+
+    private static readonly uint[] CodeLengthResults = Results(Kind.CodeLengths, 19);
+
+    private static uint[] Results(Kind kind, int count)
     {
-        uint reversed = 0;
-        for (int i = 0; i < length; i++)
+        uint[] results = new uint[count];
+        for (uint symbol = 0; symbol < count; symbol++)
         {
-            reversed = (reversed << 1) | ((code >> i) & 1);
+            results[symbol] = kind switch
+            {
+                Kind.CodeLengths => symbol << 16,
+                Kind.LiteralLengths when symbol < 256 => LiteralFlag | (symbol << 16),
+                Kind.LiteralLengths when symbol == 256 => ExceptionalFlag | EndOfBlockFlag,
+
+                // 286 and 287 have codes in the fixed code only, and distances 30 and 31: zlib-ng reports
+                // them once read.
+                Kind.LiteralLengths when symbol >= 286 => ExceptionalFlag | InvalidFlag,
+                Kind.LiteralLengths => ((uint)LengthBase[(int)symbol - 257] << 16) | LengthExtra[(int)symbol - 257],
+                _ when symbol >= 30 => ExceptionalFlag | InvalidFlag,
+                _ => ((uint)DistanceBase[(int)symbol] << 16) | DistanceExtra[(int)symbol],
+            };
         }
 
-        return reversed;
+        return results;
     }
 
     /// <summary>The literal/length table of the fixed code (RFC 1951, 3.2.6), built once.</summary>
