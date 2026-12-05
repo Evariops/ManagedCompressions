@@ -2,9 +2,11 @@ using System;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Generic;
+using System.Linq;
 using ManagedCompressions.Brotli;
 using ManagedCompressions.Lz4;
 using ManagedCompressions.Xz;
+using ManagedCompressions.Zlib;
 using ManagedCompressions.Zstd;
 using ManagedCompressions.Zstd.Tests.Support;
 
@@ -35,14 +37,18 @@ internal static class IsolationTargets
     private static readonly XzDecompressor XzOneShot = new();
     private static readonly XzDecoder XzStream = new();
     private static readonly LzmaDecoder LzmaStream = new();
+    private static readonly ZlibDecompressor[] ZlibOneShot = [new(ZlibFormat.Deflate), new(ZlibFormat.Zlib), new(ZlibFormat.Gzip)];
+    private static readonly ZlibStreamDecoder[] ZlibStream = [new(ZlibFormat.Deflate), new(ZlibFormat.Zlib), new(ZlibFormat.Gzip)];
 
     /// <summary>A megabyte of content the kept streaming decoders read before each earlier input: their windows grow past what a new one starts with.</summary>
     private static readonly byte[] LargeXz = Frame(5, DataKinds.Generate("text", 1 << 20, 99));
     private static readonly byte[] LargeLzma = Frame(7, DataKinds.Generate("text", 1 << 20, 99));
+    private static readonly byte[][] LargeZlib = [.. ((ZlibFormat[])[ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip]).Select(format => ZlibFrame(format, DataKinds.Generate("text", 1 << 20, 99)))];
 
     /// <summary>
-    /// [codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 7, Zstd one-shot and stream,
-    /// Brotli one-shot and stream, LZ4 frames (legacy ones too), .xz one-shot and stream, .lzma.
+    /// [codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 9, Zstd one-shot and stream,
+    /// Brotli one-shot and stream, LZ4 frames (legacy ones too), .xz one-shot and stream, .lzma, zlib
+    /// one-shot and stream; for zlib, the codec byte's tens pick the format.
     /// </summary>
     public static void Decompress(ReadOnlySpan<byte> input)
     {
@@ -51,7 +57,8 @@ internal static class IsolationTargets
             return;
         }
 
-        codec %= 8;
+        ZlibFormat format = ZlibTargets.FormatOf(codec / 10);
+        codec %= 10;
         var outcomes = new (string Verdict, int Consumed, int Written)[3];
         for (int run = 0; run < 3; run++)
         {
@@ -71,7 +78,9 @@ internal static class IsolationTargets
                 4 => Lz4FrameRun(run < 2 ? new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { LegacyFrames = true }) : Lz4Frames, run == 2 ? earlier : default, probe, output),
                 5 => XzOneShotRun(run < 2 ? new XzDecompressor() : XzOneShot, run == 2 ? earlier : default, probe, output),
                 6 => XzStreamRun(run < 2 ? new XzDecoder() : XzStream, run == 2 ? earlier : default, probe, output),
-                _ => LzmaStreamRun(run < 2 ? new LzmaDecoder() : LzmaStream, run == 2 ? earlier : default, probe, output),
+                7 => LzmaStreamRun(run < 2 ? new LzmaDecoder() : LzmaStream, run == 2 ? earlier : default, probe, output),
+                8 => ZlibOneShotRun(run < 2 ? new ZlibDecompressor(format) : ZlibOneShot[(int)format], run == 2 ? earlier : default, probe, output),
+                _ => ZlibStreamRun(run < 2 ? new ZlibStreamDecoder(format) : ZlibStream[(int)format], LargeZlib[(int)format], run == 2 ? earlier : default, probe, output),
             };
         }
 
@@ -79,10 +88,11 @@ internal static class IsolationTargets
     }
 
     /// <summary>
-    /// [level][codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 9, Zstd one-shot and
+    /// [level][codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 11, Zstd one-shot and
     /// stream, Brotli one-shot and stream, LZ4 blocks, LZ4 frames one-shot and streamed, .xz one-shot and
-    /// streamed, .lzma. The compressed
-    /// bytes must not depend on what the codec compressed before, nor on what the destination held.
+    /// streamed, .lzma, zlib one-shot and streamed. The compressed bytes must not depend on what the codec
+    /// compressed before, nor on what the destination held. The zlib stream encoder gives up the earlier
+    /// input half-way when its length is odd.
     /// </summary>
     public static void Compress(ReadOnlySpan<byte> input)
     {
@@ -92,14 +102,19 @@ internal static class IsolationTargets
         }
 
         int selector = input[0];
-        codec %= 10;
+        codec %= 12;
         var outcomes = new (string Verdict, int Consumed, int Written)[3];
         object reused = Encoder(codec, selector);
         for (int run = 0; run < 3; run++)
         {
             Span<byte> output = Outputs[run];
             output.Fill(run == 1 ? (byte)0xFF : (byte)0x00);
-            if (run == 2)
+            if (run == 2 && reused is ZlibStreamEncoder halfway && (earlier.Length & 1) != 0)
+            {
+                halfway.Reset();
+                halfway.Compress(earlier, Scratch, out _, out _, isFinalBlock: false);
+            }
+            else if (run == 2)
             {
                 Encode(reused, codec, earlier, Scratch);
             }
@@ -293,6 +308,63 @@ internal static class IsolationTargets
         return ($"{result} {decoder.LastError} {decoder.EndOfInput()}", taken, wrote);
     }
 
+    private static (string, int, int) ZlibOneShotRun(ZlibDecompressor decoder, ReadOnlySpan<byte> earlier, ReadOnlySpan<byte> probe, Span<byte> output)
+    {
+        if (!earlier.IsEmpty)
+        {
+            decoder.Decompress(earlier, Scratch, out _, out _);
+        }
+
+        OperationStatus status = decoder.Decompress(probe, output[..MaxContent], out int consumed, out int written);
+        return ($"{status} {decoder.LastError}", consumed, written);
+    }
+
+    /// <summary>
+    /// A megabyte of content, then the earlier input in pieces into a small destination, then a reset and
+    /// the probe in pieces of 61 bytes into rooms of 1000, one after the other in the destination: the
+    /// window's copies, which read past a match, reach the window's bytes the stream has not written.
+    /// </summary>
+    private static (string, int, int) ZlibStreamRun(ZlibStreamDecoder decoder, byte[] large, ReadOnlySpan<byte> earlier, ReadOnlySpan<byte> probe, Span<byte> output)
+    {
+        decoder.Reset();
+        if (!earlier.IsEmpty)
+        {
+            Drain(decoder.Decompress, large);
+            decoder.Reset();
+            for (int at = 0; at < earlier.Length;)
+            {
+                OperationStatus status = decoder.Decompress(earlier.Slice(at, Math.Min(earlier.Length - at, 97)), Scratch.AsSpan(0, 1000), out int consumed, out int written);
+                at += consumed;
+                if (status is OperationStatus.Done or OperationStatus.InvalidData || (consumed == 0 && written == 0))
+                {
+                    break;
+                }
+            }
+
+            decoder.Reset();
+        }
+
+        output = output[..MaxContent];
+        int taken = 0;
+        int wrote = 0;
+        int calls = 0;
+        OperationStatus result;
+        do
+        {
+            result = decoder.Decompress(probe.Slice(taken, Math.Min(probe.Length - taken, 61)), output.Slice(wrote, Math.Min(output.Length - wrote, 1000)), out int consumed, out int written);
+            taken += consumed;
+            wrote += written;
+            calls++;
+            if (consumed == 0 && written == 0)
+            {
+                break;
+            }
+        }
+        while (result is not (OperationStatus.Done or OperationStatus.InvalidData));
+
+        return ($"{result} {decoder.LastError} {calls}", taken, wrote);
+    }
+
     /// <summary>
     /// The earlier input's first frame in pieces into a destination smaller than its content, then,
     /// without a reset when that frame ended, the probe's first frame whole: a decoder readies itself
@@ -338,7 +410,9 @@ internal static class IsolationTargets
         6 => new Lz4FrameEncoder(Lz4FrameOptions(selector)),
         7 => new XzCompressor(XzOptions(selector)),
         8 => new XzEncoder(XzOptions(selector)),
-        _ => new LzmaEncoder(LzmaOptionsOf(selector)),
+        9 => new LzmaEncoder(LzmaOptionsOf(selector)),
+        10 => new ZlibCompressor(ZlibOptionsOf(selector), ZlibTargets.FormatOf(selector / 10)),
+        _ => new ZlibStreamEncoder(ZlibOptionsOf(selector), ZlibTargets.FormatOf(selector / 10)),
     };
 
     /// <summary>LZMA options the selector picks: presets 0 to 6 and extreme ones, a dictionary of 64 KiB to 1 MiB.</summary>
@@ -373,6 +447,14 @@ internal static class IsolationTargets
         IndependentBlocks = (selector / 36 & 1) != 0,
         ContentChecksum = (selector / 72 & 1) != 0,
         BlockChecksum = (selector / 144 & 1) != 0,
+    };
+
+    /// <summary>zlib options the selector picks: a level from 0 to 9, a strategy, a window of 10 or 15 bits; its tens pick the format.</summary>
+    private static ZlibCompressionOptions ZlibOptionsOf(int selector) => new()
+    {
+        Level = selector % 10,
+        Strategy = (ZlibStrategy)(selector / 30 % 5),
+        WindowLog = selector / 150 == 0 ? 15 : 10,
     };
 
     /// <summary>A Zstandard level from -5 to 21, the selector's.</summary>
@@ -433,6 +515,19 @@ internal static class IsolationTargets
                 return (status.ToString(), consumed, written);
             }
 
+            case ZlibCompressor zlib:
+            {
+                OperationStatus status = zlib.Compress(source, output, out int consumed, out int written);
+                return (status.ToString(), consumed, written);
+            }
+
+            case ZlibStreamEncoder zlibStream:
+            {
+                zlibStream.Reset();
+                OperationStatus status = zlibStream.Compress(source, output, out int consumed, out int written, isFinalBlock: true);
+                return (status.ToString(), consumed, written);
+            }
+
             case LzmaEncoder lzma:
             {
                 lzma.Reset();
@@ -468,7 +563,7 @@ internal static class IsolationTargets
     public static IEnumerable<byte[]> DecompressSeeds()
     {
         int seed = 1;
-        foreach (int codec in (int[])[0, 1, 2, 3, 4, 5, 6, 7])
+        foreach (int codec in (int[])[0, 1, 2, 3, 4, 5, 6, 7, 8, 18, 28, 9, 19, 29])
         {
             foreach (string kind in (string[])["text", "json", "mixed", "repeats"])
             {
@@ -477,7 +572,7 @@ internal static class IsolationTargets
                 yield return [(byte)codec, (byte)earlier.Length, (byte)(earlier.Length >> 8), .. earlier, .. probe];
             }
 
-            if (codec >= 5)
+            if (codec is >= 5 and < 8)
             {
                 // Content past the 64 KiB a new streaming decoder's window starts with.
                 byte[] earlier = Frame(codec, DataKinds.Generate("text", 3000, seed++));
@@ -491,7 +586,7 @@ internal static class IsolationTargets
     public static IEnumerable<byte[]> CompressSeeds()
     {
         int seed = 1;
-        foreach (int codec in (int[])[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+        foreach (int codec in (int[])[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
         {
             foreach (string kind in (string[])["text", "json", "mixed", "repeats"])
             {
@@ -504,6 +599,11 @@ internal static class IsolationTargets
 
     private static byte[] Frame(int codec, byte[] content)
     {
+        if (codec % 10 >= 8)
+        {
+            return ZlibFrame(ZlibTargets.FormatOf(codec / 10), content);
+        }
+
         byte[] output = new byte[Math.Max(ZstdCompressor.GetMaxCompressedLength(content.Length), BrotliCompressor.GetMaxCompressedLength(content.Length))];
         int written;
         if (codec < 2)
@@ -532,6 +632,13 @@ internal static class IsolationTargets
             lzma.Compress(content, output, out _, out written, isFinalBlock: true);
         }
 
+        return output.AsSpan(0, written).ToArray();
+    }
+
+    private static byte[] ZlibFrame(ZlibFormat format, byte[] content)
+    {
+        byte[] output = new byte[ZlibCompressor.GetMaxCompressedLength(content.Length, format)];
+        new ZlibCompressor(6, format).TryCompress(content, output, out int written);
         return output.AsSpan(0, written).ToArray();
     }
 }

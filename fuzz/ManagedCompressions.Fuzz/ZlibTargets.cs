@@ -21,7 +21,7 @@ internal static class ZlibTargets
     private static readonly ZlibDecompressor[] Decompressors = [new(ZlibFormat.Deflate), new(ZlibFormat.Zlib), new(ZlibFormat.Gzip)];
     private static readonly Dictionary<(int, ZlibFormat, int, int, ZlibStrategy), ZlibCompressor> Compressors = [];
 
-    private static ZlibFormat FormatOf(int bits) => (bits % 3) switch
+    internal static ZlibFormat FormatOf(int bits) => (bits % 3) switch
     {
         0 => ZlibFormat.Deflate,
         1 => ZlibFormat.Zlib,

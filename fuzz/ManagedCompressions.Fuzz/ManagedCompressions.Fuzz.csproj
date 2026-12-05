@@ -37,6 +37,7 @@
     <Compile Include="../../tests/ManagedCompressions.Xz.Tests/Support/XzVerdict.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Zlib.Tests/Support/NativeZlib.cs" LinkBase="Shared" />
     <Compile Include="../../tests/ManagedCompressions.Zlib.Tests/Support/Oracle.cs" LinkBase="Shared" />
+    <Compile Include="../../tests/ManagedCompressions.Zlib.Tests/Support/NativeStreams.cs" LinkBase="Shared" />
   </ItemGroup>
 
 </Project>
