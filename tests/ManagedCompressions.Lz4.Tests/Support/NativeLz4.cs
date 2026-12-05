@@ -222,6 +222,14 @@ internal static unsafe class NativeLz4
             byte[] buffer = new byte[1 << 16];
             byte[] source = data.ToArray();
 
+            // lz4frame reads the dictionary where it lies, not a copy (LZ4_loadDict, LZ4_loadDictHC), up
+            // to the frame's end: a copy on the pinned object heap, which the garbage collector never
+            // moves, kept alive until LZ4F_compressEnd. Pinned for LZ4F_compressBegin_usingDict alone,
+            // the array could move before the next call, which then read where it had been: now and
+            // then a fault in LZ4F_flush, which took the whole test process down.
+            byte[]? pinnedDictionary = dictionary is null ? null : GC.AllocateUninitializedArray<byte>(dictionary.Length, pinned: true);
+            dictionary?.CopyTo(pinnedDictionary!, 0);
+
             void Append(nuint result, string call)
             {
                 if (FrameError(result) != 0)
@@ -243,12 +251,12 @@ internal static unsafe class NativeLz4
 
             Room(0);
             fixed (byte* dst = buffer)
-            fixed (byte* dict = dictionary)
+            fixed (byte* dict = pinnedDictionary)
             {
                 Append(
-                    dictionary is null
+                    pinnedDictionary is null
                         ? CompressBeginFn(context, dst, (nuint)buffer.Length, &begin)
-                        : CompressBeginUsingDictFn(context, dst, (nuint)buffer.Length, dict, (nuint)dictionary.Length, &begin),
+                        : CompressBeginUsingDictFn(context, dst, (nuint)buffer.Length, dict, (nuint)pinnedDictionary.Length, &begin),
                     "LZ4F_compressBegin");
             }
 
@@ -289,6 +297,7 @@ internal static unsafe class NativeLz4
                 Append(CompressEndFn(context, dst, (nuint)buffer.Length, &options), "LZ4F_compressEnd");
             }
 
+            GC.KeepAlive(pinnedDictionary);
             return [.. frame];
         }
     }
