@@ -7,6 +7,7 @@ using NativeCompressions.Interop;
 using ManagedCompressions.Brotli;
 using ManagedCompressions.Lz4;
 using ManagedCompressions.Xz;
+using ManagedCompressions.Zlib;
 using ManagedCompressions.Zstd;
 
 namespace ManagedCompressions.Bench;
@@ -55,6 +56,7 @@ internal static unsafe class Candidates
         "brotli" => System.IO.Compression.BrotliEncoder.GetMaxCompressedLength(length),
         "xz" => (int)Math.Min(XzCompressor.GetMaxCompressedLength(length), int.MaxValue),
         "lz4f" => FrameBound(length),
+        "zlib" or "zlibng" => ZlibCompressor.GetMaxCompressedLength(length, ZlibFormat.Zlib),
         _ => Math.Max(Lz4Block.MaxCompressedLength(length), LZ4NativeMethods.LZ4_compressBound(length)),
     };
 
@@ -71,12 +73,14 @@ internal static unsafe class Candidates
             "lz4f" => Lz4Frames(level, release),
             "brotli" => Brotli(level),
             "xz" => Xz(level),
-            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, lz4f, brotli, xz)", nameof(codec)),
+            "zlib" => Zlib(level, built: false),
+            "zlibng" => Zlib(level, built: true),
+            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, lz4f, brotli, xz, zlib, zlibng)", nameof(codec)),
         };
         if (aa)
         {
             // A fresh managed instance: its tables in other pages, as the A/B arms of another build are.
-            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), "xz" => Xz(level), "lz4f" => Lz4Frames(level, release), _ => Lz4(level, release) }).Single(c => !c.Native);
+            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), "xz" => Xz(level), "zlib" => Zlib(level, false), "zlibng" => Zlib(level, true), "lz4f" => Lz4Frames(level, release), _ => Lz4(level, release) }).Single(c => !c.Native);
             candidates.Add(twin with { Name = twin.Name + AaSuffix, Label = twin.Label + " (A/A)" });
         }
 
@@ -378,6 +382,33 @@ internal static unsafe class Candidates
             new("managed", $"ManagedCompressions.Xz ({Runtime})", false,
                 (s, d) => compressor.Compress(s, d, out _, out int w) == System.Buffers.OperationStatus.Done ? w : -1,
                 (s, d) => decompressor.Decompress(s, d, out _, out int w) == System.Buffers.OperationStatus.Done ? w : -1),
+        ];
+    }
+
+    /// <summary>
+    /// zlib-ng through the calls .NET 11's encoders and decoders make, each stream initialized and
+    /// ended in the call (<see cref="ZlibNative"/>): with <paramref name="built"/> false, the zlib-ng
+    /// 2.2.5 .NET ships, whose bytes the managed compressor writes; true, zlib-ng built from its sources,
+    /// 2.3.3. Against a <see cref="ZlibCompressor"/> and a <see cref="ZlibDecompressor"/> kept from
+    /// record to record, in the zlib format.
+    /// </summary>
+    private static List<Candidate> Zlib(int level, bool built)
+    {
+        var compressor = new ZlibCompressor(level, ZlibFormat.Zlib);
+        var decompressor = new ZlibDecompressor(ZlibFormat.Zlib);
+        Candidate native = built
+            ? new("native", $"zlib-ng {ZlibNative.Built.Version} (built from its sources)", true,
+                (s, d) => ZlibNative.Built.Compress(s, d, level),
+                ZlibNative.Built.Decompress)
+            : new("native", "zlib-ng 2.2.5 (System.IO.Compression)", true,
+                (s, d) => ZlibNative.DotNet.Compress(s, d, level),
+                ZlibNative.DotNet.Decompress);
+        return
+        [
+            native,
+            new("managed", $"ManagedCompressions.Zlib ({Runtime})", false,
+                (s, d) => compressor.TryCompress(s, d, out int w) ? w : -1,
+                (s, d) => decompressor.TryDecompress(s, d, out int w) ? w : -1),
         ];
     }
 
