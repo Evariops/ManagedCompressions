@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using ManagedCompressions.Brotli;
 using ManagedCompressions.Lz4;
 using ManagedCompressions.Xz;
+using ManagedCompressions.Zlib;
 using ManagedCompressions.Zstd;
 
 namespace ManagedCompressions.AotSmoke;
@@ -17,8 +18,9 @@ namespace ManagedCompressions.AotSmoke;
 /// <summary>
 /// Round trips through the libraries, as compiled: CI runs this under Native AOT, on x64 and arm64.
 /// Each frame or block must decode back, and must hash to the value below. The compressors write the
-/// bytes of libzstd 1.6.0, lz4 1.11.1 and liblzma 5.8.4, which depend neither on the machine nor on the
-/// instruction sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
+/// bytes of libzstd 1.6.0, lz4 1.11.1, liblzma 5.8.4 and zlib-ng 2.2.5, which depend neither on the
+/// machine nor on the instruction sets the code uses, so one hash holds everywhere: a difference is a
+/// path that computes otherwise.
 /// </summary>
 /// <remarks>Run with <c>--print</c> to print the hashes instead of checking them.</remarks>
 internal static class Program
@@ -49,6 +51,12 @@ internal static class Program
         ["lzma p1"] = "ac4ef4576f778044",
         ["raw Lzma1 p1"] = "2f371e0649efc136",
         ["raw Lzma2 p1"] = "a74a7ea776bc0475",
+        ["zlib L0"] = "e5a4298aaea9a238",
+        ["zlib L1"] = "8e2c9dd75b3ca577",
+        ["zlib L2"] = "8080ca92fe556299",
+        ["zlib L4"] = "89ef733b0a3b6a37",
+        ["zlib L6"] = "cbae8eaf7147fafd",
+        ["zlib L9"] = "425d9b24f10f6b39",
     };
 
     private static int Main(string[] args)
@@ -290,6 +298,54 @@ internal static class Program
             xzStream.CopyTo(streamed, 1000);
             Expect(failures, "xz stream", [.. xzText, .. xzText.AsSpan(0, 4000)], streamed.ToArray());
         }
+
+        // zlib streams the compressor writes, zlib-ng 2.2.5's bytes, at the levels of each of its
+        // strategies (stored, quick, fast, medium, slow), read back. The zlib header holds no OS byte,
+        // unlike gzip's, so the hash is the same everywhere.
+        foreach (int level in (int[])[0, 1, 2, 4, 6, 9])
+        {
+            byte[] stream = new byte[ZlibCompressor.GetMaxCompressedLength(text.Length)];
+            OperationStatus status = new ZlibCompressor(level).Compress(text, stream, out _, out int size);
+            Check($"zlib L{level}", stream.AsSpan(0, size).ToArray());
+            byte[] back = new byte[text.Length];
+            bool decoded = new ZlibDecompressor().TryDecompress(stream.AsSpan(0, size), back, out int written) && written == text.Length;
+            Expect(failures, $"zlib L{level}", text, status == OperationStatus.Done && decoded ? back : []);
+        }
+
+        // Streams System.IO.Compression writes with the zlib-ng .NET ships, in each format, decoded.
+        foreach (ZlibFormat format in (ZlibFormat[])[ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip])
+        {
+            var compressed = new MemoryStream();
+            using (Stream writer = format switch
+            {
+                ZlibFormat.Deflate => new DeflateStream(compressed, CompressionLevel.Fastest, leaveOpen: true),
+                ZlibFormat.Zlib => new ZLibStream(compressed, CompressionLevel.Optimal, leaveOpen: true),
+                _ => new GZipStream(compressed, CompressionLevel.SmallestSize, leaveOpen: true),
+            })
+            {
+                writer.Write(text);
+            }
+
+            byte[] back = new byte[text.Length];
+            OperationStatus status = new ZlibDecompressor(format).Decompress(compressed.ToArray(), back, out int consumed, out int written);
+            bool decoded = status == OperationStatus.Done && consumed == compressed.Length && written == text.Length;
+            Expect(failures, $"zlib {format} from System.IO.Compression", text, decoded ? back : []);
+        }
+
+#if NET11_0_OR_GREATER
+        // .NET 11's encoders, whose gzip header carries this platform's OS byte: the same bytes.
+        foreach (int level in (int[])[1, 6, 9])
+        {
+            byte[] expected = new byte[GZipEncoder.GetMaxCompressedLength(text.Length)];
+            byte[] actual = new byte[ZlibCompressor.GetMaxCompressedLength(text.Length, ZlibFormat.Gzip)];
+            bool native = GZipEncoder.TryCompress(text, expected, out int expectedSize, level, 15);
+            bool managed = new ZlibCompressor(level, ZlibFormat.Gzip).TryCompress(text, actual, out int size);
+            if (!native || !managed || !actual.AsSpan(0, size).SequenceEqual(expected.AsSpan(0, expectedSize)))
+            {
+                failures.Add($"zlib gzip L{level}: other bytes than GZipEncoder's");
+            }
+        }
+#endif
 
         string where = $"{RuntimeInformation.ProcessArchitecture}, {RuntimeInformation.FrameworkDescription}";
         if (failures.Count > 0)
