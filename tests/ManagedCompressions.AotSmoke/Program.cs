@@ -332,6 +332,66 @@ internal static class Program
             Expect(failures, $"zlib {format} from System.IO.Compression", text, decoded ? back : []);
         }
 
+        // zlib streams written through ZlibCompressionStream, as System.IO.Compression's streams write them,
+        // and read back through it and, in pieces, through ZlibStreamDecoder.
+        foreach (ZlibFormat format in (ZlibFormat[])[ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip])
+        {
+            CompressionLevel level = format switch
+            {
+                ZlibFormat.Deflate => CompressionLevel.Fastest,
+                ZlibFormat.Zlib => CompressionLevel.Optimal,
+                _ => CompressionLevel.SmallestSize,
+            };
+            var expected = new MemoryStream();
+            var actual = new MemoryStream();
+            using (Stream native = format switch
+            {
+                ZlibFormat.Deflate => new DeflateStream(expected, level, leaveOpen: true),
+                ZlibFormat.Zlib => new ZLibStream(expected, level, leaveOpen: true),
+                _ => new GZipStream(expected, level, leaveOpen: true),
+            })
+            using (var managed = new ZlibCompressionStream(actual, level, format, leaveOpen: true))
+            {
+                for (int at = 0; at < text.Length; at += 70_000)
+                {
+                    native.Write(text, at, Math.Min(70_000, text.Length - at));
+                    managed.Write(text, at, Math.Min(70_000, text.Length - at));
+                    native.Flush();
+                    managed.Flush();
+                }
+            }
+
+            if (!expected.ToArray().AsSpan().SequenceEqual(actual.ToArray()))
+            {
+                failures.Add($"zlib {format} stream: other bytes than System.IO.Compression's");
+            }
+
+            var content = new MemoryStream();
+            using (var reader = new ZlibCompressionStream(new MemoryStream(actual.ToArray()), CompressionMode.Decompress, format))
+            {
+                reader.CopyTo(content, 5000);
+            }
+
+            Expect(failures, $"zlib {format} stream", text, content.ToArray());
+
+            // A byte of room to spare, so that no call is given an empty destination.
+            byte[] stream = actual.ToArray();
+            byte[] pieces = new byte[text.Length + 1];
+            var decoder = new ZlibStreamDecoder(format);
+            int taken = 0;
+            int given = 0;
+            OperationStatus status = OperationStatus.NeedMoreData;
+            for (int call = 0; call < 100_000 && status is OperationStatus.NeedMoreData or OperationStatus.DestinationTooSmall; call++)
+            {
+                status = decoder.Decompress(stream.AsSpan(taken, Math.Min(3000, stream.Length - taken)), pieces.AsSpan(given, Math.Min(1000, pieces.Length - given)), out int consumed, out int written);
+                taken += consumed;
+                given += written;
+            }
+
+            bool whole = status == OperationStatus.Done && taken == stream.Length && given == text.Length;
+            Expect(failures, $"zlib {format} stream decoder", text, whole ? pieces[..text.Length] : []);
+        }
+
 #if NET11_0_OR_GREATER
         // .NET 11's encoders, whose gzip header carries this platform's OS byte: the same bytes.
         foreach (int level in (int[])[1, 6, 9])
