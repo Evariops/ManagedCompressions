@@ -35,6 +35,8 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
   stream zlib-ng's `inflate` refuses, with its reason (`LastError`), a zlib stream that needs a preset
   dictionary among them, and `OperationStatus.DestinationTooSmall` for one whose content does not fit,
   without writing past the destination's end.
+- `ZlibStreamDecoder.Decompress` returns `OperationStatus.InvalidData` for a stream zlib-ng's `inflate`
+  refuses, with its reason, however the stream arrives and into whatever rooms.
 
 None reads nor writes outside the spans it is given, and none allocates what the input asks for:
 a decompressor's memory is bounded by the format's block size and by the dictionary the caller passes,
@@ -52,7 +54,8 @@ and half as much again, at most 1.5 times `XzDecompressionOptions.MaxDictionaryS
 default): a block or a header that declares more is refused. An `XzDecoder` also holds a chunk of input,
 64 KiB, and on several threads its blocks in flight, `XzDecompressionOptions.MaxParallelMemory`
 together (512 MiB by default). A `ZlibDecompressor` holds its decode tables, 32 KiB, whatever the
-stream: the destination is its window. The tests fuzz the decoders with each buffer placed against an
+stream: the destination is its window. A `ZlibStreamDecoder` holds them and 64 KiB for the last 32 KiB of
+content, DEFLATE's farthest distance, and a dynamic block's header cut by the end of a call, 320 bytes. The tests fuzz the decoders with each buffer placed against an
 inaccessible memory page, so that a single byte read or written out of bounds faults.
 
 The libraries run in 64-bit processes on little-endian processors, and refuse to start anywhere else
