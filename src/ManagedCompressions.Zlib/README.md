@@ -108,6 +108,88 @@ The names do not clash with `System.IO.Compression`'s: both namespaces can be im
 | Validation | accepts and refuses what zlib-ng 2.2.5's `inflate` does, with its reasons, in its order |
 | Processors | little-endian, in 64-bit processes: x64 and arm64; 32-bit processes and big-endian processors refused |
 
+## How it is fast
+
+### Compression
+
+The compressor is zlib-ng's `deflate`, ported line for line so that it writes zlib-ng's bytes: the same
+strategies, match finders, trees and bit writer. Where zlib-ng has vector code, so does it: the match
+finder compares 32 bytes at a time, the hash tables slide on vectors, Adler-32 sums on vectors, and the
+gzip CRC-32 folds with carry-less multiplications, 512 bits at a time with AVX-512.
+
+- **State kept between calls.** .NET's `TryCompress` initializes a zlib-ng stream at every call,
+  allocating its window, hash tables and buffers (some 340 KiB with the default window and memory
+  level), and frees them at the end; a `ZlibCompressor` keeps them, and clears what a new stream needs
+  cleared.
+
+### Decompression
+
+The decoder is not zlib-ng's `inflate`: it gives the same verdicts on the same streams, and decodes
+the way libdeflate does.
+
+- **Straight into the destination.** A call decodes one whole stream into the caller's buffer, which
+  holds every byte a match can refer to: no window to copy through, no state to save between calls.
+- **A fast loop and a careful one.** While 32 bytes of input and 293 of output remain, a loop decodes
+  without checks but the stream's own. It refills its 64-bit bit buffer with one 8-byte load and no
+  branch, decodes up to three literals per refill, and copies a match 16 or 32 bytes at a time, past
+  its end into the margin. Near either end, a careful loop pulls one byte at a time, as zlib-ng does,
+  so that it finds the end of the input or of the destination where zlib-ng finds it.
+- **The next code looked up before the match is copied.** The entry of the code after a match is
+  fetched, and the buffer refilled, before the match's bytes are copied, so that the copy overlaps the
+  lookup; a length's or a distance's extra bits come out of the bits saved before its code was consumed.
+- **Root tables of 11 bits**, where zlib-ng's have 10: one lookup decodes nearly every literal and
+  length code.
+- **Tables built by doubling.** A dynamic block's tables are built as libdeflate builds them: the codes
+  walked in the bit-reversed order the stream holds them in, the root table doubled by a copy of itself
+  each time the length grows, rather than each entry written at every index it covers. On records of
+  800 bytes, a block's header and tables take longer than decoding its content.
+- **Short distances on vectors.** A match from 1 to 7 bytes back repeats the distance's bytes in a
+  16-byte pattern made with one byte shuffle, as zlib-ng's `chunkmemset` does.
+
+## Performance
+
+AMD Ryzen 9 7950X (x64), Windows 11, .NET 11.0.0, one thread, in the zlib format. Native is the zlib-ng
+2.2.5 .NET ships, through `ZLibEncoder.TryCompress` and `ZLibDecoder.TryDecompress`, which set up and
+end a stream at every call; managed is a `ZlibCompressor` and a `ZlibDecompressor` kept from call to
+call. Each × is the managed throughput divided by the native one, paired round by round: above 1.00 is
+faster.
+[`bench/results/x64/zlib-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/zlib-levels.md)
+has every level's figures, with their intervals, and those against zlib-ng 2.3.3, the latest, built from
+its sources with its AVX2 and AVX-512 code.
+
+### Compression
+
+Both sides write the same bytes. silesia.tar is one 211 MB stream; the JSON records are zstd's 500
+records of about 800 bytes, a stream each.
+
+| Level | Ratio | silesia.tar, native MB/s | managed MB/s | × | JSON records, native MB/s | managed MB/s | × |
+|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 2.25 | 339 | 374 | **1.10×** | 282 | 326 | **1.16×** |
+| 2 | 2.82 | 218 | 230 | 1.05× | 109 | 111 | 1.01× |
+| 4 | 3.01 | 147 | 159 | 1.08× | 96.7 | 105 | 1.08× |
+| 6 | 3.08 | 91.6 | 99.8 | 1.09× | 88.3 | 102 | **1.15×** |
+| 9 | 3.14 | 39.2 | 46.8 | **1.16×** | 80.9 | 93.7 | **1.15×** |
+
+The ratio is silesia.tar's. On the file cut into 64 KiB pages, a stream each, compression is 1.01 to
+1.16× as fast. Against zlib-ng 2.3.3: 1.01 to 1.10× on silesia.tar, 1.01 to 1.13× on its pages, and 1.03
+to 3.23× on the JSON records.
+
+### Decompression
+
+| | Level | Native, MB/s | Managed, MB/s | × |
+|:--|--:|--:|--:|--:|
+| **silesia.tar**, one stream | 1 | 1008 | 1132 | **1.13×** |
+|  | 6 | 1179 | 1333 | **1.14×** |
+|  | 9 | 1246 | 1387 | **1.11×** |
+| **silesia.tar**, 64 KiB pages | 1 | 1032 | 1161 | **1.12×** |
+|  | 6 | 992 | 1139 | **1.14×** |
+|  | 9 | 1074 | 1225 | **1.14×** |
+| **500 JSON records** of 800 bytes | 1 | 930 | 1195 | **1.29×** |
+|  | 6 | 432 | 521 | **1.20×** |
+|  | 9 | 430 | 533 | **1.24×** |
+
+Against zlib-ng 2.3.3, decompression is 1.20 to 1.40× as fast.
+
 ## Tests
 
 The tests check the compressor and the decoder against zlib-ng 2.2.5, the library .NET ships in

@@ -7,6 +7,10 @@ Native AOT.
 - **Brotli at least as fast as the brotli .NET ships at every quality**, on x64: compression 1.00 to 1.29×
   on large inputs and 1.03 to 21× on small ones, with brotli 1.1.1's bytes; decompression 1.07 to 1.37×,
   with brotli's verdict and error code for every stream ([`src/ManagedCompressions.Brotli`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Brotli/README.md)).
+- **zlib at least as fast as the zlib-ng .NET ships at every level**, on x64: compression 1.01 to 1.16×,
+  with zlib-ng 2.2.5's bytes; decompression 1.11 to 1.29×, with zlib-ng's verdict and reason for every
+  stream. Against zlib-ng 2.3.3, the latest, built with its AVX-512 code: 1.01 to 3.2× and 1.20 to 1.40×
+  ([`src/ManagedCompressions.Zlib`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Zlib/README.md)).
 
 - **Same bytes as the native libraries.** Every frame, block and stream is byte-for-byte what libzstd
   1.6.0, lz4 1.11.1, brotli 1.1.1, liblzma 5.8.4 and zlib-ng 2.2.5 write, at every level, so the
@@ -361,6 +365,36 @@ The arm64 machine has yet to measure them.
 | silesia.tar, 64 KiB pages | 0.92× | 0.96× | 0.97× | 0.95× | 0.96× |
 | JSON records | 0.86× | **1.91×** | **2.73×** | **2.73×** | **2.79×** |
 
+### zlib
+
+On x64 (AMD Ryzen 9 7950X) so far, in the zlib format, against zlib-ng twice, through the calls of .NET
+11's `ZLibEncoder.TryCompress` and `ZLibDecoder.TryDecompress`, which set up and end a stream at every
+call where the managed compressor and decompressor keep theirs: the zlib-ng 2.2.5 .NET ships, whose
+bytes the managed compressor writes, and zlib-ng 2.3.3, the latest, built from its sources with its
+AVX2 and AVX-512 code ([`bench/results/x64/zlib-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/zlib-levels.md)).
+The arm64 machine has yet to measure them.
+
+| Compression | zlib-ng | 1 | 2 | 4 | 6 | 9 |
+|:--|:--|--:|--:|--:|--:|--:|
+| silesia.tar, one stream | 2.2.5 | **1.10×** | 1.05× | 1.08× | 1.09× | **1.16×** |
+| | 2.3.3 | 1.07× | 1.01× | 1.01× | 1.07× | **1.10×** |
+| silesia.tar, 64 KiB pages | 2.2.5 | 1.06× | 1.04× | 1.01× | 1.09× | **1.16×** |
+| | 2.3.3 | **1.13×** | 1.01× | 1.07× | 1.07× | 1.07× |
+| JSON records | 2.2.5 | **1.16×** | 1.01× | 1.08× | **1.15×** | **1.15×** |
+| | 2.3.3 | **3.23×** | **1.71×** | **1.78×** | **1.79×** | 1.03× |
+
+| Decompression | zlib-ng | 1 | 2 | 4 | 6 | 9 |
+|:--|:--|--:|--:|--:|--:|--:|
+| silesia.tar, one stream | 2.2.5 | **1.13×** | **1.14×** | **1.13×** | **1.14×** | **1.11×** |
+| | 2.3.3 | **1.22×** | **1.23×** | **1.21×** | **1.24×** | **1.21×** |
+| silesia.tar, 64 KiB pages | 2.2.5 | **1.12×** | **1.17×** | **1.14×** | **1.14×** | **1.14×** |
+| | 2.3.3 | **1.20×** | **1.22×** | **1.22×** | **1.23×** | **1.22×** |
+| JSON records | 2.2.5 | **1.29×** | **1.20×** | **1.20×** | **1.20×** | **1.24×** |
+| | 2.3.3 | **1.40×** | **1.24×** | **1.24×** | **1.24×** | **1.26×** |
+
+On the JSON records, the 2.3.3 built here compresses at 0.37 to 0.64 times the speed of .NET's 2.2.5
+at levels 1 to 6, where on silesia.tar it compresses at 0.99 to 1.13 times its speed.
+
 ### Compression ratios
 
 The managed compressors write the native bytes, so the ratios below hold for both sides, on arm64 and
@@ -384,6 +418,11 @@ x64 alike.
 |:--|--:|--:|--:|--:|--:|
 | silesia.tar | 3.39 | 3.63 | 3.80 | 4.31 | 4.35 |
 | JSON records | 2.38 | 2.39 | 2.39 | 2.41 | 2.41 |
+
+| zlib level | 1 | 2 | 4 | 6 | 9 |
+|:--|--:|--:|--:|--:|--:|
+| silesia.tar | 2.25 | 2.82 | 3.01 | 3.08 | 3.14 |
+| JSON records | 2.49 | 3.10 | 3.13 | 3.15 | 3.18 |
 
 ## What it supports
 
@@ -448,7 +487,11 @@ What checks them, on every pull request:
   Apple clang 21 decompresses some 20 % faster: against that one, Zstandard decompression is 1.11–1.21×
   as fast, as [`src/ManagedCompressions.Zstd/README.md`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Zstd/README.md#performance)
   shows. On x64, NativeCompressions' libraries are built with GCC 16.2 (MSYS2). That libzstd has zstd's
-  assembly Huffman decoder and its BMI2 code, which only exist for x86-64.
+  assembly Huffman decoder and its BMI2 code, which only exist for x86-64. zlib is measured against two
+  zlib-ng: the 2.2.5 .NET ships in `System.IO.Compression.Native`, through the calls of .NET 11's
+  `ZLibEncoder.TryCompress` and `ZLibDecoder.TryDecompress`, and 2.3.3, the latest, built with MSVC from
+  its sources by its own CMake build, through its native API, with its AVX2 and AVX-512 code picked at
+  run time.
 - **Level-by-level tables:** `bench/ManagedCompressions.Bench` times the native and the managed side in
   alternating rounds and reports each one's median (and on x64 the managed speedup taken round by round),
   after a warm-up that gives the JIT its final, profiled code. Its first round checks that the managed
@@ -474,6 +517,7 @@ tools/native-ref/build-brotli.sh     # brotli 1.1.1 with its whole API, the orac
 tools/native-ref/build-lz4.sh        # lz4 1.11.1 with lz4frame, the oracle of the LZ4 tests
 tools/native-ref/xz-testdata.sh      # xz-utils' test files, for the tests
 tools/native-ref/build-xz.sh         # liblzma 5.8.4, the oracle of the XZ tests
+tools/native-ref/build-zlib-ng.sh    # zlib-ng 2.3.3, the zlib benchmarks' second reference
 ```
 
 Then run the benchmarks:
