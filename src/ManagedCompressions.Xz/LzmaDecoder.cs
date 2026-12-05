@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
 
@@ -30,6 +31,12 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
 {
     /// <summary>The least room the window keeps past the decoding position: 64 KiB, far over a symbol's 273 bytes.</summary>
     private const int Room = 1 << 16;
+
+    /// <summary>
+    /// The content a stretch of decoding writes into the window at most, before it goes out: whatever
+    /// room the window has, so that how far a call decodes does not depend on it (<see cref="EnsureRoom"/>).
+    /// </summary>
+    private const int Stretch = Room / 2;
 
     /// <summary>The input held between calls, too short to decode a symbol, and what a call adds to it.</summary>
     private const int HoldSize = 128;
@@ -75,6 +82,12 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     private long _windowLimit;
     private int _pos;
     private int _flushed;
+
+    /// <summary>
+    /// Where the stretch of decoding under way ends, in the window: <see cref="Stretch"/> past where it
+    /// started, or the content's declared end (<see cref="EnsureRoom"/>).
+    /// </summary>
+    private int _stretchEnd;
     private long _sinceReset;
     private nint _dictionarySize;
 
@@ -292,6 +305,7 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
         _windowLimit = _known && size < (ulong)limit ? (long)size : limit;
         _pos = 0;
         _flushed = 0;
+        _stretchEnd = 0;
         _sinceReset = 0;
         _held = 0;
         _rangeStarted = false;
@@ -406,7 +420,7 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
             // An empty input still has an address, below which the decoder's look-ahead bound lies.
             byte* src = pinned == null ? &empty : pinned;
             byte* start = window + _pos;
-            byte* outputEnd = window + Math.Min(_window.Length, _windowLimit);
+            byte* outputEnd = window + _stretchEnd;
             byte* chunkEnd = _known && _remaining <= (ulong)(outputEnd - start) ? start + (nint)_remaining : outputEnd + 1;
             byte* position = start;
             Bounds.Within(start, (nint)(outputEnd - start), window, window + _window.Length);
@@ -433,35 +447,51 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     }
 
     /// <summary>
-    /// Makes room in the window past the decoding position, once all the content has gone out: grows it
-    /// up to its limit, then moves the dictionary to its start. While the dictionary to keep is a quarter
-    /// of the window at most, it is moved rather than the window grown, the room then three quarters of
-    /// the window at least: a small file never needs more than the first window.
+    /// Once all the content has gone out, starts a stretch of decoding: makes room in the window past the
+    /// decoding position, growing it up to its limit, then moving the dictionary to its start, and ends
+    /// the stretch <see cref="Stretch"/> past that position, or at the content's declared end. While the
+    /// dictionary to keep is a quarter of the window at most, it is moved rather than the window grown,
+    /// the room then three quarters of the window at least: a small file never needs more than the first
+    /// window. Before the content has gone out, the stretch under way goes on.
     /// </summary>
+    /// <remarks>
+    /// The stretch's length does not depend on the window, which the files before may have grown: a call
+    /// into a destination too small decodes as far ahead of it, and takes as much input, as a new
+    /// decoder's. Up to the window's end, a decoder whose window had grown took more.
+    /// </remarks>
     private void EnsureRoom()
     {
-        long wanted = _known ? (long)Math.Min(_remaining, (ulong)Room) : Room;
-        if ((long)_pos + wanted <= Math.Min(_window.Length, _windowLimit) || _pos != _flushed)
+        if (_pos != _flushed)
         {
             return;
         }
 
-        int keep = (int)Math.Min(Math.Min(_sinceReset, _dictionarySize), _pos);
-        long required = keep + wanted;
-        bool moveOnly = _window.Length >= Room && keep <= _window.Length / 4;
-        if (!moveOnly && (_window.Length < required || (_pos + wanted > _window.Length && _window.Length < _windowLimit)))
+        long wanted = _known ? (long)Math.Min(_remaining, (ulong)Room) : Room;
+        if ((long)_pos + wanted > Math.Min(_window.Length, _windowLimit))
         {
-            long size = Math.Max(required, Math.Min(_windowLimit, Math.Max((long)_window.Length * 2, 1 << 16)));
-            byte[] window = GC.AllocateUninitializedArray<byte>((int)size, pinned: true);
-            _window.AsSpan(_pos - keep, keep).CopyTo(window);
-            _window = window;
-        }
-        else
-        {
-            _window.AsSpan(_pos - keep, keep).CopyTo(_window);
+            int keep = (int)Math.Min(Math.Min(_sinceReset, _dictionarySize), _pos);
+            long required = keep + wanted;
+            bool moveOnly = _window.Length >= Room && keep <= _window.Length / 4;
+            if (!moveOnly && (_window.Length < required || (_pos + wanted > _window.Length && _window.Length < _windowLimit)))
+            {
+                long size = Math.Max(required, Math.Min(_windowLimit, Math.Max((long)_window.Length * 2, 1 << 16)));
+                byte[] window = GC.AllocateUninitializedArray<byte>((int)size, pinned: true);
+                _window.AsSpan(_pos - keep, keep).CopyTo(window);
+                _window = window;
+            }
+            else
+            {
+                _window.AsSpan(_pos - keep, keep).CopyTo(_window);
+            }
+
+            _pos = keep;
+            _flushed = keep;
         }
 
-        _pos = keep;
-        _flushed = keep;
+        // The room is the content left or three quarters of Room at least: a stretch of Room / 2 fits.
+        int stretch = (int)Math.Min(wanted, Stretch);
+        int roomEnd = (int)Math.Min(_window.Length, _windowLimit);
+        Debug.Assert(_pos + stretch <= roomEnd, "the window has room for a whole stretch");
+        _stretchEnd = Math.Min(_pos + stretch, roomEnd);
     }
 }
