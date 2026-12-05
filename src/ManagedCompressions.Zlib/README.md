@@ -13,8 +13,9 @@ and gzip ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for .NET, in fully
 - It decodes 1.0 to 1.2 times as fast as zlib-ng on large streams, and 1.25 to 1.6 times on small ones
   ([Speed](#speed)).
 - Its stream decoder takes a stream in pieces of any size, into destinations of any size, with the same
-  content and verdict as the whole stream.
-- A warm compressor, decompressor or stream decoder allocates nothing.
+  content and verdict as the whole stream; its stream encoder and `ZlibCompressionStream` write and read
+  what .NET's `DeflateStream`, `ZLibStream` and `GZipStream` read and write.
+- A warm codec, one-shot or streaming, allocates nothing; a stream takes its codec from a pool.
 
 ManagedCompressions.Zlib is an implementation of its own, written from the RFCs. zlib-ng is its oracle:
 the tests and the fuzzing call the library .NET ships and compare its verdicts, never its code. It is
@@ -137,6 +138,55 @@ Whatever the pieces and the rooms, the content and the verdict are those of the 
 with zlib-ng's reason. A call that needs more input or room takes or writes something, unless its
 source or its destination is empty; a stream's end, trailer included, needs no room. A decoder holds
 96 KiB.
+
+```csharp
+var encoder = new ZlibStreamEncoder(level: 6, ZlibFormat.Gzip);   // reuse it after Reset
+
+status = encoder.Compress(piece, destination, out consumed, out written, isFinalBlock: false);
+status = encoder.Flush(destination, out written);   // everything so far, decodable, ending on a byte
+status = encoder.Compress(lastPiece, destination, out consumed, out written, isFinalBlock: true);
+```
+
+`ZlibStreamEncoder` compresses a stream given in pieces, with the statuses of .NET 11's encoders:
+`Done` once the piece is taken (and with `isFinalBlock`, the stream written to its end),
+`DestinationTooSmall` when the destination filled first, to call again with the rest of the piece.
+`Flush` writes a sync flush, as zlib's `Z_SYNC_FLUSH`: what is written up to it decodes up to it, and
+the matches after reach back across it. The encoder searches its input once a match's length of input
+lies ahead, so that its matches are the whole stream's. After `Reset`, the next stream is a new
+encoder's. An encoder holds 450 KiB with the default level, window and memory level.
+
+### Streams
+
+`ZlibCompressionStream` is a managed `DeflateStream`, `ZLibStream` and `GZipStream` in one, the format
+`ZlibFormat` names: it compresses what is written to it, or decompresses what it reads, synchronously or
+asynchronously, with no size limit.
+
+```csharp
+using System.IO.Compression;
+using ManagedCompressions.Zlib;
+
+using (var output = new ZlibCompressionStream(file, CompressionLevel.Optimal, ZlibFormat.Gzip))   // or ZlibCompressionOptions
+{
+    input.CopyTo(output);
+}
+
+using var reader = new ZlibCompressionStream(compressedFile, CompressionMode.Decompress, ZlibFormat.Gzip);
+reader.CopyTo(destination);   // InvalidDataException for an invalid or truncated stream
+```
+
+- Writing, `Flush` is a sync flush, and disposing ends the stream, even when nothing was written to it.
+  `CompressionLevel` maps as .NET maps it: `NoCompression` 0, `Fastest` 1, `Optimal` 6, `SmallestSize` 9.
+- Reading, a read returns as soon as it has content. A gzip stream may hold several members, read as one
+  content. Invalid data throws `InvalidDataException`, with zlib-ng's reason, and so does a stream the
+  underlying stream ends inside, where .NET's streams end quietly. Once the stream has ended, a seekable
+  underlying stream is moved back to just after it.
+- A stream made without `ZlibCompressionOptions` takes its encoder or decoder from a pool the library
+  keeps, and gives it back, reset, once disposed of: a stream per request reuses the tables of the
+  streams before rather than allocate its own. Its buffers come from the shared array pool. A stream per
+  payload of 1 KB writes 1.35 times as fast as `GZipStream` and reads 1.66 times as fast, allocating 400
+  bytes or so.
+- One operation at a time, synchronous or asynchronous: another one meanwhile, on any thread, throws
+  `InvalidOperationException`.
 
 ## How it works
 
