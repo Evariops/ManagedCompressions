@@ -163,6 +163,39 @@ internal static unsafe class NativeZlib
         }
     }
 
+    /// <summary>
+    /// <c>deflateInit2</c>, then <c>deflate(Z_FINISH)</c> once into <paramref name="output"/>, then
+    /// <c>deflateEnd</c>, as .NET 11's <c>TryCompress</c> does: the stream's size, or -1 when it does not fit.
+    /// Nothing allocated, for the benchmarks.
+    /// </summary>
+    public static int CompressInto(ReadOnlySpan<byte> data, Span<byte> output, int level, ZlibFormat format)
+    {
+        ZStream stream = default;
+        int result = DeflateInit2Fn(&stream, level, 8, WindowBits(format, 15), 8, 0);
+        if (result != Ok)
+        {
+            throw new InvalidOperationException($"deflateInit2 returned {result}");
+        }
+
+        try
+        {
+            fixed (byte* src = data)
+            fixed (byte* dst = output)
+            {
+                byte dummy = 0;
+                stream.NextIn = data.IsEmpty ? &dummy : src;
+                stream.AvailIn = (uint)data.Length;
+                stream.NextOut = dst;
+                stream.AvailOut = (uint)output.Length;
+                return DeflateFn(&stream, Finish) == StreamEnd ? output.Length - (int)stream.AvailOut : -1;
+            }
+        }
+        finally
+        {
+            DeflateEndFn(&stream);
+        }
+    }
+
     /// <summary>A deflate stream driven call by call, as a streaming encoder drives it.</summary>
     public sealed class Deflater : IDisposable
     {
