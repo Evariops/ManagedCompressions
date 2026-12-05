@@ -353,7 +353,7 @@ internal static class DecodeTable
 
     /// <summary>The <paramref name="length"/> low bits of <paramref name="code"/>, in the reverse order.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int Reverse(int code, int length)
+    internal static int Reverse(int code, int length)
     {
         if (ArmBase.IsSupported)
         {

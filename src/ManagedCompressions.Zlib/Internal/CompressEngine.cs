@@ -1,0 +1,279 @@
+using System;
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+namespace ManagedCompressions.Zlib.Internal;
+
+/// <summary>
+/// The compressor's engine: it finds the matches of its input in a window of <c>2^windowLog</c> bytes,
+/// gathers them with the literals into blocks of <see cref="BlockSymbols"/> symbols, and writes each
+/// block in whichever of the three forms of RFC 1951 is the shortest, inside the zlib or gzip wrapper
+/// or bare.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The hash table and the chains hold positions shifted by <see cref="_base"/>, which each stream moves
+/// past the positions of the stream before by more than the window: an entry left from an earlier stream
+/// is then always too far back to be taken, and the tables are never cleared between streams, only when
+/// the positions would overflow. A stream compressed after others is therefore the stream a new engine
+/// writes.
+/// </para>
+/// <para>
+/// A block's form is chosen on its exact size in bits: a dynamic block's codes and header, the fixed
+/// codes, or stored, which always fits since its bytes are the input's. Each block therefore takes at most
+/// its input and 5 bytes per 65,535, which <see cref="ZlibCompressor.GetMaxCompressedLength"/> counts.
+/// </para>
+/// </remarks>
+internal sealed unsafe partial class CompressEngine
+{
+    /// <summary>The symbols a block gathers before it is written: matches or literals.</summary>
+    public const int BlockSymbols = 1 << 14;
+
+    /// <summary>The fewest bytes a match takes: the hash reads four.</summary>
+    private const int MinMatch = 4;
+
+    /// <summary>DEFLATE's longest match.</summary>
+    private const int MaxMatch = 258;
+
+    private readonly int[] _head;
+    private readonly ushort[] _chain;
+
+    /// <summary>The last position of each three bytes, for the levels that look for matches of three; null at the others.</summary>
+    private readonly int[]? _three;
+
+    /// <summary>The bits of the hash of three bytes.</summary>
+    private const int ThreeTableBits = 14;
+    private readonly int _hashShift;
+    private readonly int _windowMask;
+
+    /// <summary>The farthest distance taken: one less than the window, so that a chain slot is never overwritten by a position the search can still reach.</summary>
+    private readonly int _maxDistance;
+
+    /// <summary>What a position in the current input is shifted by in the tables.</summary>
+    private int _base;
+
+    /// <summary>
+    /// The symbols of the block being gathered, pinned: a literal's byte, below 256, or a match's distance
+    /// above its length minus 3.
+    /// </summary>
+    private readonly uint[] _symbolBuffer = GC.AllocateUninitializedArray<uint>(BlockSymbols, pinned: true);
+    private int _symbols;
+
+    /// <summary>
+    /// How often each byte occurs as a literal in the block, counted in four tables, a symbol's by its
+    /// place modulo 4, so that a byte repeated does not wait on its own count; and the length and distance
+    /// symbols.
+    /// </summary>
+    private readonly int[] _literalCounts = new int[4 * 256];
+    private readonly int[] _lengthCounts = new int[29];
+    private readonly int[] _distanceCounts = new int[30];
+
+    public CompressEngine(ZlibCompressionOptions options, ZlibFormat format)
+    {
+        Format = format;
+        Level = options.Level;
+        WindowLog = options.WindowLog;
+        MemoryLevel = options.EffectiveMemoryLevel;
+        Strategy = options.Strategy;
+        Config = Configs[Level];
+        int hashBits = Math.Min(MemoryLevel + 7, 16);
+        _head = new int[1 << hashBits];
+        _hashShift = 32 - hashBits;
+        _three = Config.ThreeBytes ? new int[1 << ThreeTableBits] : null;
+        _chain = new ushort[1 << WindowLog];
+        _windowMask = (1 << WindowLog) - 1;
+        _maxDistance = (1 << WindowLog) - 1;
+        _base = FirstBase;
+    }
+
+    public ZlibFormat Format { get; }
+
+    public int Level { get; }
+
+    public int WindowLog { get; }
+
+    public int MemoryLevel { get; }
+
+    public ZlibStrategy Strategy { get; }
+
+    private MatchConfig Config { get; }
+
+    /// <summary>The first shift: a position of 0 in the tables, which they start with, is then too far back.</summary>
+    private int FirstBase => (1 << WindowLog) + 1;
+
+    /// <summary>
+    /// Compresses <paramref name="source"/> into one whole stream at the start of
+    /// <paramref name="destination"/>: its size, or -1 when it does not fit.
+    /// </summary>
+    public int CompressAll(ReadOnlySpan<byte> source, Span<byte> destination)
+    {
+        // Positions shifted past the last stream's by more than the window; cleared before they overflow.
+        if (_base > int.MaxValue - source.Length - (2 << WindowLog))
+        {
+            Array.Clear(_head);
+            if (_three is not null)
+            {
+                Array.Clear(_three);
+            }
+
+            _base = FirstBase;
+        }
+
+        int written;
+        fixed (byte* src = &MemoryMarshal.GetReference(source))
+        fixed (byte* dst = &MemoryMarshal.GetReference(destination))
+        {
+            var o = new BitOutput(dst, dst + destination.Length);
+            written = Compress(src, source.Length, ref o) ? (int)(o.Next - dst) : -1;
+        }
+
+        _base += source.Length + (1 << WindowLog) + 1;
+        GC.KeepAlive(this);
+        return written;
+    }
+
+    private bool Compress(byte* src, int length, ref BitOutput o)
+    {
+        if (!WriteHeader(ref o))
+        {
+            return false;
+        }
+
+        if (Level == 0)
+        {
+            if (!WriteStored(ref o, src, length, final: true))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            int position = 0;
+            for (;;)
+            {
+                int start = position;
+                ClearBlock();
+                position = Gather(src, position, length, length);
+                bool final = position == length;
+                if (!WriteBlock(ref o, src + start, position - start, final))
+                {
+                    return false;
+                }
+
+                if (final)
+                {
+                    break;
+                }
+            }
+        }
+
+        o.Align();
+        var content = new ReadOnlySpan<byte>(src, length);
+        uint check = Format == ZlibFormat.Zlib ? Adler32.Update(Adler32.Initial, content) : Format == ZlibFormat.Gzip ? Crc32.Update(Crc32.Initial, content) : 0;
+        return WriteTrailer(ref o, check, (uint)length);
+    }
+
+    /// <summary>The symbols of the block from <paramref name="position"/>, as the strategy and the level find them: where they stopped.</summary>
+    private int Gather(byte* src, int position, int stop, int end) => Strategy switch
+    {
+        ZlibStrategy.HuffmanOnly => Literals(src, position, stop, end),
+        ZlibStrategy.RunLengthEncoding => Runs(src, position, stop, end),
+        _ => Config.Lazy ? LazyMatches(src, position, stop, end) : GreedyMatches(src, position, stop, end),
+    };
+
+    /// <summary>The zlib header (CMF, FLG) or the gzip header; nothing for raw DEFLATE.</summary>
+    private bool WriteHeader(ref BitOutput o)
+    {
+        if (Format == ZlibFormat.Zlib)
+        {
+            // CINFO the window, CM 8; FLEVEL from the level (RFC 1950, 2.2), FCHECK to a multiple of 31.
+            int cmf = ((WindowLog - 8) << 4) | 8;
+            int level = Level < 2 ? 0 : Level < 6 ? 1 : Level == 6 ? 2 : 3;
+            int flg = level << 6;
+            flg |= 31 - (((cmf << 8) | flg) % 31);
+            return o.TryWriteBytes([(byte)cmf, (byte)flg]);
+        }
+
+        if (Format == ZlibFormat.Gzip)
+        {
+            // ID1 ID2 CM FLG, no MTIME, XFL from the level (RFC 1952, 2.3.1), OS unknown.
+            byte xfl = Level == 9 ? (byte)2 : Level == 1 ? (byte)4 : (byte)0;
+            return o.TryWriteBytes([0x1F, 0x8B, 8, 0, 0, 0, 0, 0, xfl, 255]);
+        }
+
+        return true;
+    }
+
+    /// <summary>zlib's Adler-32, big-endian; gzip's CRC-32 and size modulo 2^32, little-endian.</summary>
+    private bool WriteTrailer(ref BitOutput o, uint check, uint size)
+    {
+        Span<byte> trailer = stackalloc byte[8];
+        switch (Format)
+        {
+            case ZlibFormat.Zlib:
+                BinaryPrimitives.WriteUInt32BigEndian(trailer, check);
+                return o.TryWriteBytes(trailer[..4]);
+            case ZlibFormat.Gzip:
+                BinaryPrimitives.WriteUInt32LittleEndian(trailer, check);
+                BinaryPrimitives.WriteUInt32LittleEndian(trailer[4..], size);
+                return o.TryWriteBytes(trailer);
+            default:
+                return true;
+        }
+    }
+
+    private void ClearBlock()
+    {
+        _symbols = 0;
+        _literalCounts.AsSpan().Clear();
+        _lengthCounts.AsSpan().Clear();
+        _distanceCounts.AsSpan().Clear();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static T* Pointer<T>(T[] array)
+        where T : unmanaged =>
+        (T*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(array));
+
+    /// <summary>
+    /// The output, written a bit at a time below the bits already there, in a 64-bit buffer stored eight
+    /// bytes at a time while eight bytes of room remain, and a byte at a time near the end.
+    /// </summary>
+    private struct BitOutput(byte* start, byte* end)
+    {
+        public byte* Next = start;
+        public readonly byte* End = end;
+        public ulong Bits;
+        public int Count;
+
+        /// <summary>Whole bytes, after the bits written: at a byte boundary.</summary>
+        public bool TryWriteBytes(ReadOnlySpan<byte> bytes)
+        {
+            Debug.Assert(Count == 0, "bytes at a byte boundary");
+            if (End - Next < bytes.Length)
+            {
+                return false;
+            }
+
+            bytes.CopyTo(new Span<byte>(Next, bytes.Length));
+            Next += bytes.Length;
+            return true;
+        }
+
+        /// <summary>Writes the bits of the buffer up to the next byte boundary.</summary>
+        public void Align()
+        {
+            while (Count > 0)
+            {
+                *Next++ = (byte)Bits;
+                Bits >>= 8;
+                Count -= 8;
+            }
+
+            Bits = 0;
+            Count = 0;
+        }
+    }
+}
