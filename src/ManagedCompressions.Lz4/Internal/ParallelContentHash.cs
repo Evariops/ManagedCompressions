@@ -1,5 +1,4 @@
 using System;
-using System.IO.Hashing;
 using System.Threading;
 
 namespace ManagedCompressions.Lz4.Internal;
@@ -14,9 +13,12 @@ namespace ManagedCompressions.Lz4.Internal;
 /// </summary>
 /// <remarks>
 /// XXH32 runs at some 10 GB/s whatever the size, about as fast as LZ4 decodes, and does not vectorize
-/// usefully: hashing while the content is in the caches gains nothing, where another core takes the
-/// hash off the decoding thread altogether. Blocks of 4 MiB with a content checksum, the <c>lz4</c>
-/// program's default, decoded at 3,870 MB/s with it and 6,232 MB/s without (Ryzen 9 7950X).
+/// usefully: hashing a block once it is decoded, while it is in the caches, gains nothing. On one
+/// thread, the block decoder takes the stripes as it writes them instead
+/// (<see cref="Lz4Decoder.DecodeHashing"/>), which hides most of the hash; another core takes it off
+/// the decoding thread altogether. Blocks of 4 MiB with a content checksum, the <c>lz4</c> program's
+/// default, decoded at 3,870 MB/s with it and 6,232 MB/s without (Ryzen 9 7950X), before the block
+/// decoder took the stripes.
 /// </remarks>
 internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
 {
@@ -29,7 +31,7 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
 
     private readonly ManualResetEventSlim _progress = new(initialState: false);
     private readonly ManualResetEventSlim _done = new(initialState: false);
-    private XxHash32? _hash;
+    private Xxh32? _hash;
     private byte* _content;
     private long _published;
     private long _hashed;
@@ -44,7 +46,7 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
     /// <paramref name="content"/>: the memory must stay where it is, and the hash untouched, until
     /// <see cref="Complete"/>.
     /// </summary>
-    public void Start(XxHash32 hash, byte* content)
+    public void Start(Xxh32 hash, byte* content)
     {
         _hash = hash;
         _content = content;

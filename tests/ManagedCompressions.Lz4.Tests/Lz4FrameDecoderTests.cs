@@ -271,6 +271,110 @@ public sealed class Lz4FrameDecoderTests
     }
 
     /// <summary>
+    /// The content checksum taken as the blocks decode straight into the destination: lz4's frames,
+    /// independent or linked, with or without their content size, read back into a destination of their
+    /// content's size and into larger and smaller ones, whole or in pieces; and a byte of content changed
+    /// at the start of the first block, where the decoder takes the stripes as it goes, or at its end,
+    /// where the stripes are hashed after the block, refused.
+    /// </summary>
+    [Fact]
+    public void TheContentChecksumTakenWhileDecodingReadsAsAfterwards()
+    {
+        var random = new Random(7200);
+        var decoder = new Lz4FrameDecoder();
+        foreach (int shape in (int[])[2, 3, 4])
+        {
+            byte[] data = Lz4BlockTests.Shaped(random, 300_007, shape);
+            foreach (bool independent in (bool[])[true, false])
+            {
+                foreach (bool contentSize in (bool[])[true, false])
+                {
+                    foreach (int blockSizeId in (int[])[4, 7])
+                    {
+                        byte[] frame = CompressFrame(data, Prefs(blockSizeId, independent, true, false, contentSize, 1));
+                        string what = $"shape {shape}, blocks {blockSizeId}, independent {independent}, content size {contentSize}";
+                        foreach ((int chunk, int room) in ((int, int)[])[(int.MaxValue, data.Length), (int.MaxValue, 1 << 23), (100_000, 70_000), (int.MaxValue, 100_003)])
+                        {
+                            decoder.Reset();
+                            var (status, error, content, consumed) = Decode(decoder, frame, chunk, room);
+                            Assert.True(status == OperationStatus.Done, $"{what}, chunk {chunk}, room {room}: {status} {error}");
+                            Assert.Equal(frame.Length, consumed);
+                            Assert.True(data.AsSpan().SequenceEqual(content), $"{what}, chunk {chunk}, room {room}");
+                        }
+
+                        // The first block's first literal, then its last byte, a literal too.
+                        Assert.True(Lz4Frame.TryGetFrameInfo(frame, out Lz4FrameInfo info));
+                        int block = info.HeaderLength + 4;
+                        int size = (int)(System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(info.HeaderLength)) & 0x7FFF_FFFF);
+                        int first = block + 1;
+                        if (frame[block] >> 4 == 15)
+                        {
+                            while (frame[first++] == 255)
+                            {
+                            }
+                        }
+
+                        foreach (int at in (int[])[first, block + size - 1])
+                        {
+                            byte[] bad = (byte[])frame.Clone();
+                            bad[at] ^= 0x01;
+                            decoder.Reset();
+                            var refused = Decode(decoder, bad);
+                            Assert.True(refused.Status == OperationStatus.InvalidData, $"{what}, byte {at}: {refused.Status}");
+                            Assert.Equal(Lz4Error.ContentChecksumInvalid, refused.Error);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Blocks of any size, flushed from the encoder: a block that ends between two stripes leaves the
+    /// next one to be hashed after it is decoded rather than as it decodes, and the content checksum
+    /// holds either way.
+    /// </summary>
+    [Fact]
+    public void BlocksEndingBetweenStripesKeepTheContentChecksum()
+    {
+        var random = new Random(7300);
+        foreach (bool independent in (bool[])[true, false])
+        {
+            byte[] data = Lz4BlockTests.Shaped(random, 400_000, 2);
+            var encoder = new Lz4FrameEncoder(new Lz4FrameCompressionOptions { BlockSize = Lz4BlockSize.Max64KB, IndependentBlocks = independent, ContentChecksum = true });
+            byte[] frame = new byte[encoder.GetMaxCompressedLength(data.Length) + (1 << 16)];
+            int position = 0;
+            int length = 0;
+            while (position < data.Length)
+            {
+                // Pieces of 1 to 40,000 bytes, each its own block.
+                int piece = Math.Min(random.Next(1, 40_001), data.Length - position);
+                Assert.Equal(OperationStatus.Done, encoder.Compress(data.AsSpan(position, piece), frame.AsSpan(length), out int consumed, out int written, isFinalBlock: false));
+                Assert.Equal(piece, consumed);
+                length += written;
+                Assert.Equal(OperationStatus.Done, encoder.Flush(frame.AsSpan(length), out written));
+                length += written;
+                position += piece;
+            }
+
+            Assert.Equal(OperationStatus.Done, encoder.Compress([], frame.AsSpan(length), out _, out int last, isFinalBlock: true));
+            frame = frame[..(length + last)];
+            var decoder = new Lz4FrameDecoder();
+            foreach (int room in (int[])[1 << 23, 150_001])
+            {
+                decoder.Reset();
+                var (status, error, content, _) = Decode(decoder, frame, int.MaxValue, room);
+                Assert.True(status == OperationStatus.Done, $"independent {independent}, room {room}: {status} {error}");
+                Assert.True(data.AsSpan().SequenceEqual(content), $"independent {independent}, room {room}");
+            }
+
+            frame[^1] ^= 0x10;
+            decoder.Reset();
+            Assert.Equal(Lz4Error.ContentChecksumInvalid, Decode(decoder, frame).Error);
+        }
+    }
+
+    /// <summary>
     /// The content checksum on a thread of the pool: frames of several megabytes read back, whole or in
     /// pieces, into destinations large enough for the helper or not, and a checksum that does not match
     /// is refused, as on one thread.

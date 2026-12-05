@@ -20,8 +20,7 @@ project.
 
 ## Requirements
 
-ManagedCompressions.Lz4 targets .NET 10 (`net10.0`) and .NET 11 (`net11.0`). Its one dependency is
-System.IO.Hashing, for the frames' XXH32.
+ManagedCompressions.Lz4 targets .NET 10 (`net10.0`) and .NET 11 (`net11.0`), and has no dependency.
 
 ```sh
 dotnet add package ManagedCompressions.Lz4
@@ -108,13 +107,17 @@ checksums, and read legacy frames (`LegacyFrames`, magic number `0x184C2102`), w
 reads and lz4frame refuses: a legacy frame ends with its stream, before another frame's magic number, or at
 a block size of zero (the Linux kernel's end mark).
 
-The content checksum costs as much as LZ4 itself: XXH32 runs at some 10 GB/s and does not vectorize
-usefully. With `MaxDegreeOfParallelism` above 1 (1 by default), `Lz4FrameDecoder` computes it on a
-thread of the pool while the blocks decode, in calls that decode at least 4 MiB straight into their
+The content checksum, in a pass of its own, costs as much as LZ4 itself: XXH32 runs at some 10 GB/s and
+does not vectorize usefully. `Lz4FrameDecoder` takes its stripes as the blocks decode straight into the
+destination instead, in the block decoder's loop, where its multiplications run beside the sequences'
+loads and stores: NDJSON in frames of 256 KiB with the checksum decodes at 6,330 MB/s, against 4,500 MB/s
+hashing each block after it and 7,900 MB/s without the checksum (one thread, Ryzen 9 7950X, JIT and
+Native AOT alike). With `MaxDegreeOfParallelism` above 1 (1 by default), `Lz4FrameDecoder` computes it
+on a thread of the pool while the blocks decode, in calls that decode at least 4 MiB straight into their
 destination, and `Lz4FrameCompressor` while the blocks of a frame of at least 4 MiB compress; each call
 waits for that thread before it returns, and hashes itself what no thread took up. Blocks of 4 MiB with a
-content checksum, the `lz4` program's default, on x64 (Ryzen 9 7950X): decompression 3,900 → 5,990 MB/s
-(1.53× lz4frame), compression 820 → 910 MB/s at level 1.
+content checksum, the `lz4` program's default, on x64 (Ryzen 9 7950X), before the block decoder took the
+stripes: decompression 3,900 → 5,990 MB/s (1.53× lz4frame), compression 820 → 910 MB/s at level 1.
 
 ## Where it differs from lz4
 

@@ -27,6 +27,11 @@ namespace ManagedCompressions.Lz4.Internal;
 /// start and every one is checked; then past them, where no offset can, and only zero is refused.
 /// </para>
 /// <para>
+/// For a frame's content checksum, the fast loop also takes the XXH32 stripes of the content it has
+/// written (<see cref="DecodeHashing"/>): an instance of its own, the loop of every other decode
+/// compiled without them.
+/// </para>
+/// <para>
 /// Every read stays within the source and every write within the destination, whatever the source
 /// holds. A block is refused, as -1, when a literal or a match runs past either end, when an offset
 /// is zero or reaches before the start, or when the source ends anywhere but after a sequence's literals.
@@ -45,9 +50,48 @@ internal static unsafe class Lz4Decoder
     /// <summary>Past this much output, no offset reaches before the start.</summary>
     private const int MaxOffset = 65535;
 
+    /// <summary>The content <see cref="DecodeHashing"/> takes at once: four XXH32 stripes.</summary>
+    private const int HashBatch = 64;
+
+    /// <summary>How far behind the sequence's start the content <see cref="DecodeHashing"/> takes ends, at the least.</summary>
+    private const int HashLag = 32;
+
     /// <summary>Decodes a whole block; the bytes written, or -1 when the block is corrupt or does not fit.</summary>
     public static nint Decode(byte* source, nint sourceLength, byte* destination, nint capacity) =>
-        Decode<NoHistory>(source, sourceLength, destination, capacity, destination, null, 0);
+        Decode<NoHistory, NoHash>(source, sourceLength, destination, capacity, destination, null, 0, ref Unsafe.NullRef<Stripes>());
+
+    /// <summary>
+    /// Decodes a whole block whose matches may reach back to <paramref name="prefixStart"/>, contiguous
+    /// with the output, as <see cref="Decode(byte*, nint, byte*, nint, byte*, byte*, nint)"/> without an
+    /// external history, and takes the XXH32 stripes of the content as it writes it, from
+    /// <paramref name="destination"/> on: four stripes of sixteen bytes at the start of a sequence of the
+    /// fast loop, when the content written before it holds them and 32 bytes more, into
+    /// <paramref name="accumulators"/> (<see cref="Xxh32.Round(Vector128{uint}, Vector128{uint})"/>).
+    /// The bytes written, or -1 as <see cref="Decode(byte*, nint, byte*, nint)"/>;
+    /// <paramref name="hashed"/>, the bytes the stripes took, a multiple of sixteen and at most the bytes
+    /// written: the caller hashes the rest.
+    /// </summary>
+    /// <remarks>
+    /// The hash's multiplications, which the sequences' loads, stores and branches leave idle, run beside
+    /// them rather than in a pass of their own after the block. The content is not read again, and the
+    /// block is decoded and judged as by <see cref="Decode(byte*, nint, byte*, nint, byte*, byte*, nint)"/>.
+    /// </remarks>
+    public static nint DecodeHashing(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, ref Vector128<uint> accumulators, out nint hashed)
+    {
+        Debug.Assert(prefixStart <= destination, "a history before the output");
+        Stripes stripes = new() { Accumulators = accumulators, Next = destination };
+        nint written = Decode<NoHistory, Hashing>(source, sourceLength, destination, capacity, prefixStart, null, 0, ref stripes);
+        accumulators = stripes.Accumulators;
+        hashed = (nint)(stripes.Next - destination);
+        return written;
+    }
+
+    /// <summary>The XXH32 stripes <see cref="DecodeHashing"/> takes: the four accumulators, a lane each, and the first byte not taken.</summary>
+    private struct Stripes
+    {
+        public Vector128<uint> Accumulators;
+        public byte* Next;
+    }
 
     /// <summary>
     /// Decodes a whole block whose matches may reach into the content before it, as
@@ -60,12 +104,17 @@ internal static unsafe class Lz4Decoder
     {
         Debug.Assert(prefixStart <= destination && extLength >= 0, "a history before the output");
         return extLength == 0
-            ? Decode<NoHistory>(source, sourceLength, destination, capacity, prefixStart, null, 0)
-            : Decode<External>(source, sourceLength, destination, capacity, prefixStart, ext, extLength);
+            ? Decode<NoHistory, NoHash>(source, sourceLength, destination, capacity, prefixStart, null, 0, ref Unsafe.NullRef<Stripes>())
+            : Decode<External, NoHash>(source, sourceLength, destination, capacity, prefixStart, ext, extLength, ref Unsafe.NullRef<Stripes>());
     }
 
-    private static nint Decode<THistory>(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, byte* ext, nint extLength)
+    /// <summary>
+    /// The block's sequences; with <typeparamref name="THash"/>, its XXH32 stripes into
+    /// <paramref name="stripes"/>, which is otherwise a null reference, never read.
+    /// </summary>
+    private static nint Decode<THistory, THash>(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, byte* ext, nint extLength, ref Stripes stripes)
         where THistory : struct, IHistory
+        where THash : struct, IHash
     {
         if (capacity == 0)
         {
@@ -91,12 +140,12 @@ internal static unsafe class Lz4Decoder
 
             // Past 64 KiB after the prefix's start, no offset reaches before it: nor into the external part.
             byte* farStart = prefixStart + MaxOffset + 1;
-            if (op < farStart && !FastLoop<NearStart, THistory>(ref ip, ref op, ipLimit, farStart < opLimit ? farStart : opLimit, prefixStart, iend, oend, extEnd, extLength))
+            if (op < farStart && !FastLoop<NearStart, THistory, THash>(ref ip, ref op, ipLimit, farStart < opLimit ? farStart : opLimit, prefixStart, iend, oend, extEnd, extLength, ref stripes))
             {
                 return -1;
             }
 
-            if (op >= farStart && !FastLoop<FarFromStart, NoHistory>(ref ip, ref op, ipLimit, opLimit, prefixStart, iend, oend, null, 0))
+            if (op >= farStart && !FastLoop<FarFromStart, NoHistory, THash>(ref ip, ref op, ipLimit, opLimit, prefixStart, iend, oend, null, 0, ref stripes))
             {
                 return -1;
             }
@@ -137,25 +186,69 @@ internal static unsafe class Lz4Decoder
         static bool IHistory.External => true;
     }
 
+    /// <summary>Whether the fast loop takes the content's XXH32 stripes as it goes (<see cref="DecodeHashing"/>).</summary>
+    private interface IHash
+    {
+        static abstract bool Enabled { get; }
+    }
+
+    private struct NoHash : IHash
+    {
+        static bool IHash.Enabled => false;
+    }
+
+    private struct Hashing : IHash
+    {
+        static bool IHash.Enabled => true;
+    }
+
     /// <summary>
     /// Sequences while the source has more than <see cref="InputMargin"/> bytes and the output reaches
     /// no further than <paramref name="opStop"/>. Leaves <paramref name="ipRef"/> and
     /// <paramref name="opRef"/> at the start of the next sequence; false when the block is corrupt.
     /// A match may reach back to <paramref name="lowLimit"/>, and, with an external history, into the
-    /// <paramref name="extLength"/> bytes before <paramref name="extEnd"/>.
+    /// <paramref name="extLength"/> bytes before <paramref name="extEnd"/>. With
+    /// <typeparamref name="THash"/>, four stripes of the content into <paramref name="stripes"/> at the
+    /// start of a sequence, when the bytes written before it hold them and <see cref="HashLag"/> more.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool FastLoop<TCheck, THistory>(ref byte* ipRef, ref byte* opRef, byte* ipLimit, byte* opStop, byte* lowLimit, byte* iend, byte* oend, byte* extEnd, nint extLength)
+    private static bool FastLoop<TCheck, THistory, THash>(ref byte* ipRef, ref byte* opRef, byte* ipLimit, byte* opStop, byte* lowLimit, byte* iend, byte* oend, byte* extEnd, nint extLength, ref Stripes stripes)
         where TCheck : struct, IOffsetCheck
         where THistory : struct, IHistory
+        where THash : struct, IHash
     {
         byte* destination = lowLimit;
         byte* ip = ipRef;
         byte* op = opRef;
+        Vector128<uint> accumulators = THash.Enabled ? stripes.Accumulators : default;
+        byte* hashed = THash.Enabled ? stripes.Next : null;
         while (ip <= ipLimit && op <= opStop)
         {
             // The margins every unchecked access below relies on (asserted in the Debug build).
             Debug.Assert(ip + InputMargin <= iend && op + OutputMargin <= oend, "a sequence starts within both margins");
+            if (THash.Enabled && (nuint)(op - hashed) >= HashBatch + HashLag)
+            {
+                // Four stripes at a time, 32 bytes or more behind op. A load across the stores of the
+                // last sequences, whose copies overlap, cannot take its bytes from them, most likely, and
+                // waits until they reach the cache; and one test for 64 bytes guesses better than one for
+                // each stripe where sequences are short (text, some 8 bytes each). NDJSON at 30 bytes a
+                // sequence, then Silesia's dickens and x-ray, in frames of 256 KiB (JIT, Ryzen 9 7950X,
+                // MB/s): hashed after the block 4,500, 3,680, 7,120; up to two stripes a sequence right
+                // behind op 5,690 on NDJSON, 64 bytes behind 6,330, 3,180, 8,130; four stripes 32 bytes
+                // behind 6,320, 4,140, 9,150. With two more multiplications in the chain, as slow as
+                // Intel's (10 cycles, against 3 here), four stripes decode no file of Silesia slower than
+                // hashing after the block, where a stripe at each sequence taken without a branch, which
+                // wins on text here, loses 10 % on reymont.
+                // SAFETY: the 64 bytes lie in the content written before the sequence, which is final:
+                // nothing writes below op again.
+                Bounds.Within(hashed, HashBatch, destination, op);
+                accumulators = Xxh32.Round(accumulators, Vector128.Load(hashed).AsUInt32());
+                accumulators = Xxh32.Round(accumulators, Vector128.Load(hashed + 16).AsUInt32());
+                accumulators = Xxh32.Round(accumulators, Vector128.Load(hashed + 32).AsUInt32());
+                accumulators = Xxh32.Round(accumulators, Vector128.Load(hashed + 48).AsUInt32());
+                hashed += HashBatch;
+            }
+
             // The next token's address is the one chain from sequence to sequence: the token's load,
             // a shift, one add to ip + 3, which does not wait on the load. afterToken is used twice,
             // so the JIT keeps it rather than folding the 3 into an add after the shift.
@@ -287,6 +380,12 @@ internal static unsafe class Lz4Decoder
 
         ipRef = ip;
         opRef = op;
+        if (THash.Enabled)
+        {
+            stripes.Accumulators = accumulators;
+            stripes.Next = hashed;
+        }
+
         return true;
     }
 

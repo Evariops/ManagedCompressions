@@ -1,6 +1,5 @@
 using System;
 using System.Buffers.Binary;
-using System.IO.Hashing;
 using static ManagedCompressions.Lz4.Internal.Lz4Common;
 using static ManagedCompressions.Lz4.Internal.Lz4FrameFormat;
 
@@ -90,10 +89,10 @@ internal sealed unsafe class Lz4FrameWriter
     private int _loadedHighLevel = -1;
     private bool _loadedHighFavor;
 
-    private readonly XxHash32 _hash = new();
+    private readonly Xxh32 _hash = new();
 
     /// <summary>The frame's content checksum so far, for a caller that has it computed elsewhere (<see cref="Update"/>).</summary>
-    internal XxHash32 ContentHash => _hash;
+    internal Xxh32 ContentHash => _hash;
 
     private ulong _contentSize;
     private ulong _totalIn;
@@ -531,7 +530,7 @@ internal sealed unsafe class Lz4FrameWriter
 
         if (_blockChecksum)
         {
-            uint crc = XxHash32.HashToUInt32(new ReadOnlySpan<byte>(dst + BlockHeaderSize, cSize));
+            uint crc = Xxh32.HashToUInt32(new ReadOnlySpan<byte>(dst + BlockHeaderSize, cSize));
             BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(dst + BlockHeaderSize + cSize, 4), crc);
         }
 
