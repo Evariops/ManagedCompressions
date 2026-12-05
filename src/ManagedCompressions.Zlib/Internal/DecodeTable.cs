@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.Arm;
 using ManagedCompressions.Internal;
@@ -272,9 +271,9 @@ internal static class DecodeTable
         int rootBits = Math.Min(max, RootBits(kind));
         int subtableBits = max - rootBits;
         int rootSize = 1 << rootBits;
+        Span<uint> root = table[..rootSize];
         subtableMask = (1u << subtableBits) - 1;
 
-        ref uint start = ref MemoryMarshal.GetReference(table);
         int end = rootSize;
         int prefix = -1;
         int subtable = 0;
@@ -300,11 +299,9 @@ internal static class DecodeTable
                     uint entry = entries[symbol] + ((uint)length << 8) + (uint)length;
                     if (length <= rootBits)
                     {
-                        // SAFETY: the reversed code is below 2^length, and the steps stop at the root's size.
-                        for (int i = reversed; i < rootSize; i += 1 << length)
+                        for (uint i = (uint)reversed; i < (uint)root.Length; i += 1u << length)
                         {
-                            Bounds.Index(i, table.Length);
-                            Unsafe.Add(ref start, i) = entry;
+                            root[(int)i] = entry;
                         }
                     }
                     else
@@ -320,11 +317,10 @@ internal static class DecodeTable
                             table[reversed & (rootSize - 1)] = SpecialFlag | LinkFlag | ((uint)subtable << 16);
                         }
 
-                        // SAFETY: the subtable lies within the table, and the steps stop at its size.
-                        for (int i = reversed >> rootBits; i < 1 << subtableBits; i += 1 << (length - rootBits))
+                        Span<uint> slots = table.Slice(subtable, 1 << subtableBits);
+                        for (uint i = (uint)reversed >> rootBits; i < (uint)slots.Length; i += 1u << (length - rootBits))
                         {
-                            Bounds.Index(subtable + i, table.Length);
-                            Unsafe.Add(ref start, subtable + i) = entry;
+                            slots[(int)i] = entry;
                         }
                     }
 
