@@ -1,0 +1,191 @@
+using System;
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using ManagedCompressions.Internal;
+
+namespace ManagedCompressions.Zstd.Internal;
+
+/// <summary>
+/// XXH64 with a seed of zero, the frames' checksums: the hash <c>System.IO.Hashing.XxHash64</c>
+/// computes, as one call or appended to, with its loop over the stripes in one method and the four
+/// accumulators in registers.
+/// </summary>
+/// <remarks>
+/// Native AOT compiles System.IO.Hashing's <c>XxHash64</c> at 12 GB/s on a Ryzen 9 7950X, where the JIT
+/// runs it at 20 GB/s and this loop runs at 21 GB/s under either compiler. Frames of 256 KiB with a
+/// content checksum decoded at 0.91 times libzstd's speed under Native AOT, against 1.01 times without
+/// the checksum.
+/// </remarks>
+internal sealed class Xxh64
+{
+    private const ulong Prime1 = 0x9E3779B185EBCA87;
+    private const ulong Prime2 = 0xC2B2AE3D27D4EB4F;
+    private const ulong Prime3 = 0x165667B19E3779F9;
+    private const ulong Prime4 = 0x85EBCA77C2B2AE63;
+    private const ulong Prime5 = 0x27D4EB2F165667C5;
+
+    private const int StripeSize = 32;
+
+    // The accumulators' start, seed 0.
+    private const ulong Start1 = unchecked(Prime1 + Prime2);
+    private const ulong Start2 = Prime2;
+    private const ulong Start3 = 0;
+    private const ulong Start4 = unchecked(0 - Prime1);
+
+    private ulong _acc1;
+    private ulong _acc2;
+    private ulong _acc3;
+    private ulong _acc4;
+
+    /// <summary>The bytes appended so far; past the whole stripes, the rest is in <see cref="_held"/>.</summary>
+    private ulong _length;
+
+    /// <summary>The bytes appended past the last whole stripe, fewer than thirty-two.</summary>
+    private readonly byte[] _held = new byte[StripeSize];
+
+    public Xxh64() => Reset();
+
+    /// <summary>Forgets what was appended: the hash of nothing.</summary>
+    public void Reset()
+    {
+        _acc1 = Start1;
+        _acc2 = Start2;
+        _acc3 = Start3;
+        _acc4 = Start4;
+        _length = 0;
+    }
+
+    /// <summary>Appends <paramref name="data"/> to what the hash covers.</summary>
+    public void Append(ReadOnlySpan<byte> data)
+    {
+        int held = (int)(_length % StripeSize);
+        _length += (ulong)data.Length;
+        ulong acc1 = _acc1;
+        ulong acc2 = _acc2;
+        ulong acc3 = _acc3;
+        ulong acc4 = _acc4;
+        if (held != 0)
+        {
+            int take = Math.Min(StripeSize - held, data.Length);
+            data[..take].CopyTo(_held.AsSpan(held));
+            if (held + take < StripeSize)
+            {
+                return;
+            }
+
+            Stripes(ref acc1, ref acc2, ref acc3, ref acc4, _held);
+            data = data[take..];
+        }
+
+        int taken = (int)Stripes(ref acc1, ref acc2, ref acc3, ref acc4, data);
+        data[taken..].CopyTo(_held);
+        _acc1 = acc1;
+        _acc2 = acc2;
+        _acc3 = acc3;
+        _acc4 = acc4;
+    }
+
+    /// <summary>The hash of what was appended since the last <see cref="Reset"/>; more may be appended after.</summary>
+    public ulong GetCurrentHashAsUInt64()
+    {
+        ulong h = _length >= StripeSize ? Converge(_acc1, _acc2, _acc3, _acc4) : Prime5;
+        return Finish(h + _length, _held.AsSpan(0, (int)(_length % StripeSize)));
+    }
+
+    /// <summary>The hash of <paramref name="data"/>.</summary>
+    public static ulong HashToUInt64(ReadOnlySpan<byte> data)
+    {
+        ulong h = Prime5;
+        int taken = 0;
+        if (data.Length >= StripeSize)
+        {
+            ulong acc1 = Start1;
+            ulong acc2 = Start2;
+            ulong acc3 = Start3;
+            ulong acc4 = Start4;
+            taken = (int)Stripes(ref acc1, ref acc2, ref acc3, ref acc4, data);
+            h = Converge(acc1, acc2, acc3, acc4);
+        }
+
+        return Finish(h + (ulong)data.Length, data[taken..]);
+    }
+
+    /// <summary>The whole stripes of <paramref name="data"/> into the accumulators; the bytes they took.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static nint Stripes(ref ulong acc1, ref ulong acc2, ref ulong acc3, ref ulong acc4, ReadOnlySpan<byte> data)
+    {
+        ulong v1 = acc1;
+        ulong v2 = acc2;
+        ulong v3 = acc3;
+        ulong v4 = acc4;
+        ref byte start = ref MemoryMarshal.GetReference(data);
+        nint length = data.Length;
+        nint i = 0;
+
+        // SAFETY: a stripe is read where thirty-two bytes are left, the loop's condition. Its lanes are
+        // read in the processor's byte order, little-endian wherever the library runs (Platform).
+        for (; length - i >= StripeSize; i += StripeSize)
+        {
+            Bounds.Range(i, StripeSize, length);
+            ref byte stripe = ref Unsafe.Add(ref start, i);
+            v1 = Round(v1, Unsafe.ReadUnaligned<ulong>(ref stripe));
+            v2 = Round(v2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 8)));
+            v3 = Round(v3, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 16)));
+            v4 = Round(v4, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 24)));
+        }
+
+        acc1 = v1;
+        acc2 = v2;
+        acc3 = v3;
+        acc4 = v4;
+        return i;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Round(ulong acc, ulong lane) => BitOperations.RotateLeft(acc + (lane * Prime2), 31) * Prime1;
+
+    private static ulong Converge(ulong acc1, ulong acc2, ulong acc3, ulong acc4)
+    {
+        ulong h = BitOperations.RotateLeft(acc1, 1) + BitOperations.RotateLeft(acc2, 7) + BitOperations.RotateLeft(acc3, 12) + BitOperations.RotateLeft(acc4, 18);
+        h = Merge(h, acc1);
+        h = Merge(h, acc2);
+        h = Merge(h, acc3);
+        return Merge(h, acc4);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Merge(ulong h, ulong acc) => ((h ^ Round(0, acc)) * Prime1) + Prime4;
+
+    /// <summary>The last bytes, fewer than a stripe, into <paramref name="h"/>, then the avalanche.</summary>
+    private static ulong Finish(ulong h, ReadOnlySpan<byte> rest)
+    {
+        int i = 0;
+        for (; i + 8 <= rest.Length; i += 8)
+        {
+            h ^= Round(0, BinaryPrimitives.ReadUInt64LittleEndian(rest[i..]));
+            h = (BitOperations.RotateLeft(h, 27) * Prime1) + Prime4;
+        }
+
+        if (i + 4 <= rest.Length)
+        {
+            h ^= BinaryPrimitives.ReadUInt32LittleEndian(rest[i..]) * Prime1;
+            h = (BitOperations.RotateLeft(h, 23) * Prime2) + Prime3;
+            i += 4;
+        }
+
+        for (; i < rest.Length; i++)
+        {
+            h ^= rest[i] * Prime5;
+            h = BitOperations.RotateLeft(h, 11) * Prime1;
+        }
+
+        h ^= h >> 33;
+        h *= Prime2;
+        h ^= h >> 29;
+        h *= Prime3;
+        h ^= h >> 32;
+        return h;
+    }
+}

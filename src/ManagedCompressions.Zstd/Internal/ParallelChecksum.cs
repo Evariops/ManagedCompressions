@@ -1,5 +1,4 @@
 using System;
-using System.IO.Hashing;
 using System.Threading;
 
 namespace ManagedCompressions.Zstd.Internal;
@@ -26,7 +25,7 @@ internal sealed unsafe class ParallelChecksum : IThreadPoolWorkItem
     /// <summary>The helper hashes at least this much at a time, but the frame's last bytes.</summary>
     private const int Chunk = 1 << 20;
 
-    private readonly XxHash64 _hash = new();
+    private readonly Xxh64 _hash = new();
     private readonly ManualResetEventSlim _progress = new(initialState: false);
     private readonly ManualResetEventSlim _done = new(initialState: false);
     private byte* _content;
@@ -76,7 +75,7 @@ internal sealed unsafe class ParallelChecksum : IThreadPoolWorkItem
             return _hash.GetCurrentHashAsUInt64();
         }
 
-        return XxHash64.HashToUInt64(new ReadOnlySpan<byte>(_content, checked((int)length)));
+        return Xxh64.HashToUInt64(new ReadOnlySpan<byte>(_content, checked((int)length)));
     }
 
     /// <summary>

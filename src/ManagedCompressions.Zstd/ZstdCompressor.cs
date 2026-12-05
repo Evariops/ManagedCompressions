@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
-using System.IO.Hashing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using ManagedCompressions.Internal;
@@ -306,7 +305,7 @@ public sealed unsafe partial class ZstdCompressor
                 return -1;
             }
 
-            uint checksum = (uint)XxHash64.HashToUInt64(new ReadOnlySpan<byte>(source, sourceSize));
+            uint checksum = (uint)Xxh64.HashToUInt64(new ReadOnlySpan<byte>(source, sourceSize));
             BinaryPrimitives.WriteUInt32LittleEndian(new Span<byte>(destination + op, FrameFormat.ChecksumSize), checksum);
             op += FrameFormat.ChecksumSize;
         }

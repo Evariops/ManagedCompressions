@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
-using System.IO.Hashing;
 using ManagedCompressions.Zstd.Internal;
 
 namespace ManagedCompressions.Zstd;
@@ -43,7 +42,7 @@ public sealed class ZstdDecoder
     private readonly ulong _maxWindowSize;
 
     /// <summary>The checksum of the frame's content, created by the first frame that has one.</summary>
-    private XxHash64? _checksum;
+    private Xxh64? _checksum;
 
     /// <summary>The header being read, then a block header or the checksum: whatever arrives across calls.</summary>
     private readonly byte[] _header = new byte[MaxHeaderSize];
@@ -537,7 +536,7 @@ public sealed class ZstdDecoder
         _engine.BeginStreamFrame(dictionary?.Entropy, _frame.BlockSizeMax);
         if (_frame.HasChecksum)
         {
-            (_checksum ??= new XxHash64()).Reset();
+            (_checksum ??= new Xxh64()).Reset();
         }
 
         _stage = Stage.BlockHeader;
