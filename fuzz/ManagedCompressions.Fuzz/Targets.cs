@@ -231,10 +231,10 @@ internal static unsafe class ZstdTargets
     /// libzstd's streaming decoder's, handed the whole stream (<see cref="Native.ZstdDecompressStream"/>):
     /// a stream the decoder decodes, libzstd decodes to the same bytes; a stream it finds cut short,
     /// libzstd finds cut short; a stream it refuses, libzstd refuses, but for the one-shot target's
-    /// exceptions, and for a window over the limit: libzstd decodes such a frame in one pass where a
-    /// call holds the whole frame and room for its declared content, as the whole stream does and
-    /// the pieces seldom do. Where the decoder stops short of libzstd, what it wrote is the start of
-    /// libzstd's content.
+    /// exceptions, for a window over the limit, which libzstd decodes in one pass where a call holds
+    /// the whole frame and room for its declared content, as the whole stream does and the pieces
+    /// seldom do, and for the frames cut short that <see cref="Excused"/> names. Where the decoder
+    /// stops short of libzstd, what it wrote is the start of libzstd's content.
     /// </para>
     /// <para>
     /// The content is compared up to <c>MaxContent</c> bytes: a stream that holds more is left there.
@@ -357,13 +357,15 @@ internal static unsafe class ZstdTargets
     /// Whether the streaming decoder may refuse <paramref name="frame"/>, for <paramref name="error"/>,
     /// where libzstd's streaming decoder, ending as <paramref name="theirs"/>, goes past it: a format
     /// before v0.8; libzstd one-shot's leniency; a window over the limit, which libzstd decodes in one
-    /// pass, but refuses when the frame arrives in pieces; and a block over its maximum size, cut short,
-    /// which the decoder refuses from its header, where libzstd waits for the byte of an RLE block.
+    /// pass, but refuses when the frame arrives in pieces; and two frames cut short, which the decoder
+    /// refuses before libzstd can: a block over its maximum size, refused from its header, where libzstd
+    /// waits for the byte of an RLE block, and a content over the declared size, refused from the block
+    /// that takes it past, where libzstd checks the size only after the last block.
     /// </summary>
     private static bool Excused(ZstdError error, Native.StreamEnd theirs, ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
         IsLegacy(frame)
         || error == ZstdError.HuffmanStream
-        || (error == ZstdError.BlockTooLarge && theirs == Native.StreamEnd.Incomplete)
+        || (error is ZstdError.BlockTooLarge or ZstdError.ContentSizeMismatch && theirs == Native.StreamEnd.Incomplete)
         || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, dictionary ? NativeDictionary : null, windowLogMax));
 
     /// <summary>

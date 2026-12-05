@@ -55,11 +55,13 @@ The Zstandard decoder refuses the formats before v0.8, whose magic numbers RFC 8
 libzstd NativeCompressions ships decodes them, and libFuzzer found one at once:
 `regressions/zstd-decompress/legacy-v05-magic`.
 
-In pieces, the streaming decoder refuses two more kinds of frames that libzstd's streaming decoder goes
-past. libzstd decodes a frame whose window is over the limit in one pass when it holds the whole frame
-and room for its declared content, as it does with the whole stream; in pieces, both refuse it. And
-the decoder refuses an RLE block over the maximum size from its header, where libzstd waits for its
-byte: a stream cut there, libzstd finds incomplete. The target gives libzstd a new context for each stream: a context that decoded a larger window keeps its
+In pieces, the streaming decoder refuses a few more frames that libzstd's streaming decoder goes past.
+libzstd decodes a frame whose window is over the limit in one pass when it holds the whole frame and room
+for its declared content, as it does with the whole stream; in pieces, both refuse it. And in a stream
+cut short, the decoder refuses two frames that libzstd finds incomplete: an RLE block over the maximum
+size, which the decoder refuses from its header, where libzstd waits for its byte; and a content over
+its declared size, which the decoder refuses from the block that takes it past, where libzstd checks the
+size only after the last block. The target gives libzstd a new context for each stream: a context that decoded a larger window keeps its
 larger buffer, and lets a content overflow its declared size
 (`regressions/zstd-stream-decompress/content-over-declared-size`).
 
