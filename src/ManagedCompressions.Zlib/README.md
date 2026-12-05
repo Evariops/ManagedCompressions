@@ -262,6 +262,26 @@ to 3.23× on the JSON records.
 
 Against zlib-ng 2.3.3, decompression is 1.20 to 1.40× as fast.
 
+### Streams
+
+In the gzip format, on 1 MiB every 16 MiB of silesia.tar (13.6 MB), against .NET 11's `GZipEncoder`,
+`GZipDecoder` and `GZipStream`. The encoders and decoders are given 64 KiB at a time, into 64 KiB of
+room; the streams are written 64 KiB at a time, and read through `CopyTo` or 80 KiB at a time, all in
+memory. The managed side writes the same bytes. Each speed is the best of seven runs after a warm-up,
+the mean of two processes; the level is the one the content was compressed at.
+
+| Level | Encoder, native MB/s | managed MB/s | × | Writing, native MB/s | managed MB/s | × |
+|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 341 | 367 | 1.08× | 339 | 369 | 1.09× |
+| 6 | 92.3 | 106 | **1.15×** | 91.6 | 107 | **1.16×** |
+| 9 | 41.3 | 47.5 | **1.15×** | 40.7 | 47.7 | **1.17×** |
+
+| Level | Decoder, native MB/s | managed MB/s | × | `CopyTo`, native MB/s | managed MB/s | × | `Read`, native MB/s | managed MB/s | × |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 1 | 911 | 1008 | **1.11×** | 948 | 1042 | 1.10× | 761 | 878 | **1.15×** |
+| 6 | 983 | 1099 | **1.12×** | 1024 | 1155 | **1.13×** | 834 | 998 | **1.20×** |
+| 9 | 985 | 1147 | **1.17×** | 1049 | 1202 | **1.15×** | 808 | 980 | **1.21×** |
+
 ## Tests
 
 The tests check the compressor and the decoder against zlib-ng 2.2.5, the library .NET ships in
