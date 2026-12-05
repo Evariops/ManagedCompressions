@@ -1,5 +1,4 @@
 using System;
-using System.IO.Hashing;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -560,7 +559,7 @@ internal sealed unsafe class LongDistanceMatcher
             for (uint n = 0; n < splitCount; n++)
             {
                 byte* split = ip + splits[n] - minMatchLength;
-                ulong xxhash = XxHash64.HashToUInt64(new ReadOnlySpan<byte>(split, (int)minMatchLength));
+                ulong xxhash = Xxh64.HashToUInt64(new ReadOnlySpan<byte>(split, (int)minMatchLength));
                 uint hash = (uint)xxhash & hashMask;
                 candidates[n].Split = split;
                 candidates[n].Hash = hash;
@@ -773,7 +772,7 @@ internal sealed unsafe class LongDistanceMatcher
                 if (ip + splits[n] >= istart + minMatchLength)
                 {
                     byte* split = ip + splits[n] - minMatchLength;
-                    ulong xxhash = XxHash64.HashToUInt64(new ReadOnlySpan<byte>(split, (int)minMatchLength));
+                    ulong xxhash = Xxh64.HashToUInt64(new ReadOnlySpan<byte>(split, (int)minMatchLength));
                     Insert((uint)xxhash & hashMask, (uint)(split - _base) | (xxhash >> 32 << 32));
                 }
             }
