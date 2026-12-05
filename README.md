@@ -492,7 +492,7 @@ then pushes the packages to nuget.org.
 | `src/ManagedCompressions.Lz4` | LZ4 block format: `Lz4Block` (decoder, default compressor), `Lz4Compressor` (every level) |
 | `src/ManagedCompressions.Brotli` | Brotli: `BrotliCompressor` (every quality), `BrotliDecompressor`, streaming (`BrotliCompressionStream`, `BrotliStreamEncoder`, `BrotliStreamDecoder`) |
 | `src/ManagedCompressions.Xz` | XZ: `XzCompressor` (every preset), `XzDecompressor`, every stream of an `.xz` file, LZMA2 and its filters; streaming (`XzDecoder`, `XzStream`); parallel compression and decompression; `.lzma` files; raw LZMA1 and LZMA2 |
-| `src/ManagedCompressions.Zlib` | DEFLATE, zlib and gzip: `ZlibDecompressor` |
+| `src/ManagedCompressions.Zlib` | DEFLATE, zlib and gzip: `ZlibDecompressor`, `ZlibStreamDecoder` |
 | `src/Shared` | what the libraries compile in: the unchecked accesses and the bounds they assert |
 | `tests/` | differential tests against the native libraries, golden files, fuzzing |
 | `fuzz/` | coverage-guided fuzzing with libFuzzer, against the native libraries |
