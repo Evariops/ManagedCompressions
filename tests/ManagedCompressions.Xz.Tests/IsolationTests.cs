@@ -204,6 +204,62 @@ public sealed class IsolationTests
     }
 
     /// <summary>
+    /// <c>.lzma</c> files, valid or broken, whole into a destination smaller than their content, through
+    /// a new <see cref="LzmaDecoder"/> on dirtied memory and one whose window grew past a new one's on a
+    /// megabyte of content before: the same status, bytes taken and written, verdict at the input's end,
+    /// and whole destination. A call decodes
+    /// into its window ahead of the destination, as far as a stretch that ends where a new window's
+    /// would, whatever room the window has (libFuzzer's
+    /// <c>regressions/isolation-decompress/lzma-stretch-past-the-destination</c>).
+    /// </summary>
+    [Fact]
+    public void LzmaDecoder_takes_alike_into_a_destination_too_small()
+    {
+        var random = new Random(43_500);
+        byte[] large = LzmaDecompressorTests.Encode(Shapes.Make(random, 1 << 20, 0), 3, LzmaDecompressorTests.Ending.Marker);
+        var files = new List<byte[]>();
+        foreach (LzmaDecompressorTests.Ending ending in Enum.GetValues<LzmaDecompressorTests.Ending>())
+        {
+            files.Add(LzmaDecompressorTests.Encode(Shapes.Make(random, 400_000, 2), random.Next(0, 7), ending));
+            files.Add(LzmaDecompressorTests.Encode(Shapes.Make(random, 150_000, random.Next(Shapes.Count)), random.Next(0, 7), ending));
+        }
+
+        var reused = new LzmaDecoder();
+        int differ = 0;
+        string? first = null;
+        for (int i = 0; i < Trials / 4; i++)
+        {
+            byte[] file = random.Next(3) == 0 ? files[random.Next(files.Count)] : Mutate(random, files[random.Next(files.Count)]);
+            int capacity = random.Next(1, 300_000);
+            var outcomes = new (string Label, byte[] Bytes)[3][];
+            for (int run = 0; run < 3; run++)
+            {
+                LzmaDecoder decoder;
+                if (run < 2)
+                {
+                    Dirt.Heap(run == 0 ? (byte)0x11 : (byte)0xEE);
+                    decoder = new LzmaDecoder();
+                }
+                else
+                {
+                    decoder = reused;
+                    decoder.Reset();
+                    Assert.Equal(OperationStatus.Done, decoder.Decompress(large, new byte[(1 << 20) + 1], out _, out _));
+                }
+
+                decoder.Reset();
+                byte[] destination = Dirt.Filled(capacity);
+                OperationStatus status = decoder.Decompress(file, destination, out int consumed, out int written);
+                outcomes[run] = [($"{status} {decoder.LastError} {decoder.EndOfInput()}, {consumed} in, {written} out", destination)];
+            }
+
+            Count(outcomes, ref differ, ref first, $"file {i}, into {capacity} bytes");
+        }
+
+        Assert.True(differ == 0, $"of {Trials / 4} files, {differ} decoded otherwise; first: {first}");
+    }
+
+    /// <summary>
     /// A block whose first LZMA2 chunk does not reset the dictionary: it would reach into whatever the
     /// window or the destination holds before it, another block's content, another file's, or the
     /// caller's bytes. liblzma refuses it; so do the decoders, new or after other files, whatever the
