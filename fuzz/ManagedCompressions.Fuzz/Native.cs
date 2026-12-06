@@ -44,6 +44,22 @@ internal static unsafe class Native
         }
     }
 
+    /// <summary>
+    /// The size of the first frame of <paramref name="source"/>, as libzstd delimits it
+    /// (<c>ZSTD_findFrameCompressedSize</c>), and the content size its header declares
+    /// (<c>ZSTD_getFrameContentSize</c>: <see cref="ulong.MaxValue"/> when it declares none).
+    /// </summary>
+    /// <returns>The frame's size, or -1 when libzstd cannot delimit it.</returns>
+    public static int ZstdFrameSize(ReadOnlySpan<byte> source, out ulong contentSize)
+    {
+        fixed (byte* src = source)
+        {
+            contentSize = ZstandardNativeMethods.ZSTD_getFrameContentSize(src, (nuint)source.Length);
+            nuint size = ZstandardNativeMethods.ZSTD_findFrameCompressedSize(src, (nuint)source.Length);
+            return ZstandardNativeMethods.ZSTD_isError(size) != 0 ? -1 : (int)size;
+        }
+    }
+
     /// <summary>How <see cref="ZstdDecompressStream"/> ends.</summary>
     public enum StreamEnd
     {
@@ -118,6 +134,61 @@ internal static unsafe class Native
             }
 
             return false;
+        }
+        finally
+        {
+            ZstandardNativeMethods.ZSTD_freeDCtx(context);
+        }
+    }
+
+    /// <summary>
+    /// The error libzstd's streaming decoder gives for <paramref name="stream"/> handed a byte at a time,
+    /// into <paramref name="destination"/>: never whole in one call, a frame is never decoded in one
+    /// pass, which skips some of the checks <c>ZSTD_decompressContinue</c> makes.
+    /// <see cref="ZSTD_ErrorCode.ZSTD_error_no_error"/> when it does not refuse the stream.
+    /// </summary>
+    public static ZSTD_ErrorCode ZstdErrorInPieces(ReadOnlySpan<byte> stream, Span<byte> destination, ZSTD_DDict_s* dictionary, int windowLogMax)
+    {
+        ZSTD_DCtx_s* context = ZstandardNativeMethods.ZSTD_createDCtx();
+        try
+        {
+            Check(ZstandardNativeMethods.ZSTD_DCtx_setParameter(context, ZSTD_dParameter.ZSTD_d_windowLogMax, windowLogMax));
+            if (dictionary != null)
+            {
+                Check(ZstandardNativeMethods.ZSTD_DCtx_refDDict(context, dictionary));
+            }
+
+            fixed (byte* src = stream)
+            fixed (byte* dst = destination)
+            {
+                var output = new ZSTD_outBuffer_s { dst = dst, size = (nuint)destination.Length, pos = 0 };
+                for (int i = 0; i < stream.Length; i++)
+                {
+                    var input = new ZSTD_inBuffer_s { src = src + i, size = 1, pos = 0 };
+                    while (true)
+                    {
+                        nuint wrote = output.pos;
+                        nuint result = ZstandardNativeMethods.ZSTD_decompressStream(context, &output, &input);
+                        if (ZstandardNativeMethods.ZSTD_isError(result) != 0)
+                        {
+                            return ZstandardNativeMethods.ZSTD_getErrorCode(result);
+                        }
+
+                        if (input.pos == input.size || output.pos == wrote)
+                        {
+                            break;
+                        }
+                    }
+
+                    if (input.pos != input.size)
+                    {
+                        // No room left: the rest is not decoded either way.
+                        break;
+                    }
+                }
+            }
+
+            return ZSTD_ErrorCode.ZSTD_error_no_error;
         }
         finally
         {
