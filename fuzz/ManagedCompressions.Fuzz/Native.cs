@@ -44,6 +44,22 @@ internal static unsafe class Native
         }
     }
 
+    /// <summary>
+    /// The size of the first frame of <paramref name="source"/>, as libzstd delimits it
+    /// (<c>ZSTD_findFrameCompressedSize</c>), and the content size its header declares
+    /// (<c>ZSTD_getFrameContentSize</c>: <see cref="ulong.MaxValue"/> when it declares none).
+    /// </summary>
+    /// <returns>The frame's size, or -1 when libzstd cannot delimit it.</returns>
+    public static int ZstdFrameSize(ReadOnlySpan<byte> source, out ulong contentSize)
+    {
+        fixed (byte* src = source)
+        {
+            contentSize = ZstandardNativeMethods.ZSTD_getFrameContentSize(src, (nuint)source.Length);
+            nuint size = ZstandardNativeMethods.ZSTD_findFrameCompressedSize(src, (nuint)source.Length);
+            return ZstandardNativeMethods.ZSTD_isError(size) != 0 ? -1 : (int)size;
+        }
+    }
+
     /// <summary>How <see cref="ZstdDecompressStream"/> ends.</summary>
     public enum StreamEnd
     {
