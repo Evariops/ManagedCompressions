@@ -34,21 +34,28 @@ internal static class HuffmanCode
     /// The code lengths of the symbols, from their frequencies: 0 for a symbol that does not occur,
     /// <paramref name="maxLength"/> at most.
     /// </summary>
+    /// <param name="frequencies">How often each symbol occurs.</param>
+    /// <param name="maxLength">The longest length allowed.</param>
+    /// <param name="lengths">Where the lengths go, one per frequency.</param>
+    /// <param name="bits">The bits the code takes for the frequencies: each frequency times its length.</param>
     /// <returns>How many symbols have a code: 0 when none occurs, 2 at least otherwise.</returns>
-    public static int BuildLengths(ReadOnlySpan<int> frequencies, int maxLength, Span<byte> lengths)
+    public static int BuildLengths(ReadOnlySpan<int> frequencies, int maxLength, Span<byte> lengths, out long bits)
     {
+        bits = 0;
         Debug.Assert(frequencies.Length <= 512 && lengths.Length >= frequencies.Length, "a DEFLATE alphabet");
         lengths[..frequencies.Length].Clear();
 
-        // The symbols that occur, their frequency above their symbol: sorted, the rarest first, and
-        // among equals the lowest symbol first.
-        // The symbols that occur, found eight at a time by a vector compare: most of a small block's do not.
+        // The symbols that occur, their frequency above their symbol, in the order of their symbols:
+        // found eight at a time by a vector compare, as most of a small block's do not occur.
         Span<uint> keys = stackalloc uint[frequencies.Length];
         int count = 0;
+        Vector256<int> top = Vector256<int>.Zero;
         int s = 0;
         for (; s + 8 <= frequencies.Length; s += 8)
         {
-            uint present = ~Vector256.ExtractMostSignificantBits(Vector256.Equals(Vector256.Create(frequencies.Slice(s, 8)), Vector256<int>.Zero)) & 0xFF;
+            Vector256<int> eight = Vector256.Create(frequencies.Slice(s, 8));
+            top = Vector256.Max(top, eight);
+            uint present = ~Vector256.ExtractMostSignificantBits(Vector256.Equals(eight, Vector256<int>.Zero)) & 0xFF;
             while (present != 0)
             {
                 int symbol = s + BitOperations.TrailingZeroCount(present);
@@ -58,11 +65,18 @@ internal static class HuffmanCode
             }
         }
 
+        int highest = 0;
+        for (int i = 0; i < Vector256<int>.Count; i++)
+        {
+            highest = Math.Max(highest, top[i]);
+        }
+
         for (; s < frequencies.Length; s++)
         {
             if (frequencies[s] != 0)
             {
                 keys[count++] = ((uint)frequencies[s] << 9) | (uint)s;
+                highest = Math.Max(highest, frequencies[s]);
             }
         }
 
@@ -76,11 +90,13 @@ internal static class HuffmanCode
             int only = (int)(keys[0] & 0x1FF);
             lengths[only] = 1;
             lengths[only == 0 ? 1 : 0] = 1;
+            bits = keys[0] >> 9;
             return 2;
         }
 
+        // Sorted, the rarest first, and among equals the lowest symbol first.
         keys = keys[..count];
-        keys.Sort();
+        SortByFrequency(keys, stackalloc uint[count], highest);
         Span<int> a = stackalloc int[count];
         for (int i = 0; i < count; i++)
         {
@@ -93,11 +109,14 @@ internal static class HuffmanCode
             Limit(a, maxLength);
         }
 
+        long total = 0;
         for (int i = 0; i < count; i++)
         {
             lengths[(int)(keys[i] & 0x1FF)] = (byte)a[i];
+            total += (long)(keys[i] >> 9) * a[i];
         }
 
+        bits = total;
         return count;
     }
 
@@ -107,14 +126,37 @@ internal static class HuffmanCode
     /// </summary>
     public static void BuildCodes(ReadOnlySpan<byte> lengths, Span<ushort> codes)
     {
+        Debug.Assert(lengths.Length <= 512 && codes.Length >= lengths.Length, "a DEFLATE alphabet");
+        codes[..lengths.Length].Clear();
+
+        // The symbols that have a code, found sixteen at a time by a vector compare: most of a small
+        // block's have none, and counting them all would chain the increments of the count of 0.
+        Span<ushort> symbols = stackalloc ushort[lengths.Length];
         Span<int> count = stackalloc int[DecodeTable.MaxCodeLength + 1];
         count.Clear();
-        foreach (byte length in lengths)
+        int coded = 0;
+        int s = 0;
+        for (; s + 16 <= lengths.Length; s += 16)
         {
-            count[length]++;
+            uint present = ~Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.Create(lengths.Slice(s, 16)), Vector128<byte>.Zero)) & 0xFFFF;
+            while (present != 0)
+            {
+                int symbol = s + BitOperations.TrailingZeroCount(present);
+                present &= present - 1;
+                symbols[coded++] = (ushort)symbol;
+                count[lengths[symbol]]++;
+            }
         }
 
-        count[0] = 0;
+        for (; s < lengths.Length; s++)
+        {
+            if (lengths[s] != 0)
+            {
+                symbols[coded++] = (ushort)s;
+                count[lengths[s]]++;
+            }
+        }
+
         Span<int> next = stackalloc int[DecodeTable.MaxCodeLength + 1];
         int code = 0;
         next[0] = 0;
@@ -124,10 +166,59 @@ internal static class HuffmanCode
             next[length] = code;
         }
 
-        for (int symbol = 0; symbol < lengths.Length; symbol++)
+        // In the order of the symbols, as canonical codes are handed out within a length.
+        foreach (ushort symbol in symbols[..coded])
         {
             int length = lengths[symbol];
-            codes[symbol] = length == 0 ? (ushort)0 : (ushort)Reverse(next[length]++, length);
+            codes[symbol] = (ushort)Reverse(next[length]++, length);
+        }
+    }
+
+    /// <summary>
+    /// Sorts <paramref name="keys"/>, in the order of their symbols, by their frequency, the highest
+    /// <paramref name="highest"/>: a stable counting sort on each byte of the frequency, the lowest byte
+    /// first, so that equal frequencies keep the order of their symbols. It compares nothing: on the
+    /// frequencies of a new block, a comparison sort mispredicts a branch at about every other step.
+    /// </summary>
+    private static void SortByFrequency(Span<uint> keys, Span<uint> spare, int highest)
+    {
+        Span<int> starts = stackalloc int[256];
+        Span<uint> from = keys;
+        Span<uint> to = spare;
+        for (int shift = 9; ; shift += 8)
+        {
+            int digits = Math.Min(255, highest >> (shift - 9)) + 1;
+            starts[..digits].Clear();
+            foreach (uint key in from)
+            {
+                starts[(int)(key >> shift) & 0xFF]++;
+            }
+
+            int sum = 0;
+            for (int d = 0; d < digits; d++)
+            {
+                int c = starts[d];
+                starts[d] = sum;
+                sum += c;
+            }
+
+            foreach (uint key in from)
+            {
+                to[starts[(int)(key >> shift) & 0xFF]++] = key;
+            }
+
+            Span<uint> sorted = to;
+            to = from;
+            from = sorted;
+            if (highest >> (shift - 1) == 0)
+            {
+                break;
+            }
+        }
+
+        if (from != keys)
+        {
+            from.CopyTo(keys);
         }
     }
 
@@ -143,7 +234,8 @@ internal static class HuffmanCode
         int n = a.Length;
 
         // The internal nodes, left to right: each the sum of the two lightest of the leaves and nodes
-        // left, a node's slot then pointing to its parent.
+        // left, a node's slot then pointing to its parent. (Chosen without a branch, each choice waits
+        // for the one before: slower than the branches it saves.)
         a[0] += a[1];
         int root = 0;
         int leaf = 2;
