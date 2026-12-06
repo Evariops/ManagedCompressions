@@ -101,6 +101,9 @@ internal sealed unsafe partial class DecodeEngine
     /// <summary>Whether the stream has ended, its trailer checked.</summary>
     public bool Finished => _phase == Phase.Done;
 
+    /// <summary>The memory the engine holds: its tables and its history buffer.</summary>
+    public long RetainedBytes => (4L * (_literalTable.Length + _distanceTable.Length + _codeLengthTable.Length)) + _lengths.Length + _stage.Length + (_history?.Length ?? 0);
+
     /// <summary>Forgets the stream: the engine of a new one.</summary>
     public void Reset()
     {

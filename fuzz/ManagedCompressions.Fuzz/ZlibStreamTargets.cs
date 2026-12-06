@@ -148,4 +148,149 @@ internal static class ZlibStreamTargets
             }
         }
     }
+
+    private static readonly Dictionary<(int, ZlibFormat, int, int, ZlibStrategy), ZlibStreamEncoder> Encoders = [];
+
+    public static IEnumerable<byte[]> CompressSeeds() => ZlibTargets.CompressSeeds();
+
+    /// <summary>
+    /// <c>[level and format][window and memory][seed][content]</c>, the first two bytes as
+    /// <c>zlib-compress</c> reads them. The seed draws the calls: pieces of nothing to 64 KiB, some
+    /// followed by a sync flush, then the final call; destinations of nothing to 128 KiB. The content is
+    /// cut at 1 MiB.
+    /// </summary>
+    /// <remarks>
+    /// Each call must keep within its spans and keep the statuses' contract; what is written up to each
+    /// flush must decode, through zlib-ng, to the content up to it; the whole stream must decode back
+    /// through zlib-ng and the decompressor and pass the audit. The encoders are reused from input to input
+    /// after <see cref="ZlibStreamEncoder.Reset"/>, which must give a new encoder's stream: one input in
+    /// four goes through a new encoder too, with the same calls.
+    /// </remarks>
+    public static void Compress(ReadOnlySpan<byte> input)
+    {
+        if (input.Length < 3)
+        {
+            return;
+        }
+
+        int level = input[0] % 10;
+        ZlibFormat format = ZlibTargets.FormatOf(input[0] / 10);
+        var strategy = (ZlibStrategy)(input[0] / 30 % 5);
+        int windowLog = 8 + (input[1] & 7);
+        int memoryLevel = 1 + ((input[1] >> 3) % 9);
+        int seed = input[2];
+        ReadOnlySpan<byte> content = input[3..];
+        if (content.Length > 1 << 20)
+        {
+            content = content[..(1 << 20)];
+        }
+
+        var options = new ZlibCompressionOptions { Level = level, WindowLog = windowLog, MemoryLevel = memoryLevel, Strategy = strategy };
+        (int, ZlibFormat, int, int, ZlibStrategy) key = (level, format, windowLog, memoryLevel, strategy);
+        if (!Encoders.TryGetValue(key, out ZlibStreamEncoder? encoder))
+        {
+            if (Encoders.Count >= 64)
+            {
+                Encoders.Clear();
+            }
+
+            Encoders[key] = encoder = new ZlibStreamEncoder(options, format);
+        }
+
+        string what = $"{format} l{level} w{windowLog} m{memoryLevel} {strategy}, {content.Length} bytes, seed {seed}";
+        encoder.Reset();
+        byte[] stream = Encode(encoder, content, seed, format, what);
+        if (seed % 4 == 0 && !Encode(new ZlibStreamEncoder(options, format), content, seed, format, what).AsSpan().SequenceEqual(stream))
+        {
+            throw new FuzzFailure($"{what}: a reset encoder writes otherwise than a new one");
+        }
+
+        var expected = Oracle.Expected(stream, content.Length, format);
+        if (expected.Status != OperationStatus.Done || expected.Consumed != stream.Length || !content.SequenceEqual(expected.Content))
+        {
+            throw new FuzzFailure($"{what}: zlib-ng reads {expected.Status} ({expected.Error}), {expected.Consumed} of {stream.Length} bytes taken, {expected.Content.Length} of {content.Length} written, the first difference at {content.CommonPrefixLength(expected.Content)}");
+        }
+
+        byte[] decoded = new byte[content.Length];
+        if (!new ZlibDecompressor(format).TryDecompress(stream, decoded, out int written) || written != content.Length || !content.SequenceEqual(decoded))
+        {
+            throw new FuzzFailure($"{what}: the decompressor reads otherwise");
+        }
+
+        int header = format switch { ZlibFormat.Zlib => 2, ZlibFormat.Gzip => 10, _ => 0 };
+        int trailer = format switch { ZlibFormat.Zlib => 4, ZlibFormat.Gzip => 8, _ => 0 };
+        DeflateAudit.Check(stream.AsSpan(header, stream.Length - header - trailer), content, windowLog);
+    }
+
+    /// <summary>The content through the encoder in the calls the seed draws, each flush checked through zlib-ng.</summary>
+    private static byte[] Encode(ZlibStreamEncoder encoder, ReadOnlySpan<byte> content, int seed, ZlibFormat format, string what)
+    {
+        var random = new Random(seed);
+        var output = new MemoryStream();
+        using var inflater = new NativeZlib.Inflater(format);
+        byte[] flushed = new byte[content.Length + 1];
+        int inflated = 0;
+        int fed = 0;
+        int at = 0;
+        bool final = false;
+        for (int call = 0; ; call++)
+        {
+            if (call > 10_000_000)
+            {
+                throw new FuzzFailure($"{what}: no end");
+            }
+
+            // Once final, the rest of the content: a call that filled its room is called again with what it left.
+            int piece = final ? content.Length - at : Math.Min(content.Length - at, Size(random, 1 << 16));
+            final |= at + piece == content.Length && random.Next(8) != 0;
+            int room = Size(random, MaxRoom);
+            bool low = random.Next(2) == 0;
+            Span<byte> src = low ? Source.AtStart(piece) : Source.AtEnd(piece);
+            content.Slice(at, piece).CopyTo(src);
+            Span<byte> dst = low ? Destination.AtEnd(room) : Destination.AtStart(room);
+            OperationStatus status = encoder.Compress(src, dst, out int consumed, out int written, final);
+            if (consumed < 0 || consumed > piece || written < 0 || written > room)
+            {
+                throw new FuzzFailure($"{what}, call {call}: {consumed} taken, {written} written");
+            }
+
+            output.Write(dst[..written]);
+            at += consumed;
+            if (status == OperationStatus.DestinationTooSmall ? written != room : consumed != piece)
+            {
+                throw new FuzzFailure($"{what}, call {call}: {status} with {piece - consumed} bytes left and {room - written} of room");
+            }
+
+            if (status == OperationStatus.Done && final)
+            {
+                return output.ToArray();
+            }
+
+            if (status == OperationStatus.Done && random.Next(6) == 0)
+            {
+                // A flush, then what is written so far decodes to the content so far.
+                OperationStatus flush;
+                do
+                {
+                    Span<byte> flushRoom = Destination.AtStart(Size(random, MaxRoom));
+                    flush = encoder.Flush(flushRoom, out int flushWritten);
+                    output.Write(flushRoom[..flushWritten]);
+                    if (flush == OperationStatus.DestinationTooSmall && flushWritten != flushRoom.Length)
+                    {
+                        throw new FuzzFailure($"{what}, call {call}: a flush with room left");
+                    }
+                }
+                while (flush == OperationStatus.DestinationTooSmall);
+
+                byte[] sofar = output.ToArray();
+                int code = inflater.Inflate(sofar.AsSpan(fed), flushed.AsSpan(inflated), out int took, out int produced, out _);
+                fed += took;
+                inflated += produced;
+                if (code is not (NativeZlib.Ok or NativeZlib.BufError) || inflated != at || !content[..at].SequenceEqual(flushed.AsSpan(0, inflated)))
+                {
+                    throw new FuzzFailure($"{what}, call {call}: a flush at {at} decodes to {inflated} bytes ({code})");
+                }
+            }
+        }
+    }
 }

@@ -31,7 +31,7 @@ namespace ManagedCompressions.Zlib;
 /// stream is one member.
 /// </para>
 /// </remarks>
-public sealed class ZlibStreamDecoder
+public sealed class ZlibStreamDecoder : IPooledCodec
 {
     private readonly DecodeEngine _engine;
 
@@ -96,4 +96,12 @@ public sealed class ZlibStreamDecoder
             _ => OperationStatus.InvalidData,
         };
     }
+
+    long IPooledCodec.RetainedBytes => _engine.RetainedBytes;
+
+    void IPooledCodec.Trim(long limit)
+    {
+    }
+
+    void IPooledCodec.Reset() => Reset();
 }
