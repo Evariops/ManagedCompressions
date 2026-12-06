@@ -1,0 +1,450 @@
+using System;
+using System.Diagnostics;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using static ManagedCompressions.Zlib.Internal.DecodeTable;
+
+namespace ManagedCompressions.Zlib.Internal;
+
+/// <summary>A block's three forms, their exact sizes, and the writing of the shortest.</summary>
+internal sealed unsafe partial class CompressEngine
+{
+    /// <summary>The most bytes a stored block holds.</summary>
+    private const int MaxStored = 65535;
+
+    /// <summary>The code lengths of the fixed literal/length code (RFC 1951, 3.2.6), and its codes.</summary>
+    private static readonly byte[] FixedLiteralLengths = FixedLengths(288, 0);
+    private static readonly ushort[] FixedLiteralCodes = Codes(FixedLiteralLengths);
+
+    /// <summary>The fixed distance code: 5 bits for each of the 30 distances.</summary>
+    private static readonly byte[] FixedDistanceLengths = FixedLengths(30, 5);
+    private static readonly ushort[] FixedDistanceCodes = Codes(FixedDistanceLengths);
+
+    /// <summary>The length symbol of each length minus 3, as an index past 257.</summary>
+    private static readonly byte[] LengthSymbols = BuildLengthSymbols();
+
+    /// <summary>
+    /// Writes the block of the symbols gathered, whose input is the <paramref name="length"/> bytes at
+    /// <paramref name="data"/>: dynamic, fixed or stored, whichever is the shortest, the fixed codes
+    /// alone among the first two with <see cref="ZlibStrategy.Fixed"/>. False when it does not fit.
+    /// </summary>
+    private bool WriteBlock(ref BitOutput o, byte* data, int length, bool final)
+    {
+        // The frequencies: the four counts of each byte added, the end of the block once, the lengths.
+        Span<int> literalFrequencies = stackalloc int[286];
+        ReadOnlySpan<int> counts = _literalCounts;
+        for (int b = 0; b < 256; b += Vector128<int>.Count)
+        {
+            Vector128<int> sum = Vector128.Create(counts[b..]) + Vector128.Create(counts[(256 + b)..]) + Vector128.Create(counts[(512 + b)..]) + Vector128.Create(counts[(768 + b)..]);
+            sum.CopyTo(literalFrequencies[b..]);
+        }
+
+        literalFrequencies[256] = 1;
+        _lengthCounts.CopyTo(literalFrequencies[257..]);
+        ReadOnlySpan<int> distanceFrequencies = _distanceCounts;
+
+        long extraBits = ExtraBits(literalFrequencies, distanceFrequencies);
+        long fixedBits = 3 + extraBits + FixedCost(literalFrequencies, distanceFrequencies);
+        long storedBits = StoredBits(o.Count, length);
+
+        Span<byte> literalLengths = stackalloc byte[286];
+        Span<byte> distanceLengths = stackalloc byte[30];
+        Span<ushort> tokens = stackalloc ushort[286 + 30];
+        Span<byte> codeLengthLengths = stackalloc byte[CodeLengthSymbols];
+        ReadOnlySpan<byte> order = CodeLengthOrder;
+        int literalCount = 0;
+        int distanceCount = 0;
+        int tokenCount = 0;
+        int codeLengthCount = 0;
+        long dynamicBits = long.MaxValue;
+        if (Strategy != ZlibStrategy.Fixed)
+        {
+            HuffmanCode.BuildLengths(literalFrequencies, MaxCodeLength, literalLengths, out long literalBits);
+            if (HuffmanCode.BuildLengths(distanceFrequencies, MaxCodeLength, distanceLengths, out long distanceBits) == 0)
+            {
+                // No match: a distance code all the same, of two codes, complete as every decoder takes it.
+                distanceLengths[0] = 1;
+                distanceLengths[1] = 1;
+            }
+
+            // The dynamic header: the code lengths, run-length coded with the code length code.
+            literalCount = 258 + literalLengths[257..].LastIndexOfAnyExcept((byte)0);
+            distanceCount = 1 + distanceLengths.LastIndexOfAnyExcept((byte)0);
+            Span<byte> allLengths = stackalloc byte[286 + 30];
+            literalLengths[..literalCount].CopyTo(allLengths);
+            distanceLengths[..distanceCount].CopyTo(allLengths[literalCount..]);
+            Span<int> codeLengthFrequencies = stackalloc int[CodeLengthSymbols];
+            tokenCount = RunLengths(allLengths[..(literalCount + distanceCount)], tokens, codeLengthFrequencies, out int tokenExtraBits);
+            HuffmanCode.BuildLengths(codeLengthFrequencies, 7, codeLengthLengths, out long tokenBits);
+            codeLengthCount = CodeLengthSymbols;
+            while (codeLengthCount > 4 && codeLengthLengths[order[codeLengthCount - 1]] == 0)
+            {
+                codeLengthCount--;
+            }
+
+            long headerBits = 5 + 5 + 4 + (3 * codeLengthCount) + tokenBits + tokenExtraBits;
+            dynamicBits = 3 + headerBits + extraBits + literalBits + distanceBits;
+        }
+
+        if (storedBits <= dynamicBits && storedBits <= fixedBits)
+        {
+            return WriteStored(ref o, data, length, final);
+        }
+
+        bool dynamic = dynamicBits < fixedBits;
+        long bits = dynamic ? dynamicBits : fixedBits;
+        if (o.End - o.Next < (o.Count + bits + 7) >> 3)
+        {
+            return false;
+        }
+
+        Put(ref o, (final ? 1u : 0u) | (dynamic ? 2u << 1 : 1u << 1), 3);
+        if (!dynamic)
+        {
+            WriteSymbols(ref o, FixedLiteralLengths, FixedLiteralCodes, FixedDistanceLengths, FixedDistanceCodes);
+            return true;
+        }
+
+        Span<ushort> codeLengthCodes = stackalloc ushort[CodeLengthSymbols];
+        HuffmanCode.BuildCodes(codeLengthLengths, codeLengthCodes);
+        Put(ref o, (uint)(literalCount - 257) | ((uint)(distanceCount - 1) << 5) | ((uint)(codeLengthCount - 4) << 10), 14);
+        for (int i = 0; i < codeLengthCount; i++)
+        {
+            Put(ref o, codeLengthLengths[order[i]], 3);
+        }
+
+        ReadOnlySpan<byte> tokenExtra = CodeLengthExtra;
+        for (int i = 0; i < tokenCount; i++)
+        {
+            int symbol = tokens[i] & 0x1F;
+            int extra = tokens[i] >> 5;
+            Put(ref o, codeLengthCodes[symbol] | ((uint)extra << codeLengthLengths[symbol]), codeLengthLengths[symbol] + tokenExtra[symbol]);
+        }
+
+        Span<ushort> literalCodes = stackalloc ushort[286];
+        Span<ushort> distanceCodes = stackalloc ushort[30];
+        HuffmanCode.BuildCodes(literalLengths, literalCodes);
+        HuffmanCode.BuildCodes(distanceLengths, distanceCodes);
+        WriteSymbols(ref o, literalLengths, literalCodes, distanceLengths, distanceCodes);
+        return true;
+    }
+
+    /// <summary>
+    /// The block's symbols, then its end, with the codes given: a literal's code, or a length's code and
+    /// extra bits then its distance's, each written at once below the bits already there.
+    /// </summary>
+    private void WriteSymbols(ref BitOutput o, ReadOnlySpan<byte> literalLengths, ReadOnlySpan<ushort> literalCodes, ReadOnlySpan<byte> distanceLengths, ReadOnlySpan<ushort> distanceCodes)
+    {
+        // Each length minus 3: its code, its extra bits above, and their count, for the block.
+        uint* lengthCodes = stackalloc uint[256];
+        for (int symbol = 0; symbol < 29; symbol++)
+        {
+            int codeLength = literalLengths[257 + symbol];
+            uint code = literalCodes[257 + symbol];
+            uint bitCount = (uint)(codeLength + LengthExtra[symbol]);
+            int first = LengthBase[symbol] - 3;
+            int last = symbol == 27 ? 254 : symbol == 28 ? 255 : LengthBase[symbol + 1] - 4;
+            for (int v = first; v <= last; v++)
+            {
+                lengthCodes[v] = ((code | ((uint)(v - first) << codeLength)) << 5) | bitCount;
+            }
+        }
+
+        uint* literal = stackalloc uint[256];
+        for (int v = 0; v < 256; v++)
+        {
+            literal[v] = ((uint)literalCodes[v] << 5) | literalLengths[v];
+        }
+
+        uint* distance = stackalloc uint[30];
+        for (int s = 0; s < 30; s++)
+        {
+            distance[s] = ((uint)distanceCodes[s] << 5) | distanceLengths[s];
+        }
+
+        uint* buffer = Pointer(_symbolBuffer);
+        int symbols = _symbols;
+        ulong bits = o.Bits;
+        int count = o.Count;
+        byte* next = o.Next;
+
+        // Eight bytes stored at a time while 16 bytes of room remain: a symbol takes 48 bits at most.
+        byte* fastEnd = o.End - 16;
+        for (int i = 0; i < symbols; i++)
+        {
+            uint s = buffer[i];
+            uint d = s >> 8;
+            uint v = s & 0xFF;
+            if (d == 0)
+            {
+                uint entry = literal[v];
+                bits |= (ulong)(entry >> 5) << count;
+                count += (int)(entry & 0x1F);
+            }
+            else
+            {
+                uint entry = lengthCodes[v];
+                bits |= (ulong)(entry >> 5) << count;
+                count += (int)(entry & 0x1F);
+
+                // The distance's symbol and extra bits, from the position of its highest bit.
+                uint dm = d - 1;
+                int symbol;
+                int extraCount;
+                if (dm < 4)
+                {
+                    symbol = (int)dm;
+                    extraCount = 0;
+                }
+                else
+                {
+                    int top = BitOperations.Log2(dm);
+                    extraCount = top - 1;
+                    symbol = (top << 1) + (int)((dm >> extraCount) & 1);
+                }
+
+                uint code = distance[symbol];
+                int codeLength = (int)(code & 0x1F);
+                ulong value = (code >> 5) | ((ulong)(dm & ((1u << extraCount) - 1)) << codeLength);
+                bits |= value << count;
+                count += codeLength + extraCount;
+            }
+
+            if (next <= fastEnd)
+            {
+                Unsafe.WriteUnaligned(next, bits);
+                next += count >> 3;
+                bits >>= count & 56;
+                count &= 7;
+            }
+            else
+            {
+                while (count >= 8)
+                {
+                    *next++ = (byte)bits;
+                    bits >>= 8;
+                    count -= 8;
+                }
+            }
+        }
+
+        o.Bits = bits;
+        o.Count = count;
+        o.Next = next;
+
+        // The end of the block.
+        Put(ref o, (uint)(literalCodes[256]), literalLengths[256]);
+    }
+
+    /// <summary>Writes <paramref name="count"/> bits, below 32, then the whole bytes they complete.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Put(ref BitOutput o, uint value, int count)
+    {
+        o.Bits |= (ulong)value << o.Count;
+        o.Count += count;
+        while (o.Count >= 8)
+        {
+            *o.Next++ = (byte)o.Bits;
+            o.Bits >>= 8;
+            o.Count -= 8;
+        }
+    }
+
+    /// <summary>
+    /// The <paramref name="length"/> bytes at <paramref name="data"/> as stored blocks of 65,535 bytes at
+    /// most, the last one final when <paramref name="final"/> is; one empty block for no bytes. False when
+    /// they do not fit.
+    /// </summary>
+    private static bool WriteStored(ref BitOutput o, byte* data, int length, bool final)
+    {
+        if (o.End - o.Next < (StoredBits(o.Count, length) + o.Count + 7) >> 3)
+        {
+            return false;
+        }
+
+        do
+        {
+            int chunk = Math.Min(length, MaxStored);
+            length -= chunk;
+            Put(ref o, final && length == 0 ? 1u : 0u, 3);
+            o.Align();
+            o.Next[0] = (byte)chunk;
+            o.Next[1] = (byte)(chunk >> 8);
+            o.Next[2] = (byte)~chunk;
+            o.Next[3] = (byte)(~chunk >> 8);
+            new ReadOnlySpan<byte>(data, chunk).CopyTo(new Span<byte>(o.Next + 4, chunk));
+            o.Next += 4 + chunk;
+            data += chunk;
+        }
+        while (length > 0);
+
+        return true;
+    }
+
+    /// <summary>The bits stored blocks of <paramref name="length"/> bytes take, after <paramref name="count"/> bits of a byte begun.</summary>
+    private static long StoredBits(int count, int length)
+    {
+        int chunks = Math.Max(1, (length + MaxStored - 1) / MaxStored);
+
+        // The first block's header, then the bits to the byte boundary; then LEN, NLEN and the bytes;
+        // each block after starts at a boundary: its header and its padding take a byte.
+        long first = 3 + ((8 - ((count + 3) & 7)) & 7);
+        return first + (8L * (chunks - 1)) + (32L * chunks) + (8L * length);
+    }
+
+    /// <summary>The extra bits that follow each code length symbol: 2 after 16, 3 after 17, 7 after 18.</summary>
+    private static ReadOnlySpan<byte> CodeLengthExtra => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7];
+
+    /// <summary>
+    /// The bits the fixed codes take for the frequencies (RFC 1951, 3.2.6): 8 bits for the literals 0 to
+    /// 143, 9 for 144 to 255, 7 for the end of the block and the lengths up to 279, 8 for the others; 5
+    /// for each distance.
+    /// </summary>
+    private static long FixedCost(ReadOnlySpan<int> literalFrequencies, ReadOnlySpan<int> distanceFrequencies) =>
+        (8L * Sum(literalFrequencies[..144])) + (9L * Sum(literalFrequencies[144..256])) + (7L * Sum(literalFrequencies[256..280]))
+        + (8L * Sum(literalFrequencies[280..])) + (5L * Sum(distanceFrequencies));
+
+    /// <summary>The sum of the frequencies, eight at a time: a block's are below 2^16 each, their sum below 2^31.</summary>
+    private static int Sum(ReadOnlySpan<int> values)
+    {
+        Vector256<int> sum = Vector256<int>.Zero;
+        int i = 0;
+        for (; i + Vector256<int>.Count <= values.Length; i += Vector256<int>.Count)
+        {
+            sum += Vector256.Create(values.Slice(i, Vector256<int>.Count));
+        }
+
+        int total = Vector256.Sum(sum);
+        for (; i < values.Length; i++)
+        {
+            total += values[i];
+        }
+
+        return total;
+    }
+
+    /// <summary>The extra bits of the lengths and distances, whatever the codes.</summary>
+    private static long ExtraBits(ReadOnlySpan<int> literalFrequencies, ReadOnlySpan<int> distanceFrequencies)
+    {
+        long bits = 0;
+        for (int i = 0; i < 29; i++)
+        {
+            bits += (long)literalFrequencies[257 + i] * LengthExtra[i];
+        }
+
+        for (int i = 0; i < 30; i++)
+        {
+            bits += (long)distanceFrequencies[i] * DistanceExtra[i];
+        }
+
+        return bits;
+    }
+
+    /// <summary>
+    /// The code lengths run-length coded as RFC 1951 (3.2.7) allows: runs of zeros as 17 (3 to 10) and 18
+    /// (11 to 138), a length repeated after itself as 16 (3 to 6 more). A token holds its symbol in its low
+    /// 5 bits and its extra value above; the frequencies of the symbols are counted, and the extra bits
+    /// of the tokens added up in <paramref name="extraBits"/>.
+    /// </summary>
+    private static int RunLengths(ReadOnlySpan<byte> lengths, Span<ushort> tokens, Span<int> frequencies, out int extraBits)
+    {
+        frequencies.Clear();
+        int count = 0;
+        int extra = 0;
+        for (int i = 0; i < lengths.Length;)
+        {
+            byte length = lengths[i];
+            int run = 1;
+            while (i + run < lengths.Length && lengths[i + run] == length)
+            {
+                run++;
+            }
+
+            i += run;
+            if (length == 0)
+            {
+                while (run >= 11)
+                {
+                    int n = Math.Min(run, 138);
+                    tokens[count++] = (ushort)(18 | ((n - 11) << 5));
+                    frequencies[18]++;
+                    extra += 7;
+                    run -= n;
+                }
+
+                if (run >= 3)
+                {
+                    tokens[count++] = (ushort)(17 | ((run - 3) << 5));
+                    frequencies[17]++;
+                    extra += 3;
+                    run = 0;
+                }
+            }
+            else
+            {
+                tokens[count++] = length;
+                frequencies[length]++;
+                run--;
+                while (run >= 3)
+                {
+                    int n = Math.Min(run, 6);
+                    tokens[count++] = (ushort)(16 | ((n - 3) << 5));
+                    frequencies[16]++;
+                    extra += 2;
+                    run -= n;
+                }
+            }
+
+            for (; run > 0; run--)
+            {
+                tokens[count++] = length;
+                frequencies[length]++;
+            }
+        }
+
+        extraBits = extra;
+        return count;
+    }
+
+    private static byte[] FixedLengths(int count, int length)
+    {
+        byte[] lengths = new byte[count];
+        if (length != 0)
+        {
+            lengths.AsSpan().Fill((byte)length);
+            return lengths;
+        }
+
+        lengths.AsSpan(0, 144).Fill(8);
+        lengths.AsSpan(144, 112).Fill(9);
+        lengths.AsSpan(256, 24).Fill(7);
+        lengths.AsSpan(280, 8).Fill(8);
+        return lengths;
+    }
+
+    private static ushort[] Codes(byte[] lengths)
+    {
+        ushort[] codes = new ushort[lengths.Length];
+        HuffmanCode.BuildCodes(lengths, codes);
+        return codes;
+    }
+
+    private static byte[] BuildLengthSymbols()
+    {
+        byte[] symbols = new byte[256];
+        for (int symbol = 0; symbol < 29; symbol++)
+        {
+            int first = LengthBase[symbol] - 3;
+            int last = symbol == 28 ? 255 : LengthBase[symbol + 1] - 4;
+            for (int v = first; v <= last; v++)
+            {
+                symbols[v] = (byte)symbol;
+            }
+        }
+
+        // 258 has a code of its own, 285, rather than 284's last extra value.
+        symbols[255] = 28;
+        return symbols;
+    }
+}

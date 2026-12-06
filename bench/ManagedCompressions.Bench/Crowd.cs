@@ -92,7 +92,7 @@ internal sealed class Crowd : IDisposable
                     for (int t = 0; t < threads; t++)
                     {
                         differs[c] |= !Harness.RoundTrips(first[0], set, scratch[t], bounds, written[t], decoded[t])
-                            || (c != 0 && !Harness.SameRecords(scratch[t], written[t], reference, sizes, bounds));
+                            || (c != 0 && Candidates.SameBytes(codec) && !Harness.SameRecords(scratch[t], written[t], reference, sizes, bounds));
                     }
                 }
 

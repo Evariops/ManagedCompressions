@@ -7,15 +7,21 @@ using Xunit;
 namespace ManagedCompressions.Zlib.Tests;
 
 /// <summary>
-/// What a zlib decoder did before, and what the memory it allocates without clearing held, have no bearing
-/// on what it does next. The decoders keep their tables, allocated uninitialized, and the stream decoder its
-/// history buffer. A stream decoded by a decoder after any history, or by one made on memory another array
-/// left dirty, must give the same statuses, counts and reasons as a new decoder on clean memory, and leave
-/// the same bytes in the whole destination, past the content too.
+/// What a zlib codec did before, and what the memory it allocates without clearing held, have no bearing
+/// on what it does next. The compressor keeps its hash tables, chains and symbol buffer from stream to
+/// stream; the decoders keep their tables, allocated uninitialized, and the stream decoder its history
+/// buffer. A stream compressed after any history, or by a compressor made on memory another array left
+/// dirty, must be the bytes a new one writes on clean memory, so the same size; a stream decoded so must
+/// give the same statuses, counts and reasons as a new decoder on clean memory, and leave the same bytes
+/// in the whole destination, past the content too.
 /// </summary>
 public sealed class IsolationTests
 {
     private static readonly ZlibFormat[] Formats = [ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip];
+
+    private static readonly string[] Kinds = ["text", "json", "mixed", "incompressible", "repeats", "zeros"];
+
+    public static TheoryData<int> Levels() => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
     /// <summary>
     /// <see cref="ZlibStreamDecoder"/>: each stream, valid or broken, handed over in pieces into rooms of
@@ -170,4 +176,102 @@ public sealed class IsolationTests
         GC.Collect();
         GC.WaitForPendingFinalizers();
     }
+
+    /// <summary>
+    /// <see cref="ZlibCompressor"/> kept from stream to stream: the probe after other content, and after
+    /// content that holds it twice, then the probe from a new compressor made on memory dirtied with one
+    /// byte, then with another.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Levels))]
+    public void A_stream_is_the_same_whatever_the_compressor_compressed_before(int level)
+    {
+        foreach (ZlibFormat format in Formats)
+        {
+            var reused = new ZlibCompressor(level, format);
+            int seed = (level * 10) + (int)format;
+            foreach (int size in (int[])[1, 100, 5000, 70_000])
+            {
+                foreach (string kind in Kinds)
+                {
+                    byte[] probe = DataKinds.Generate(kind, size, seed++);
+                    byte[] expected = Compress(new ZlibCompressor(level, format), probe, format);
+                    string name = $"{format} l{level}, {kind} of {size} bytes";
+
+                    Compress(reused, DataKinds.Generate(Kinds[seed % Kinds.Length], 100_000, seed++), format);
+                    AssertSame(expected, Compress(reused, probe, format), name + ", after other content");
+
+                    Compress(reused, [.. probe, .. DataKinds.Generate("text", 3000, seed++), .. probe], format);
+                    AssertSame(expected, Compress(reused, probe, format), name + ", after content that holds it twice");
+                }
+            }
+
+            byte[] mixed = DataKinds.Generate("mixed", 300_000, seed);
+            byte[] clean = Compress(new ZlibCompressor(level, format), mixed, format);
+            foreach (byte fill in (byte[])[0x11, 0xEE])
+            {
+                DirtyPinnedHeap(fill);
+                AssertSame(clean, Compress(new ZlibCompressor(level, format), mixed, format), $"{format} l{level}, a new compressor on memory dirtied with {fill:X2}");
+            }
+        }
+    }
+
+
+    /// <summary>
+    /// The stream a compressor writes into a destination that held zeros, ones or random
+    /// bytes, as a rented buffer may: the same bytes.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(6)]
+    [InlineData(9)]
+    public void A_stream_is_the_same_whatever_its_destination_held(int level)
+    {
+        int seed = level;
+        foreach (ZlibFormat format in Formats)
+        {
+            foreach (int size in (int[])[1, 100, 5000, 70_000])
+            {
+                foreach (string kind in Kinds)
+                {
+                    byte[] source = DataKinds.Generate(kind, size, seed++);
+                    byte[]? first = null;
+                    foreach (int fill in (int[])[0x00, 0xFF, -1])
+                    {
+                        byte[] destination = Dirty(ZlibCompressor.GetMaxCompressedLength(source.Length, format), fill, seed);
+                        Assert.True(new ZlibCompressor(level, format).TryCompress(source, destination, out int written));
+                        byte[] stream = destination.AsSpan(0, written).ToArray();
+                        first ??= stream;
+                        AssertSame(first, stream, $"{format} l{level}, {kind} of {size} bytes, into a destination of {fill:X}");
+                    }
+                }
+            }
+        }
+    }
+
+
+    private static byte[] Compress(ZlibCompressor compressor, byte[] source, ZlibFormat format)
+    {
+        byte[] destination = new byte[ZlibCompressor.GetMaxCompressedLength(source.Length, format)];
+        Assert.True(compressor.TryCompress(source, destination, out int written));
+        return destination.AsSpan(0, written).ToArray();
+    }
+
+    private static byte[] Dirty(int length, int fill, int seed)
+    {
+        byte[] destination = new byte[length];
+        if (fill < 0)
+        {
+            new Random(seed).NextBytes(destination);
+        }
+        else
+        {
+            destination.AsSpan().Fill((byte)fill);
+        }
+
+        return destination;
+    }
+
+    private static void AssertSame(byte[] expected, byte[] actual, string name) =>
+        Assert.True(expected.AsSpan().SequenceEqual(actual), $"{name}: {actual.Length} bytes, a new codec's {expected.Length}");
 }

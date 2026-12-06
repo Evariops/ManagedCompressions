@@ -46,6 +46,7 @@ internal static class Targets
         new("lzma-raw-decompress", "[flags][seed][lc lp pb][dictionary][data]", LzmaRawTargets.Decompress, LzmaRawTargets.DecompressSeeds),
         new("lzma-raw-compress", "[format and preset][end and action][seed][content]", LzmaRawTargets.Compress, LzmaRawTargets.CompressSeeds),
         new("zlib-decompress", "[flags][stream]", ZlibTargets.Decompress, ZlibTargets.DecompressSeeds),
+        new("zlib-compress", "[level and format][window and memory][flags][content]", ZlibTargets.Compress, ZlibTargets.CompressSeeds),
         new("zlib-stream-decompress", "[flags][seed][stream]", ZlibStreamTargets.Decompress, ZlibStreamTargets.DecompressSeeds),
         new("isolation-decompress", "[codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Decompress, IsolationTargets.DecompressSeeds),
         new("isolation-compress", "[level][codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Compress, IsolationTargets.CompressSeeds),

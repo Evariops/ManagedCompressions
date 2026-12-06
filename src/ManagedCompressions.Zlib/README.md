@@ -5,13 +5,16 @@ and gzip ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for .NET, in fully
 
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor in a 64-bit process, and it is compatible with trimming and Native AOT.
+- Its compressor writes streams of its own, which zlib, zlib-ng and .NET read back, at every level from 0
+  to 9, every strategy, window and memory level: from level 2 on as dense as zlib-ng's within 0.2 %, and
+  denser by a fifth at level 1.
 - Its decompressor accepts and refuses the streams zlib-ng's `inflate` does, the zlib .NET 10 and .NET 11
   ship, and reports why it refuses one with zlib-ng's own reason.
 - It decodes 1.0 to 1.2 times as fast as zlib-ng on large streams, and 1.25 to 1.6 times on small ones
   ([Speed](#speed)).
 - Its stream decoder takes a stream in pieces of any size, into destinations of any size, with the same
   content and verdict as the whole stream.
-- A warm decompressor or stream decoder allocates nothing.
+- A warm compressor, decompressor or stream decoder allocates nothing.
 
 ManagedCompressions.Zlib is an implementation of its own, written from the RFCs. zlib-ng is its oracle:
 the tests and the fuzzing call the library .NET ships and compare its verdicts, never its code. It is
@@ -31,6 +34,44 @@ From source, reference `src/ManagedCompressions.Zlib/ManagedCompressions.Zlib.cs
 
 One set of types serves the three formats, which `ZlibFormat` names: `Deflate` (raw DEFLATE, as
 `DeflateStream`), `Zlib` (as `ZLibStream`) and `Gzip` (as `GZipStream`).
+
+### Compression
+
+```csharp
+using System.Buffers;
+using ManagedCompressions.Zlib;
+
+var compressor = new ZlibCompressor(level: 6, ZlibFormat.Gzip);   // reuse it: it keeps its tables and buffers
+
+byte[] stream = new byte[ZlibCompressor.GetMaxCompressedLength(content.Length, ZlibFormat.Gzip)];
+OperationStatus status = compressor.Compress(content, stream, out int consumed, out int written);
+```
+
+`Compress` compresses the whole source into one stream per call. It returns `Done`, or
+`DestinationTooSmall` when the stream does not fit, with nothing counted as consumed or written; a
+destination of `GetMaxCompressedLength` bytes rules that out. `TryCompress(source, destination, out
+written)` is the same call, false when the stream does not fit.
+
+| Parameter | Range | Default |
+|:--|:--|:--|
+| `level` | 0 (stored) to 9 (densest) | 6, zlib's and .NET's |
+| `windowLog` | 8 (256 bytes) to 15 (32 KiB): a zlib header records it, and no match reaches farther | 15 |
+| `strategy` | `Default`, `Filtered` (matches of 5 bytes or fewer written as literals), `HuffmanOnly`, `RunLengthEncoding` (matches at a distance of 1 only), `Fixed` (the fixed codes for every block not stored) | `Default` |
+| `ZlibCompressionOptions.MemoryLevel` | 1 to 9: a hash table of 2^(level+7) entries, 64 Ki at most | 8 |
+
+The streams are the compressor's own, not zlib-ng's bytes. What it guarantees is that zlib, zlib-ng and
+.NET read them back: the tests decode every stream they write with zlib-ng, with .NET's `DeflateStream`,
+`ZLibStream` and `GZipStream` and with `ZlibDecompressor`, and check that its codes are all complete and
+that no match reaches past the window. A gzip header holds no name and no time, and the operating system
+255 (unknown), so that the bytes do not depend on the machine: a compressor writes the same stream for the
+same content and parameters, whatever it compressed before.
+
+Levels 1 to 3 take the longest match they find at once, level 1 from a single candidate; levels 4 to 9
+wait a byte for a longer one, as RFC 1951 describes, looking further down the hash chains as the level
+grows; from level 6 on, they also take matches of three bytes, from a table of the last place of each
+three bytes, when they are near enough for their distance to cost less than three literals. Each block of 16,384 symbols is written in the shortest of DEFLATE's three forms, to the bit.
+
+A compressor is not thread-safe: use one per thread.
 
 ### Decompression
 
@@ -97,8 +138,13 @@ with zlib-ng's reason. A call that needs more input or room takes or writes some
 source or its destination is empty; a stream's end, trailer included, needs no room. A decoder holds
 96 KiB.
 
-## How it decodes
+## How it works
 
+- **The compressor.** Hash chains over four bytes, each link the distance to the position before, in
+  two bytes; the positions in the tables are shifted from stream to stream by more than the window, so
+  that what an earlier stream left is always too far back to be taken and nothing is cleared between
+  streams. The code lengths of a block come from Moffat and Katajainen's in-place calculation of a
+  minimum-redundancy code (1995), limited to 15 bits as the JPEG standard's annex K.3 limits its codes.
 - **Tables.** A prefix code decodes through a table indexed by the next 10 bits of the stream (8 for
   distances), and for the longer codes, subtables indexed by the bits after them. The table of a dynamic
   block is filled only as far as its longest code needs, then copied onto itself: a block of a few
@@ -120,6 +166,26 @@ source or its destination is empty; a stream's end, trailer included, needs no r
   double.
 
 ## Speed
+
+### Compression
+
+AMD Ryzen 9 7950X (x64), .NET 11.0.0, Windows 11; one thread; `bench/ManagedCompressions.Bench`, its
+results in [`bench/results/x64/zlib-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/zlib-levels.md).
+A `ZlibCompressor` kept from record to record against zlib-ng, the zlib .NET ships, each stream set up
+and ended in its call as .NET 11's `TryCompress` does. × is the managed speed over zlib-ng's; the sizes
+are the ratios, zlib-ng's first.
+
+| Content | Level 1 | Level 2 | Level 4 | Level 6 | Level 9 |
+|:--|--:|--:|--:|--:|--:|
+| silesia.tar, one stream | 0.84× (2.252 → 2.658) | 0.94× (2.815 → 2.854) | 1.06× (3.014 → 3.017) | 1.08× (3.075 → 3.082) | 1.00× (3.136 → 3.131) |
+| silesia.tar in streams of 64 KiB | 0.80× (2.202 → 2.604) | 0.96× (2.740 → 2.772) | 1.03× (2.902 → 2.910) | 1.01× (2.953 → 2.970) | 1.08× (3.008 → 3.006) |
+| GitHub's JSON records | 0.70× (2.488 → 3.022) | 1.54× (3.097 → 3.125) | 1.67× (3.131 → 3.135) | 1.59× (3.154 → 3.154) | 1.75× (3.179 → 3.179) |
+
+From level 2 on, the streams are as small as zlib-ng's within 0.2 %, at its speed or faster: much faster
+on records of a few kilobytes, which zlib-ng sets up its tables for each time. Level 1 searches more than
+zlib-ng's, which writes the fixed codes only: 18 to 21 % smaller, 16 to 30 % slower.
+
+### Decompression
 
 AMD Ryzen 9 7950X (x64), .NET 11.0.0, Windows 11; one thread. Streams written by zlib-ng at the level
 given, in the zlib format, decoded by `ZlibDecompressor.TryDecompress` kept from stream to stream, and by
