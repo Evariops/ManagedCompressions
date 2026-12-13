@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.IO;
 using System.IO.Compression;
 using System.Threading;
@@ -200,6 +201,145 @@ public sealed class CompressionStreamTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => write.AsTask());
     }
 
+    /// <summary>
+    /// Streams one after the other, of other content first, then of the probe: the encoder a stream takes
+    /// from the pool writes what a new encoder writes, and that is libbrotli's stream; the decoder reads
+    /// the probe back. The other content is also given up half-read, refused, or written through an
+    /// underlying stream that failed once, so that the codecs go back to the pool in the middle of a
+    /// stream. Quality 9 holds more than the pool keeps, so its encoder lets go of its tables and builds
+    /// them again.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 22, BrotliMode.Generic, 3)]
+    [InlineData(1, 22, BrotliMode.Generic, 4)]
+    [InlineData(2, 18, BrotliMode.Generic, 5)]
+    [InlineData(4, 22, BrotliMode.Generic, 6)]
+    [InlineData(5, 22, BrotliMode.Text, 7)]
+    [InlineData(9, 22, BrotliMode.Generic, 8)]
+    [InlineData(11, 20, BrotliMode.Font, 9)]
+    public void PooledCodecsWriteAndReadAsNewOnes(int quality, int window, BrotliMode mode, int seed)
+    {
+        var random = new Random(seed);
+        int size = quality >= 10 ? 60_000 : 300_000;
+        byte[] probe = DataKinds.Generate("mixed", size, seed);
+        byte[] expected = EncodeWhole(new BrotliStreamEncoder(quality, window, mode), probe);
+        if (mode == BrotliMode.Generic)
+        {
+            Assert.Equal(EncodeWholeNatively(probe, quality, window), expected);
+        }
+
+        for (int round = 0; round < 6; round++)
+        {
+            byte[] other = DataKinds.Generate(DataKinds.All[random.Next(DataKinds.All.Length)], random.Next(1, size * 2), random.Next());
+            if (round % 3 == 1)
+            {
+                var failing = new FailsOnce();
+                var writer = new BrotliCompressionStream(failing, quality, window, mode, leaveOpen: true);
+                try
+                {
+                    writer.Write(other);
+                    writer.Dispose();
+                }
+                catch (IOException)
+                {
+                    writer.Dispose();
+                }
+            }
+            else
+            {
+                using var writer = new BrotliCompressionStream(new MemoryStream(), quality, window, mode);
+                writer.Write(other, 0, other.Length / 2);
+                writer.Flush();
+                writer.Write(other, other.Length / 2, other.Length - (other.Length / 2));
+            }
+
+            var written = new MemoryStream();
+            using (var writer = new BrotliCompressionStream(written, quality, window, mode, leaveOpen: true))
+            {
+                writer.Write(probe);
+            }
+
+            Assert.True(expected.AsSpan().SequenceEqual(written.ToArray()), $"round {round}: a pooled encoder writes otherwise");
+
+            byte[] otherStream = NativeBrotli.Compress(other, 5, 22);
+            switch (round % 3)
+            {
+                case 0:
+                    Assert.Equal(other, ReadAll(new BrotliCompressionStream(new MemoryStream(otherStream), CompressionMode.Decompress), random));
+                    break;
+                case 1:
+                    using (var reader = new BrotliCompressionStream(new MemoryStream(otherStream), CompressionMode.Decompress))
+                    {
+                        reader.ReadAtLeast(new byte[other.Length / 2], other.Length / 2);
+                    }
+
+                    break;
+                default:
+                    using (var reader = new BrotliCompressionStream(new MemoryStream(otherStream[..(otherStream.Length / 2)]), CompressionMode.Decompress))
+                    {
+                        Assert.Throws<InvalidDataException>(() => reader.CopyTo(Stream.Null));
+                    }
+
+                    break;
+            }
+
+            Assert.True(probe.AsSpan().SequenceEqual(ReadAll(new BrotliCompressionStream(new MemoryStream(expected), CompressionMode.Decompress), random)), $"round {round}: a pooled decoder reads otherwise");
+        }
+    }
+
+    /// <summary>What a stream writes for one write of <paramref name="data"/>, through <paramref name="encoder"/>.</summary>
+    private static byte[] EncodeWhole(BrotliStreamEncoder encoder, byte[] data)
+    {
+        var result = new MemoryStream();
+        byte[] output = new byte[1 << 16];
+        ReadOnlySpan<byte> rest = data;
+        OperationStatus status;
+        do
+        {
+            status = encoder.Compress(rest, output, out int consumed, out int written, isFinalBlock: false);
+            rest = rest[consumed..];
+            result.Write(output, 0, written);
+        }
+        while (status == OperationStatus.DestinationTooSmall);
+
+        do
+        {
+            status = encoder.Compress(default, output, out _, out int written, isFinalBlock: true);
+            result.Write(output, 0, written);
+        }
+        while (status == OperationStatus.DestinationTooSmall);
+
+        Assert.Equal(OperationStatus.Done, status);
+        return result.ToArray();
+    }
+
+    /// <summary><see cref="EncodeWhole"/> through libbrotli, as .NET's <see cref="System.IO.Compression.BrotliEncoder"/> drives it.</summary>
+    private static byte[] EncodeWholeNatively(byte[] data, int quality, int window)
+    {
+        using var encoder = new System.IO.Compression.BrotliEncoder(quality, window);
+        var result = new MemoryStream();
+        byte[] output = new byte[1 << 16];
+        ReadOnlySpan<byte> rest = data;
+        OperationStatus status;
+        do
+        {
+            status = encoder.Compress(rest, output, out int consumed, out int written, isFinalBlock: false);
+            rest = rest[consumed..];
+            result.Write(output, 0, written);
+        }
+        while (status == OperationStatus.DestinationTooSmall);
+
+        do
+        {
+            status = encoder.Compress(default, output, out _, out int written, isFinalBlock: true);
+            result.Write(output, 0, written);
+        }
+        while (status == OperationStatus.DestinationTooSmall);
+
+        Assert.Equal(OperationStatus.Done, status);
+        return result.ToArray();
+    }
+
     private static byte[] ReadAll(Stream stream, Random random)
     {
         using (stream)
@@ -213,6 +353,23 @@ public sealed class CompressionStreamTests
             }
 
             return content.ToArray();
+        }
+    }
+
+    /// <summary>A stream whose first write fails, as a connection that drops and comes back.</summary>
+    private sealed class FailsOnce : MemoryStream
+    {
+        private bool _failed;
+
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (!_failed)
+            {
+                _failed = true;
+                throw new IOException("the first write fails");
+            }
+
+            base.Write(buffer, offset, count);
         }
     }
 

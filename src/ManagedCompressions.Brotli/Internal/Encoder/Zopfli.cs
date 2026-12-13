@@ -111,6 +111,11 @@ internal sealed unsafe class Zopfli
     private readonly PinnedBuffer<uint> _arena = new();
     private readonly PinnedBuffer<PosData> _queue = new();
 
+    /// <summary>The bytes the parser's buffers hold.</summary>
+    public long RetainedBytes =>
+        _nodes.Bytes + _matches.Bytes + _numMatches.Bytes + _literalCosts.Bytes + _costDist.Bytes + _costCmd.Bytes
+        + _literalHistograms.Bytes + _arena.Bytes + _queue.Bytes;
+
     private int _quality;
     private int _lgwin;
     private DistanceParams _dist;

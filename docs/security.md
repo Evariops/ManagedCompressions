@@ -119,8 +119,8 @@ the same content and the same verdict, and an encoder writes the same bytes, so 
 holds for:
 
 - codecs you keep yourself;
-- the codecs the streams (`ZstdStream`, `Lz4Stream`, `XzStream`, `ZlibCompressionStream`, `LzmaStream`)
-  take from the pool all streams of the process share;
+- the codecs the streams (`ZstdStream`, `BrotliCompressionStream`, `Lz4Stream`, `XzStream`,
+  `ZlibCompressionStream`, `LzmaStream`) take from the pool all streams of the process share;
 - the workers of the parallel codecs;
 - the compressor `Lz4Block.Compress` keeps for each thread.
 

@@ -29,6 +29,9 @@ internal sealed unsafe class PinnedBuffer<T>
         return (T*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_array));
     }
 
+    /// <summary>The bytes the buffer holds.</summary>
+    public long Bytes => (long)_array.Length * sizeof(T);
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private void Grow(nuint count) =>
         _array = GC.AllocateUninitializedArray<T>(checked((int)Math.Max(count, (nuint)_array.Length * 2)), pinned: true);
@@ -44,6 +47,9 @@ internal sealed unsafe class BlockSplit
     public nuint NumBlocks;
     public byte* Types;
     public uint* Lengths;
+
+    /// <summary>The bytes the split's buffers hold.</summary>
+    public long RetainedBytes => _types.Bytes + _lengths.Bytes;
 
     /// <summary>brotli's <c>BrotliInitBlockSplit</c>.</summary>
     public void Init()
@@ -76,6 +82,11 @@ internal sealed unsafe class MetaBlockSplit
     public readonly BlockSplit LiteralSplit = new();
     public readonly BlockSplit CommandSplit = new();
     public readonly BlockSplit DistanceSplit = new();
+
+    /// <summary>The bytes the split's buffers hold.</summary>
+    public long RetainedBytes =>
+        _literalContextMap.Bytes + _distanceContextMap.Bytes + _literalHistograms.Bytes + _commandHistograms.Bytes
+        + _distanceHistograms.Bytes + LiteralSplit.RetainedBytes + CommandSplit.RetainedBytes + DistanceSplit.RetainedBytes;
     public uint* LiteralContextMap;
     public nuint LiteralContextMapSize;
     public uint* DistanceContextMap;
@@ -495,6 +506,11 @@ internal sealed unsafe class GreedyMetaBlockBuilder
     private readonly PinnedBuffer<byte> _goodForRle = new();
     /// <summary>The numbers of histograms the splitters update: pinned, as the splitters hold pointers to them.</summary>
     private readonly PinnedBuffer<nuint> _histogramsSizes = new();
+
+    /// <summary>The bytes the builder's buffers hold.</summary>
+    public long RetainedBytes =>
+        _literalCombined.Bytes + _commandCombined.Bytes + _distanceCombined.Bytes + _lastEntropy.Bytes + _goodForRle.Bytes
+        + _histogramsSizes.Bytes;
 
     /// <summary>brotli's <c>BrotliBuildMetaBlockGreedy</c>.</summary>
     public void Build(byte* ringBuffer, nuint pos, nuint mask, byte prevByte, byte prevByte2, byte* literalContextLut, nuint numContexts, uint* staticContextMap, Command* commands, nuint numCommands, MetaBlockSplit mb)

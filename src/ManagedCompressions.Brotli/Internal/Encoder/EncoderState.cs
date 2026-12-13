@@ -65,6 +65,12 @@ internal sealed unsafe partial class EncoderState
     private Zopfli? _zopfli;
     private HqMetaBlockBuilder? _hqBuilder;
 
+    /// <summary>The bytes the state's tables and buffers hold.</summary>
+    public long RetainedBytes =>
+        _ringBuffer.RetainedBytes + _hasherMemory.RetainedBytes + _storage.Bytes + _caches.Bytes + _contextArena.Bytes
+        + _mb.RetainedBytes + _greedy.RetainedBytes + _metaBlockStorage.RetainedBytes + ((long)_commandsArray.Length * sizeof(Command))
+        + (_zopfli?.RetainedBytes ?? 0) + (_hqBuilder?.RetainedBytes ?? 0);
+
     /// <summary>The window, from the parameters: brotli's <c>params.lgwin</c>.</summary>
     public int WindowLog => _lgwin;
 

@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Brotli;
 
@@ -20,6 +21,16 @@ namespace ManagedCompressions.Brotli;
 /// an invalid or truncated stream; an underlying stream that holds nothing at all reads as empty, as with
 /// <see cref="BrotliStream"/>. Nothing is written to the underlying stream when the encoder has nothing to
 /// write.
+/// </para>
+/// <para>
+/// The stream takes its encoder or decoder from a pool the library keeps, and puts it back, reset, once
+/// disposed of cleanly: a stream per request or per file reuses the tables and buffers of the streams
+/// before it rather than allocate its own: some 10 MiB for an encoder at the default quality. A reused
+/// codec writes and reads the same bytes as a new one. The pool keeps a few codecs per quality, window
+/// and mode, and lets go of those no stream took between two gen 2 collections. It keeps at most 24 MiB
+/// of an encoder: one that holds more, after a few megabytes of content at the default quality and
+/// window or from the start at quality 9, lets go of its tables, which its next stream builds again. The
+/// buffer between the codec and the underlying stream is rented from the shared array pool.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
@@ -68,7 +79,7 @@ public sealed class BrotliCompressionStream : Stream
                     throw new ArgumentException("the stream is not writable", nameof(stream));
                 }
 
-                _encoder = new BrotliStreamEncoder();
+                _encoder = RentEncoder(new EncoderKey(BrotliCompressor.DefaultQuality, BrotliCompressor.DefaultWindowLog, BrotliMode.Generic));
                 break;
             case CompressionMode.Decompress:
                 if (!stream.CanRead)
@@ -76,7 +87,7 @@ public sealed class BrotliCompressionStream : Stream
                     throw new ArgumentException("the stream is not readable", nameof(stream));
                 }
 
-                _decoder = new BrotliStreamDecoder();
+                _decoder = CodecPool<DecoderKey, BrotliStreamDecoder>.Rent(default) ?? new BrotliStreamDecoder();
                 break;
             default:
                 throw new ArgumentOutOfRangeException(nameof(mode), mode, "not a compression mode");
@@ -109,7 +120,7 @@ public sealed class BrotliCompressionStream : Stream
 
         BaseStream = stream;
         _leaveOpen = leaveOpen;
-        _encoder = new BrotliStreamEncoder(quality, windowLog, mode);
+        _encoder = RentEncoder(new EncoderKey(quality, windowLog, mode));
     }
 
     /// <summary>The underlying stream.</summary>
@@ -166,7 +177,7 @@ public sealed class BrotliCompressionStream : Stream
         Begin();
         try
         {
-            byte[] input = _buffer ??= new byte[BufferSize];
+            byte[] input = RentBuffer();
             while (true)
             {
                 if (TryDecode(decoder, buffer, out int written))
@@ -174,7 +185,7 @@ public sealed class BrotliCompressionStream : Stream
                     return written;
                 }
 
-                int read = BaseStream.Read(input, 0, input.Length);
+                int read = BaseStream.Read(input, 0, BufferSize);
                 NoteRead(read);
             }
         }
@@ -200,10 +211,10 @@ public sealed class BrotliCompressionStream : Stream
             return 0;
         }
 
-        byte[] input = _buffer ??= new byte[BufferSize];
         Begin();
         try
         {
+            byte[] input = RentBuffer();
             while (true)
             {
                 if (TryDecode(decoder, buffer.Span, out int written))
@@ -211,7 +222,7 @@ public sealed class BrotliCompressionStream : Stream
                     return written;
                 }
 
-                int read = await BaseStream.ReadAsync(input.AsMemory(), cancellationToken).ConfigureAwait(false);
+                int read = await BaseStream.ReadAsync(input.AsMemory(0, BufferSize), cancellationToken).ConfigureAwait(false);
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 NoteRead(read);
             }
@@ -274,11 +285,11 @@ public sealed class BrotliCompressionStream : Stream
         Begin();
         try
         {
-            byte[] output = _buffer ??= new byte[BufferSize];
+            byte[] output = RentBuffer();
             OperationStatus status;
             do
             {
-                status = encoder.Compress(buffer, output, out int consumed, out int written, isFinalBlock: false);
+                status = encoder.Compress(buffer, output.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
                 ThrowIfInvalid(status);
                 buffer = buffer[consumed..];
                 if (written > 0)
@@ -305,14 +316,14 @@ public sealed class BrotliCompressionStream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         BrotliStreamEncoder encoder = EncoderOrThrow();
-        byte[] output = _buffer ??= new byte[BufferSize];
         Begin();
         try
         {
+            byte[] output = RentBuffer();
             OperationStatus status;
             do
             {
-                status = encoder.Compress(buffer.Span, output, out int consumed, out int written, isFinalBlock: false);
+                status = encoder.Compress(buffer.Span, output.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
                 ThrowIfInvalid(status);
                 buffer = buffer[consumed..];
                 if (written > 0)
@@ -339,11 +350,11 @@ public sealed class BrotliCompressionStream : Stream
         {
             if (_encoder is not null)
             {
-                byte[] output = _buffer ??= new byte[BufferSize];
+                byte[] output = RentBuffer();
                 OperationStatus status;
                 do
                 {
-                    status = _encoder.Flush(output, out int written);
+                    status = _encoder.Flush(output.AsSpan(0, BufferSize), out int written);
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
@@ -368,14 +379,14 @@ public sealed class BrotliCompressionStream : Stream
         EnsureNoOperation();
         if (_encoder is not null)
         {
-            byte[] output = _buffer ??= new byte[BufferSize];
             Begin();
             try
             {
+                byte[] output = RentBuffer();
                 OperationStatus status;
                 do
                 {
-                    status = _encoder.Flush(output, out int written);
+                    status = _encoder.Flush(output.AsSpan(0, BufferSize), out int written);
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
@@ -394,27 +405,31 @@ public sealed class BrotliCompressionStream : Stream
         }
     }
 
-    /// <summary>Ends the Brotli stream when compressing, then disposes of the underlying stream unless it is left open.</summary>
+    /// <summary>
+    /// Ends the Brotli stream when compressing, puts the codec back in the pool, then disposes of the
+    /// underlying stream unless it is left open.
+    /// </summary>
     /// <remarks>
     /// Disposed of while a read or a write runs, asynchronously or on another thread, the stream does not
     /// end the Brotli stream, whose bytes would go through the codec and the buffer that operation still
-    /// uses, nor give the decoder's buffers back to their pool: they go to the garbage collector. An
-    /// asynchronous operation then fails with an
-    /// <see cref="ObjectDisposedException"/> once the underlying stream completes it.
+    /// uses, nor give that codec and buffer back to their pools, where another stream would take them:
+    /// they go to the garbage collector. An asynchronous operation then fails with an
+    /// <see cref="ObjectDisposedException"/> once the underlying stream completes it. An encoder whose
+    /// stream could not be ended does not go back to the pool either.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
         bool holds = TryBeginDisposal();
-        bool pending = !holds;
+        bool ended = false;
         try
         {
-            if (disposing && !_disposed && !pending && _encoder is not null)
+            if (disposing && !_disposed && holds && _encoder is not null)
             {
-                byte[] output = _buffer ??= new byte[BufferSize];
+                byte[] output = RentBuffer();
                 OperationStatus status;
                 do
                 {
-                    status = _encoder.Compress(default, output, out _, out int written, isFinalBlock: true);
+                    status = _encoder.Compress(default, output.AsSpan(0, BufferSize), out _, out int written, isFinalBlock: true);
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
@@ -423,15 +438,17 @@ public sealed class BrotliCompressionStream : Stream
                 }
                 while (status == OperationStatus.DestinationTooSmall);
             }
+
+            ended = true;
         }
         finally
         {
             if (disposing && !_disposed)
             {
                 _disposed = true;
-                if (!pending)
+                if (holds)
                 {
-                    _decoder?.Dispose();
+                    Release(ended);
                 }
 
                 if (!_leaveOpen)
@@ -453,16 +470,16 @@ public sealed class BrotliCompressionStream : Stream
     public override async ValueTask DisposeAsync()
     {
         bool holds = TryBeginDisposal();
-        bool pending = !holds;
+        bool ended = false;
         try
         {
-            if (!_disposed && !pending && _encoder is not null)
+            if (!_disposed && holds && _encoder is not null)
             {
-                byte[] output = _buffer ??= new byte[BufferSize];
+                byte[] output = RentBuffer();
                 OperationStatus status;
                 do
                 {
-                    status = _encoder.Compress(default, output, out _, out int written, isFinalBlock: true);
+                    status = _encoder.Compress(default, output.AsSpan(0, BufferSize), out _, out int written, isFinalBlock: true);
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
@@ -471,15 +488,17 @@ public sealed class BrotliCompressionStream : Stream
                 }
                 while (status == OperationStatus.DestinationTooSmall);
             }
+
+            ended = true;
         }
         finally
         {
             if (!_disposed)
             {
                 _disposed = true;
-                if (!pending)
+                if (holds)
                 {
-                    _decoder?.Dispose();
+                    Release(ended);
                 }
 
                 if (!_leaveOpen)
@@ -495,6 +514,47 @@ public sealed class BrotliCompressionStream : Stream
 
             // Stream's own, which suppresses finalization; the stream, disposed of, does nothing more.
             await base.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The settings of the encoders the pool keeps for streams.</summary>
+    private readonly record struct EncoderKey(int Quality, int WindowLog, BrotliMode Mode);
+
+    /// <summary>The decoders the pool keeps, which have no settings.</summary>
+    private readonly record struct DecoderKey;
+
+    /// <summary>An encoder of these settings from the pool, or a new one, which checks them.</summary>
+    private static BrotliStreamEncoder RentEncoder(EncoderKey key) =>
+        CodecPool<EncoderKey, BrotliStreamEncoder>.Rent(key) ?? new BrotliStreamEncoder(key.Quality, key.WindowLog, key.Mode);
+
+    /// <summary>The buffer between the codec and the underlying stream, rented when an operation first needs it.</summary>
+    private byte[] RentBuffer() => _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+
+    /// <summary>
+    /// The buffer back to the shared array pool, and the codec back to <see cref="CodecPool{TKey, TCodec}"/>
+    /// when the stream <paramref name="ended"/> cleanly. Called by the disposal that holds the stream only:
+    /// no operation runs with them any more.
+    /// </summary>
+    private void Release(bool ended)
+    {
+        if (_buffer is { } buffer)
+        {
+            _buffer = null;
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+
+        if (!ended)
+        {
+            return;
+        }
+
+        if (_encoder is not null)
+        {
+            CodecPool<EncoderKey, BrotliStreamEncoder>.Return(new EncoderKey(_encoder.Quality, _encoder.WindowLog, _encoder.Mode), _encoder);
+        }
+        else if (_decoder is not null)
+        {
+            CodecPool<DecoderKey, BrotliStreamDecoder>.Return(default, _decoder);
         }
     }
 

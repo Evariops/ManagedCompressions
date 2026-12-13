@@ -16,6 +16,10 @@ internal sealed unsafe class FastEncoder
     private int[] _hashTableArray = [];
     private int _quality;
 
+    /// <summary>The bytes the state's arena, hash table and storage hold.</summary>
+    public long RetainedBytes =>
+        _storage.Bytes + (_onePass?.RetainedBytes ?? 0) + (_twoPass?.RetainedBytes ?? 0) + (4L * _hashTableArray.Length);
+
     /// <summary>A new stream at quality 0 or 1: brotli's <c>EnsureInitialized</c>, for the fast qualities.</summary>
     public void Reset(int quality)
     {

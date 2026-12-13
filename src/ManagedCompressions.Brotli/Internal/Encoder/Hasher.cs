@@ -207,6 +207,9 @@ internal sealed unsafe class HasherMemory
 {
     private readonly byte[][] _arrays = [[], [], [], []];
 
+    /// <summary>The bytes the hasher's arrays hold.</summary>
+    public long RetainedBytes => (long)_arrays[0].Length + _arrays[1].Length + _arrays[2].Length + _arrays[3].Length;
+
     /// <summary>The array <paramref name="index"/>, of at least <paramref name="size"/> bytes, aligned to 8.</summary>
     public byte* Get(int index, nuint size)
     {

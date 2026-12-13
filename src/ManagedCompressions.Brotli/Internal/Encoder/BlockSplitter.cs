@@ -46,6 +46,12 @@ internal sealed unsafe class BlockSplitter
     private readonly PinnedBuffer<HistogramPair> _pairs = new();
     private readonly PinnedBuffer<byte> _tmp = new();
 
+    /// <summary>The bytes the splitter's buffers hold.</summary>
+    public long RetainedBytes =>
+        _literals.Bytes + _codes.Bytes + _histograms.Bytes + _allHistograms.Bytes + _blockIds.Bytes + _insertCost.Bytes
+        + _cost.Bytes + _switchSignal.Bytes + _newId.Bytes + _histogramSymbols.Bytes + _u32.Bytes + _clusterSize.Bytes
+        + _clusters.Bytes + _newIndex.Bytes + _pairs.Bytes + _tmp.Bytes;
+
     /// <summary>brotli's <c>BrotliSplitBlock</c>: the splits of the literals, the commands and the distances.</summary>
     public void SplitBlock(Command* cmds, nuint numCommands, byte* data, nuint pos, nuint mask, int quality, BlockSplit literalSplit, BlockSplit insertAndCopySplit, BlockSplit distSplit)
     {

@@ -17,6 +17,10 @@ internal sealed unsafe class HqMetaBlockBuilder
     private readonly PinnedBuffer<HistogramLiteral> _literalHistograms = new();
     private readonly PinnedBuffer<HistogramDistance> _distanceHistograms = new();
 
+    /// <summary>The bytes the builder's buffers hold.</summary>
+    public long RetainedBytes =>
+        _splitter.RetainedBytes + _clusterArena.RetainedBytes + _tmp.Bytes + _literalHistograms.Bytes + _distanceHistograms.Bytes;
+
     /// <summary>
     /// The meta-block's split into <paramref name="mb"/>; <paramref name="dist"/> becomes the distance
     /// parameters chosen, and the commands' distance codes are rewritten for them.

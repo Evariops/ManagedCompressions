@@ -43,6 +43,11 @@ public sealed unsafe partial class BrotliDecompressor
     private int[] _distOffsetArray = [];
     private ushort[] _symbolListsArray = [];
 
+    /// <summary>The bytes the decoder's tables hold: its prefix codes and the header's tables.</summary>
+    internal long RetainedBytes =>
+        (long)_headerBytes.Length + (4L * _headerTables.Length) + (4L * _distOffsetArray.Length) + (2L * _symbolListsArray.Length)
+        + ((long)IntPtr.Size * _contextTreesArray.Length) + _literalGroup.RetainedBytes + _commandGroup.RetainedBytes
+        + _distanceGroup.RetainedBytes;
 
     private int _numLiteralTrees;
     private int _numDistanceTrees;
@@ -83,6 +88,9 @@ public sealed unsafe partial class BrotliDecompressor
         private nint[] _trees = [];
 
         public TreeGroup(int rootBits) => RootBits = rootBits;
+
+        /// <summary>The bytes the group's codes and roots hold.</summary>
+        public long RetainedBytes => (4L * _codes.Length) + ((long)IntPtr.Size * _trees.Length);
 
         /// <summary>The width of each code's root table.</summary>
         public int RootBits { get; set; }
