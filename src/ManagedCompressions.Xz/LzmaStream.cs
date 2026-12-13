@@ -26,6 +26,8 @@ namespace ManagedCompressions.Xz;
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the
 /// underlying stream. The underlying stream must end with the file: anywhere else, or with data after
 /// it, the read throws <see cref="InvalidDataException"/>, as for any data that is not <c>.lzma</c>.
+/// An underlying stream that holds nothing at all reads as empty, as .NET's streams and the other
+/// libraries' read it, where the <c>xz</c> program refuses it.
 /// </para>
 /// <para>
 /// A stream created without an encoder or a decoder of the caller's, nor compression options, takes one
@@ -66,6 +68,9 @@ public sealed class LzmaStream : Stream
     private int _inputStart;
     private int _inputEnd;
     private bool _ended;
+
+    /// <summary>Whether the underlying stream has given a byte yet: one that gives none reads as empty.</summary>
+    private bool _inputSeen;
 
     /// <summary>Compressing, the output gathered in <see cref="_buffer"/> and not written yet.</summary>
     private int _outputLength;
@@ -686,6 +691,7 @@ public sealed class LzmaStream : Stream
         _inputStart = 0;
         _inputEnd = read;
         _ended = read == 0;
+        _inputSeen |= read > 0;
     }
 
     /// <summary>Decodes what input there is into <paramref name="buffer"/>: whether the read is over, with what it wrote.</summary>
@@ -707,6 +713,13 @@ public sealed class LzmaStream : Stream
         if (_inputStart < _inputEnd || !_ended)
         {
             return false;
+        }
+
+        if (!_inputSeen)
+        {
+            // Nothing at all, rather than data cut short: read as empty, as .NET's streams and the other
+            // libraries' read it. The decoder, whose verdict would be liblzma's refusal, is not asked.
+            return true;
         }
 
         // The end of the underlying stream: the file's, or a verdict.

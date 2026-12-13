@@ -25,7 +25,8 @@ namespace ManagedCompressions.Zstd;
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the
 /// underlying stream. The end of the underlying stream ends this one, between frames; inside a frame,
 /// it is a truncation, and the read throws <see cref="InvalidDataException"/>, as for any data that is
-/// not Zstandard.
+/// not Zstandard. An underlying stream that holds nothing at all ends before the first frame, and reads as
+/// empty, as .NET's streams read it.
 /// </para>
 /// <para>
 /// A stream created without an encoder or a decoder of the caller's takes one, of its settings, from a

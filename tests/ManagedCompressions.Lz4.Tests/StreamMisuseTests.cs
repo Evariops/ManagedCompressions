@@ -210,6 +210,15 @@ public sealed class StreamMisuseTests
     }
 
     /// <summary>
+    /// An underlying stream that holds nothing at all reads as empty, through every read, as .NET's
+    /// streams read it; the first byte of a frame alone is still refused (see
+    /// <see cref="ManagedCompressions.Tests.EmptyUnderlyingStreams"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task An_empty_underlying_stream_reads_as_empty() =>
+        await ManagedCompressions.Tests.EmptyUnderlyingStreams.CheckAsync(s => new Lz4Stream(s, CompressionMode.Decompress), Compress(new byte[1000]));
+
+    /// <summary>
     /// Disposed of on one thread while a read or a write runs on another, blocked in the underlying
     /// stream: the call keeps its codec and buffers, another call is refused, and the streams opened next
     /// get neither (see <see cref="ManagedCompressions.Tests.DisposalDuringACall"/>).

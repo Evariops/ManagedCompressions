@@ -32,7 +32,9 @@ namespace ManagedCompressions.Xz;
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the
 /// underlying stream. The end of the underlying stream ends this one between streams, after padding of
 /// a multiple of four bytes; anywhere else, the read throws <see cref="InvalidDataException"/>, as for
-/// any data that is not <c>.xz</c>, with the verdict liblzma gives at the end of its input. With a
+/// any data that is not <c>.xz</c>, with the verdict liblzma gives at the end of its input. An
+/// underlying stream that holds nothing at all reads as empty, as .NET's streams and the other
+/// libraries' read it, where the <c>xz</c> program refuses it. With a
 /// <see cref="XzDecompressionOptions.MaxDegreeOfParallelism"/> above 1, the blocks of <c>xz -T</c>
 /// decode on the thread pool while the next ones are read (<see cref="XzDecoder"/>).
 /// </para>
@@ -75,6 +77,9 @@ public sealed class XzStream : Stream
     private int _inputStart;
     private int _inputEnd;
     private bool _ended;
+
+    /// <summary>Whether the underlying stream has given a byte yet: one that gives none reads as empty.</summary>
+    private bool _inputSeen;
 
     /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
@@ -711,6 +716,7 @@ public sealed class XzStream : Stream
         _inputStart = 0;
         _inputEnd = read;
         _ended = read == 0;
+        _inputSeen |= read > 0;
     }
 
     /// <summary>Decodes what input there is into <paramref name="buffer"/>: whether the read is over, with what it wrote.</summary>
@@ -731,6 +737,13 @@ public sealed class XzStream : Stream
         if (_inputStart < _inputEnd || !_ended)
         {
             return false;
+        }
+
+        if (!_inputSeen)
+        {
+            // Nothing at all, rather than data cut short: read as empty, as .NET's streams and the other
+            // libraries' read it. The decoder, whose verdict would be liblzma's refusal, is not asked.
+            return true;
         }
 
         // The end of the underlying stream: between streams, or a verdict, which is final. A read after

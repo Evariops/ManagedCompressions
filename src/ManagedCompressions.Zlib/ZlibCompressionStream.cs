@@ -26,7 +26,9 @@ namespace ManagedCompressions.Zlib;
 /// stream. A gzip stream may hold several members, read one after the other as one content, as
 /// <c>GZipStream</c> reads them. Invalid data throws <see cref="InvalidDataException"/>, with zlib-ng's
 /// reason, and so does a stream that the underlying stream ends inside: unlike .NET's streams, which end
-/// quietly there, a truncated stream is an error. A zlib stream that needs a preset dictionary is refused.
+/// quietly there, a truncated stream is an error. An underlying stream that holds nothing at all reads as
+/// empty, as .NET's streams and the other libraries' streams read it: an empty HTTP body that says it is
+/// compressed. A zlib stream that needs a preset dictionary is refused.
 /// Once the stream has ended, a seekable underlying stream is moved back to just after it.
 /// </para>
 /// <para>
@@ -69,6 +71,9 @@ public sealed class ZlibCompressionStream : Stream
 
     /// <summary>Whether a gzip member has ended with no input after it yet: the next input begins another.</summary>
     private bool _memberEnded;
+
+    /// <summary>Whether the underlying stream has given a byte yet: one that gives none reads as empty.</summary>
+    private bool _inputSeen;
 
     /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
@@ -673,6 +678,7 @@ public sealed class ZlibCompressionStream : Stream
         _inputStart = 0;
         _inputEnd = read;
         _ended = read == 0;
+        _inputSeen |= read > 0;
     }
 
     /// <summary>
@@ -735,6 +741,14 @@ public sealed class ZlibCompressionStream : Stream
         if (_inputStart < _inputEnd || !_ended)
         {
             return false;
+        }
+
+        if (!_inputSeen)
+        {
+            // Nothing at all, as an empty HTTP body that says it is compressed: read as empty, as .NET's
+            // streams read it. A stream cut short inside its data is refused.
+            Finish(stream);
+            return true;
         }
 
         throw new InvalidDataException($"The {decoder.Format} stream ends before its end.");

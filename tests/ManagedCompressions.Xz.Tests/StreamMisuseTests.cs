@@ -72,6 +72,22 @@ public sealed class StreamMisuseTests
             s => new LzmaStream(s, CompressionMode.Decompress), content, LzmaDecompressorTests.Encode(content, 1, LzmaDecompressorTests.Ending.Marker));
     }
 
+    /// <summary>
+    /// An underlying stream that holds nothing at all reads as empty, through every read, as .NET's
+    /// streams read it; the first byte of a file alone is still refused (see
+    /// <see cref="ManagedCompressions.Tests.EmptyUnderlyingStreams"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task An_empty_underlying_stream_reads_as_empty()
+    {
+        byte[] content = new byte[1000];
+        await ManagedCompressions.Tests.EmptyUnderlyingStreams.CheckAsync(s => new XzStream(s, CompressionMode.Decompress), CompressXz(content));
+        await ManagedCompressions.Tests.EmptyUnderlyingStreams.CheckAsync(
+            s => new XzStream(s, new XzDecompressionOptions { MaxDegreeOfParallelism = 4 }), CompressXz(content));
+        await ManagedCompressions.Tests.EmptyUnderlyingStreams.CheckAsync(
+            s => new LzmaStream(s, CompressionMode.Decompress), LzmaDecompressorTests.Encode(content, 1, LzmaDecompressorTests.Ending.Marker));
+    }
+
     [Fact]
     public void Bytes_past_the_files_are_refused_rather_than_read_again()
     {
