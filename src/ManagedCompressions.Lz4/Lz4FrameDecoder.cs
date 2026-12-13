@@ -56,6 +56,9 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     /// <summary>For the tests: the most threads a call uses.</summary>
     internal int Degree => _degree;
 
+    /// <summary>For the tests: the bytes of history moved back to the window's start, since the decoder was made.</summary>
+    internal long HistoryMoved { get; private set; }
+
     /// <summary>The content checksum on a thread of the pool, while it runs; made by the first call that uses it.</summary>
     private ParallelContentHash? _parallelHash;
 
@@ -878,6 +881,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                     // Back to the start, the history moved before it.
                     int keep = Math.Min(_histLength, HistorySize);
                     _window.AsSpan(_histEnd - keep, keep).CopyTo(_window);
+                    HistoryMoved += keep;
                     _histEnd = keep;
                     _histLength = keep;
                     position = keep;
@@ -1003,7 +1007,10 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     /// <summary>
     /// Brings the window's history up to the content written so far, <paramref name="written"/> bytes
     /// into the destination after <paramref name="startDelivered"/> bytes given out before: the last
-    /// 64 KiB of it, which the next linked block may reach into.
+    /// 64 KiB of it, which the next linked block may reach into. What a call adds goes after the
+    /// history while the window has room, and the history moves back to the window's start only once
+    /// it is full: about a byte moved for each byte given out, where moving it at every call cost
+    /// 64 KiB a call to a reader of small pieces of blocks stored as they are.
     /// </summary>
     private void SyncHistory(byte* dst, int written, ulong startDelivered)
     {
@@ -1030,10 +1037,19 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
             _histEnd = HistorySize;
             _histLength = HistorySize;
         }
+        else if (_histEnd + gap <= _window.Length)
+        {
+            // After the history, while the window has room: nothing past it waits to be given out.
+            Bounds.Within(dst + written - gap, gap, dst, dst + written);
+            new ReadOnlySpan<byte>(dst + written - gap, gap).CopyTo(_window.AsSpan(_histEnd));
+            _histEnd += gap;
+            _histLength += gap;
+        }
         else
         {
             int keep = Math.Min(_histLength, HistorySize - gap);
             _window.AsSpan(_histEnd - keep, keep).CopyTo(_window);
+            HistoryMoved += keep;
             Bounds.Within(dst + written - gap, gap, dst, dst + written);
             new ReadOnlySpan<byte>(dst + written - gap, gap).CopyTo(_window.AsSpan(keep));
             _histEnd = keep + gap;
