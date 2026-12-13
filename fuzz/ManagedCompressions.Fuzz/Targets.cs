@@ -258,11 +258,18 @@ internal static unsafe class ZstdTargets
         int at = 0;
         int total = 0;
         int frameStart = 0;
+        int longestAtFrameStart = 0;
         int stalls = 0;
         OperationStatus status;
         while (true)
         {
             int take = Math.Min(Draw((flags >> 1) & 3, random), stream.Length - at);
+            if (at == frameStart)
+            {
+                // The most of the frame a call held from its start: the whole frame, or only pieces.
+                longestAtFrameStart = Math.Max(longestAtFrameStart, take);
+            }
+
             int room = Math.Min(Draw((flags >> 3) & 3, random), MaxContent - total);
             Span<byte> src = random.Next(2) == 0 ? Source.AtEnd(take) : Source.AtStart(take);
             stream.Slice(at, take).CopyTo(src);
@@ -284,6 +291,7 @@ internal static unsafe class ZstdTargets
             if (status == OperationStatus.Done)
             {
                 frameStart = at;
+                longestAtFrameStart = 0;
                 if (at == stream.Length)
                 {
                     break;
@@ -344,7 +352,7 @@ internal static unsafe class ZstdTargets
             default:
                 // Where libzstd does not refuse the stream, but decodes it or finds it cut short, the
                 // frame the decoder refuses must be one of the exceptions, which libzstd goes past.
-                if (theirs != Native.StreamEnd.Refused && (!same || !Excused(decoder.LastError, theirs, stream[frameStart..], dictionary, windowLogMax)))
+                if (theirs != Native.StreamEnd.Refused && (!same || !Excused(decoder.LastError, theirs, stream[frameStart..], longestAtFrameStart, dictionary, windowLogMax)))
                 {
                     throw new FuzzFailure(verdict);
                 }
@@ -356,17 +364,34 @@ internal static unsafe class ZstdTargets
     /// <summary>
     /// Whether the streaming decoder may refuse <paramref name="frame"/>, for <paramref name="error"/>,
     /// where libzstd's streaming decoder, ending as <paramref name="theirs"/>, goes past it: a format
-    /// before v0.8; libzstd one-shot's leniency; a window over the limit, which libzstd decodes in one
-    /// pass, but refuses when the frame arrives in pieces; and two frames cut short, which the decoder
-    /// refuses before libzstd can: a block over its maximum size, refused from its header, where libzstd
-    /// waits for the byte of an RLE block, and a content over the declared size, refused from the block
-    /// that takes it past, where libzstd checks the size only after the last block.
+    /// before v0.8; libzstd one-shot's leniency; two checks libzstd skips when it decodes a frame in one
+    /// pass, but makes when the frame arrives in pieces: a window over the limit, and an RLE block in a
+    /// frame that declares no content, whose byte is more than its maximum block size of 0, when no call
+    /// held the whole frame (<see cref="RleBlockInEmptyFrame"/>); and two frames cut short, which the
+    /// decoder refuses before libzstd can: a block over its maximum size, refused from its header, where
+    /// libzstd waits for the byte of an RLE block, and a content over the declared size, refused from the
+    /// block that takes it past, where libzstd checks the size only after the last block.
     /// </summary>
-    private static bool Excused(ZstdError error, Native.StreamEnd theirs, ReadOnlySpan<byte> frame, bool dictionary, int windowLogMax) =>
+    private static bool Excused(ZstdError error, Native.StreamEnd theirs, ReadOnlySpan<byte> frame, int longestAtStart, bool dictionary, int windowLogMax) =>
         IsLegacy(frame)
         || error == ZstdError.HuffmanStream
         || (error is ZstdError.BlockTooLarge or ZstdError.ContentSizeMismatch && theirs == Native.StreamEnd.Incomplete)
-        || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, dictionary ? NativeDictionary : null, windowLogMax));
+        || (error == ZstdError.WindowTooLarge && Native.ZstdRefusesWindow(frame, dictionary ? NativeDictionary : null, windowLogMax))
+        || (error == ZstdError.BlockTooLarge && theirs == Native.StreamEnd.Decoded && RleBlockInEmptyFrame(frame, longestAtStart, dictionary, windowLogMax));
+
+    /// <summary>
+    /// Whether <paramref name="frame"/> is one libzstd decodes in one pass and refuses in pieces for its
+    /// RLE block (<c>regressions/zstd-stream-decompress/rle-block-in-empty-frame-in-pieces</c>): a frame
+    /// that declares a content of 0 bytes; that reached the decoder in pieces, no call holding it from its
+    /// start to its end (<paramref name="longestAtStart"/> the most a call held from its start); and that
+    /// libzstd, handed this frame alone a byte at a time, finds corrupt.
+    /// </summary>
+    private static bool RleBlockInEmptyFrame(ReadOnlySpan<byte> frame, int longestAtStart, bool dictionary, int windowLogMax)
+    {
+        int size = Native.ZstdFrameSize(frame, out ulong contentSize);
+        return size > 0 && contentSize == 0 && longestAtStart < size
+            && Native.ZstdErrorInPieces(frame[..size], Expected, dictionary ? NativeDictionary : null, windowLogMax) == ZSTD_ErrorCode.ZSTD_error_corruption_detected;
+    }
 
     /// <summary>
     /// A piece's size, or a destination's: <paramref name="mode"/> 0, all there is; 1, a byte; 2, up to
