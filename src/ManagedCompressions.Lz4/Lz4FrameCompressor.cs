@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Lz4.Internal;
 
@@ -84,14 +85,6 @@ public sealed unsafe class Lz4FrameCompressor
             _writer.Fresh(smallBlock: source.Length <= 64 * 1024);
             int degree = o.MaxDegreeOfParallelism > 0 ? o.MaxDegreeOfParallelism : Environment.ProcessorCount;
             bool parallelHash = o.ContentChecksum && degree > 1 && source.Length >= ParallelHashMin;
-            if (parallelHash)
-            {
-                // The whole content hashed on another thread while its blocks compress here.
-                ParallelContentHash helper = _parallelHash ??= new ParallelContentHash();
-                helper.Start(_writer.ContentHash, src);
-                helper.Publish(source.Length);
-            }
-
             try
             {
                 written = whole
@@ -100,9 +93,9 @@ public sealed unsafe class Lz4FrameCompressor
             }
             finally
             {
-                // A piece that did not fit, or an exception, before the frame's end: the helper is
-                // done with the source before it is unpinned.
-                if (parallelHash && _parallelHash!.Active)
+                // A piece that did not fit, or an exception, before the frame's end: the helper, if it
+                // started (not when the header did not fit), is done with the source before it is unpinned.
+                if (_parallelHash is { Active: true })
                 {
                     _parallelHash.Complete();
                 }
@@ -118,8 +111,13 @@ public sealed unsafe class Lz4FrameCompressor
     private static int PieceBound(Lz4BlockSize blockSize, bool blockChecksum) =>
         Lz4FrameFormat.BlockHeaderSize + Lz4FrameFormat.BlockSize((int)blockSize) + Lz4FrameFormat.ChecksumSize + (blockChecksum ? Lz4FrameFormat.ChecksumSize : 0);
 
+    /// <summary>
+    /// The frame's header; the content hash reset. A helper hashing the content on another thread starts
+    /// after it (<see cref="StartHash"/>): started before, what it hashed first would be reset away.
+    /// </summary>
     private int Begin(byte* dst, int length, Lz4BlockSize blockSize, bool independent)
     {
+        Debug.Assert(_parallelHash is not { Active: true }, "the content hash is reset under the helper appending to it");
         Lz4FrameCompressionOptions o = _options;
         return _writer.Begin(dst, o.Level, blockSize, independent, o.BlockChecksum, o.ContentChecksum, autoFlush: true, o.FavorDecompressionSpeed, o.WriteContentSize ? (ulong)length : 0, o.DictionaryId, _dictionary);
     }
@@ -129,6 +127,11 @@ public sealed unsafe class Lz4FrameCompressor
     {
         byte* p = dst;
         p += Begin(p, length, blockSize, independent);
+        if (parallelHash)
+        {
+            StartHash(src, length);
+        }
+
         if (length > 0)
         {
             p += _writer.Update(p, src, length, stableSrc: true, hashContent: !parallelHash);
@@ -158,6 +161,11 @@ public sealed unsafe class Lz4FrameCompressor
             return -1;
         }
 
+        if (parallelHash)
+        {
+            StartHash(src, length);
+        }
+
         // By the block taken, which ends the loop at the length exactly: a block's size past the last
         // offset of a source near Array.MaxLength would wrap around.
         int block = Lz4FrameFormat.BlockSize((int)blockSize);
@@ -173,6 +181,14 @@ public sealed unsafe class Lz4FrameCompressor
 
         inPlace = capacity - position >= pieceBound;
         return Place(inPlace, End(inPlace ? dst + position : buffer, parallelHash), dst, capacity, buffer, ref position) ? position : -1;
+    }
+
+    /// <summary>The whole content hashed on another thread while its blocks compress here, into the hash <see cref="Begin"/> has reset.</summary>
+    private void StartHash(byte* src, int length)
+    {
+        ParallelContentHash helper = _parallelHash ??= new ParallelContentHash();
+        helper.Start(_writer.ContentHash, src);
+        helper.Publish(length);
     }
 
     /// <summary>The frame's end, its content checksum once the helper hashing it on another thread, if any, is done.</summary>
