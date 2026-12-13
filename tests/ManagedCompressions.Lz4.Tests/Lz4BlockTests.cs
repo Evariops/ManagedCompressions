@@ -156,6 +156,39 @@ public sealed class Lz4BlockTests
     }
 
     [Fact]
+    public unsafe void ABlockGivenWithTheRestOfItsBufferIsRefusedAsLz4RefusesIt()
+    {
+        // Issue #93: the whole buffer of MaxCompressedLength given as the block. A block ends with no
+        // mark, so the zeros after it are read as more sequences. LZ4_decompress_safe refuses it, into
+        // the content's length and into more room, and so do both decoders; sliced, they read it.
+        Random random = new(93);
+        foreach (int length in Lengths)
+        {
+            for (int shape = 0; shape < Lz4BlockTests.Shapes; shape++)
+            {
+                byte[] data = Shaped(random, length, shape);
+                byte[] buffer = new byte[Lz4Block.MaxCompressedLength(length)];
+                int size = Lz4Block.Compress(data, buffer);
+                Assert.True(size < buffer.Length);
+                foreach (int room in (int[])[length, length + 64])
+                {
+                    string where = $"length {length}, shape {shape}, room {room}";
+                    byte[] read = new byte[room];
+                    Assert.True(NativeLz4.Decompress(buffer, read) < 0, $"lz4 read it: {where}");
+                    Assert.False(Lz4Block.TryDecompress(buffer, read, out int written), where);
+                    Assert.Equal(0, written);
+
+                    Assert.True(Lz4Block.TryDecompress(buffer.AsSpan(0, size), read, out written), where);
+                    Assert.Equal(length, written);
+                    Assert.True(data.AsSpan().SequenceEqual(read.AsSpan(0, length)), where);
+                }
+
+                Assert.Throws<InvalidDataException>(() => Lz4Block.Decompress(buffer, new byte[length]));
+            }
+        }
+    }
+
+    [Fact]
     public void ACompressibleRunShrinks()
     {
         byte[] data = new byte[1 << 20];
