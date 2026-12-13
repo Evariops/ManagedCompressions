@@ -533,7 +533,9 @@ public sealed class XzStream : Stream
     /// operation its buffer and its codec, which the garbage collector then takes, rather than return
     /// them to their pools, where the underlying stream could still be filling or sending the buffer, and
     /// another stream would take the codec the operation still uses; nor does it end the
-    /// stream, whose bytes would go through the same buffer.
+    /// stream, whose bytes would go through the same buffer. Nor does it end a stream a write threw
+    /// into while compressing, a block's compression on a worker included: that content is lost, and
+    /// the stream is left cut short, which readers refuse, rather than whole without it.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
@@ -541,9 +543,10 @@ public sealed class XzStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && _stream is { } stream && _encoder is { Failed: false })
             {
-                // The stream's end: its last block, index and footer.
+                // The stream's end: its last block, index and footer. Not after a write that threw while
+                // compressing, which lost content: the stream is left cut short, which readers refuse.
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
                 do
@@ -557,7 +560,7 @@ public sealed class XzStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = _encoder?.Failed != true;
         }
         finally
         {
@@ -587,7 +590,7 @@ public sealed class XzStream : Stream
         bool ended = false;
         try
         {
-            if (holds && _stream is { } stream && _encoder is not null)
+            if (holds && _stream is { } stream && _encoder is { Failed: false })
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
@@ -602,7 +605,7 @@ public sealed class XzStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = _encoder?.Failed != true;
         }
         finally
         {

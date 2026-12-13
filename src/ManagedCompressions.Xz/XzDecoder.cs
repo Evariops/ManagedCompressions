@@ -1,7 +1,8 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Threading;
+using System.Diagnostics;
+using System.Numerics;
 using System.Threading.Tasks;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
@@ -193,7 +194,13 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// <summary>On several threads: the blocks left to the workers, oldest first.</summary>
     private readonly Queue<BlockJob> _jobs = new();
 
-    /// <summary>On several threads: what the blocks in flight hold, the one gathering included.</summary>
+    /// <summary>On several threads: the slots of the blocks decoding, the degree of them.</summary>
+    private readonly WorkerSlots? _slots;
+
+    /// <summary>
+    /// On several threads: what the buffers of the blocks in flight hold, the one gathering included,
+    /// as the pool handed them out.
+    /// </summary>
     private long _inFlight;
 
     /// <summary>On several threads: the block whose bytes are being gathered.</summary>
@@ -223,6 +230,27 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// </summary>
     internal bool InlineJobs { get; set; }
 
+    /// <summary>For the tests: what each block's decoding on a worker runs first.</summary>
+    internal Action? BlockFault { get; set; }
+
+    /// <summary>
+    /// For the tests: the decompressors of the workers, idle. One is made only when every other is
+    /// busy: with no block decoding, the most blocks that decoded at once.
+    /// </summary>
+    internal int IdleWorkerCount
+    {
+        get
+        {
+            lock (_workers)
+            {
+                return _workers.Count;
+            }
+        }
+    }
+
+    /// <summary>For the tests: the most the buffers of the blocks in flight held at once.</summary>
+    internal long MostInFlight { get; private set; }
+
     /// <summary>Whether blocks are in flight, or going out.</summary>
     private bool HasJobs => _jobs.Count > 0 || _handing is not null || _replay is not null || _gathering is not null;
 
@@ -244,6 +272,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
         _rejectUnsupportedChecks = options?.RejectUnsupportedChecks ?? false;
         _degree = options?.Degree ?? 1;
         _maxParallelMemory = options?.MaxParallelMemory ?? XzDecompressionOptions.DefaultMaxParallelMemory;
+        _slots = _degree > 1 ? new WorkerSlots(_degree) : null;
     }
 
     /// <summary>
@@ -450,6 +479,23 @@ public sealed unsafe class XzDecoder : IPooledCodec
                 case Stage.ParallelGather:
                 {
                     BlockJob job = _gathering!;
+                    if (job.Bytes.Length == 0)
+                    {
+                        if (_jobs.Count > 0 && (_jobs.Count >= 2 * _degree || _inFlight + job.Needs > _maxParallelMemory))
+                        {
+                            // As many blocks in flight as allowed, or as fit: the oldest out first, waited for.
+                            Served served = Serve(destination, ref outPos, Wait.Oldest);
+                            if (served != Served.Out)
+                            {
+                                return served == Served.DestinationFull ? OperationStatus.DestinationTooSmall : OperationStatus.InvalidData;
+                            }
+
+                            break;
+                        }
+
+                        RentBuffers(job);
+                    }
+
                     int take = Math.Min(job.Length - job.Gathered, source.Length - inPos);
                     source.Slice(inPos, take).CopyTo(job.Bytes.AsSpan(job.Gathered));
                     inPos += take;
@@ -459,23 +505,10 @@ public sealed unsafe class XzDecoder : IPooledCodec
                         return OperationStatus.NeedMoreData;
                     }
 
-                    if (_jobs.Count > 0 && (_jobs.Count >= 2 * _degree || _inFlight > _maxParallelMemory))
-                    {
-                        // As many blocks in flight as allowed: the oldest out first, waited for.
-                        Served served = Serve(destination, ref outPos, Wait.Oldest);
-                        if (served != Served.Out)
-                        {
-                            return served == Served.DestinationFull ? OperationStatus.DestinationTooSmall : OperationStatus.InvalidData;
-                        }
-
-                        break;
-                    }
-
                     _gathering = null;
                     job.Task = InlineJobs
                         ? Task.FromResult(job.Decode())
-                        : Task.Factory.StartNew(
-                            static state => ((BlockJob)state!).Decode(), job, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+                        : _slots!.RunAsync(static state => ((BlockJob)state!).Decode(), job);
                     _jobs.Enqueue(job);
                     _index.AppendBlock((ulong)job.HeaderSize + job.Header.CompressedSize + (ulong)XzFormat.CheckSizes[job.Check], job.Header.UncompressedSize);
                     _stage = Stage.BlockStart;
@@ -731,7 +764,8 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
     /// <summary>
     /// On several threads, the block whose header was just read: when it declares both its sizes and
-    /// fits in <see cref="_maxParallelMemory"/> alone, its buffers for a worker, its header in them.
+    /// its buffers fit in <see cref="_maxParallelMemory"/> alone, a block for a worker, its buffers
+    /// rented once the blocks in flight leave room for them.
     /// </summary>
     private bool TryStartJob()
     {
@@ -742,29 +776,45 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         int checkSize = XzFormat.CheckSizes[_check];
         ulong length = (ulong)_need + ((_block.CompressedSize + 3) & ~3UL) + (ulong)checkSize;
-        ulong memory = length + _block.UncompressedSize;
-        if (_block.CompressedSize > (ulong)Array.MaxLength || _block.UncompressedSize > (ulong)Array.MaxLength
-            || length > (ulong)Array.MaxLength || memory > (ulong)_maxParallelMemory)
+        if (_block.CompressedSize > (ulong)Array.MaxLength || _block.UncompressedSize > (ulong)Array.MaxLength || length > (ulong)Array.MaxLength)
         {
             return false;
         }
 
-        var job = new BlockJob(this)
+        long needs = PooledLength((int)length) + PooledLength(Math.Max((int)_block.UncompressedSize, 1));
+        if (needs > _maxParallelMemory)
+        {
+            return false;
+        }
+
+        _gathering = new BlockJob(this)
         {
             Header = _block,
             HeaderSize = _need,
             Check = _check,
             Length = (int)length,
             ContentLength = (int)_block.UncompressedSize,
-            Memory = (long)memory,
-            Bytes = ArrayPool<byte>.Shared.Rent((int)length),
-            Content = ArrayPool<byte>.Shared.Rent(Math.Max((int)_block.UncompressedSize, 1)),
+            Needs = needs,
         };
-        _gather.AsSpan(0, _need).CopyTo(job.Bytes);
-        job.Gathered = _need;
-        _gathering = job;
-        _inFlight += job.Memory;
         return true;
+    }
+
+    /// <summary>
+    /// The most <see cref="ArrayPool{T}.Shared"/> hands out for <paramref name="length"/> bytes: the
+    /// power of two at or above it, the length itself past its largest arrays.
+    /// </summary>
+    private static long PooledLength(int length) => BitOperations.RoundUpToPowerOf2((uint)Math.Max(length, 16));
+
+    /// <summary>The buffers of the block being gathered, counted as the pool hands them out, its header in them.</summary>
+    private void RentBuffers(BlockJob job)
+    {
+        job.Bytes = ArrayPool<byte>.Shared.Rent(job.Length);
+        job.Content = ArrayPool<byte>.Shared.Rent(Math.Max(job.ContentLength, 1));
+        job.Memory = (long)job.Bytes.Length + job.Content.Length;
+        _inFlight += job.Memory;
+        MostInFlight = Math.Max(MostInFlight, _inFlight);
+        _gather.AsSpan(0, job.HeaderSize).CopyTo(job.Bytes);
+        job.Gathered = job.HeaderSize;
     }
 
     /// <summary>
@@ -840,9 +890,12 @@ public sealed unsafe class XzDecoder : IPooledCodec
             {
                 result = head.Task!.GetAwaiter().GetResult();
             }
-            catch (Exception)
+            catch (Exception e)
             {
-                // Decoded again here, which says what went wrong, if anything does.
+                // Not a verdict, which a worker returns: out of memory on its thread, or a bug. Decoded
+                // again here, alone, the block gives its content and its verdict all the same; a bug
+                // does not hide from the tests, which run checked builds too.
+                WorkerThrew(e);
                 result = XzError.CorruptData;
             }
 
@@ -888,8 +941,9 @@ public sealed unsafe class XzDecoder : IPooledCodec
             {
                 result = job.Task!.GetAwaiter().GetResult();
             }
-            catch (Exception)
+            catch (Exception e)
             {
+                WorkerThrew(e);
                 result = XzError.CorruptData;
             }
 
@@ -915,7 +969,14 @@ public sealed unsafe class XzDecoder : IPooledCodec
             : XzError.Truncated;
     }
 
-    /// <summary>The verdict of <paramref name="job"/>'s first <paramref name="end"/> bytes, decoded on the calling thread alone.</summary>
+    /// <summary>A worker's exception: out of memory, the one a worker may meet; any other, a bug of the library.</summary>
+    [Conditional("DEBUG")]
+    private static void WorkerThrew(Exception e) => Debug.Assert(e is OutOfMemoryException, $"A worker threw: {e}");
+
+    /// <summary>
+    /// The verdict of <paramref name="job"/>'s first <paramref name="end"/> bytes, decoded on the calling
+    /// thread alone: its header alone while it waits for its buffers.
+    /// </summary>
     private XzError VerdictOf(BlockJob job, int end, bool whole)
     {
         XzDecoder decoder = _replayDecoder ??= new XzDecoder(new XzDecompressionOptions
@@ -925,7 +986,8 @@ public sealed unsafe class XzDecoder : IPooledCodec
             RejectUnsupportedChecks = _rejectUnsupportedChecks,
         });
         decoder.BeginBlock(job.Header, job.Check);
-        return Verdict(decoder, job.Bytes.AsSpan(job.HeaderSize, end - job.HeaderSize), job.ContentLength, whole);
+        ReadOnlySpan<byte> data = job.Bytes.Length == 0 ? [] : job.Bytes.AsSpan(job.HeaderSize, end - job.HeaderSize);
+        return Verdict(decoder, data, job.ContentLength, whole);
     }
 
     /// <summary><paramref name="input"/> through <paramref name="decoder"/>, its content left: its verdict, whole or at the end of the input.</summary>
@@ -1015,6 +1077,12 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
     private void ReturnJob(BlockJob job)
     {
+        if (job.Bytes.Length == 0)
+        {
+            // Gathered no further than its header: nothing rented.
+            return;
+        }
+
         _inFlight -= job.Memory;
         ArrayPool<byte>.Shared.Return(job.Bytes);
         ArrayPool<byte>.Shared.Return(job.Content);
@@ -1050,6 +1118,11 @@ public sealed unsafe class XzDecoder : IPooledCodec
         public int Length;
         public int Gathered;
         public int ContentLength;
+
+        /// <summary>What its buffers may take, at most: the room it waits for.</summary>
+        public long Needs;
+
+        /// <summary>What its buffers take, once rented.</summary>
         public long Memory;
         public byte[] Bytes = [];
         public byte[] Content = [];
@@ -1060,6 +1133,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
             XzDecompressor worker = owner.RentWorker();
             try
             {
+                owner.BlockFault?.Invoke();
                 return worker.DecodeLoneBlock(Bytes.AsSpan(0, Length), Content.AsSpan(0, ContentLength), Check);
             }
             finally

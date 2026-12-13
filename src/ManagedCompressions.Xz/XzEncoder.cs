@@ -2,7 +2,6 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
-using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
@@ -31,10 +30,16 @@ namespace ManagedCompressions.Xz;
 /// <para>
 /// With a <see cref="XzCompressionOptions.MaxDegreeOfParallelism"/> above 1, those blocks (of
 /// liblzma's size when no block size is set) compress on the thread pool, a full block leaving while
-/// the next one gathers, and come out in their order: the same bytes, faster. A call blocks once twice
-/// the degree of blocks are in flight, until the oldest is done; a flush or the end of the stream
-/// waits for all of them. Each block in flight holds its content, its output and, while it compresses,
-/// a compressor of its own.
+/// the next one gathers, and come out in their order: the same bytes, faster. Up to twice the degree
+/// of blocks are in flight, the degree of them compressing at once, the others waiting their turn; a
+/// call blocks once that many are in flight, until the oldest is done; a flush or the end of the
+/// stream waits for all of them. Each block in flight holds its content, its output and, while it
+/// compresses, a compressor of its own.
+/// </para>
+/// <para>
+/// A call that throws while compressing, a block's compression on a worker included, leaves the
+/// stream cut short: the next calls throw <see cref="InvalidOperationException"/> until
+/// <see cref="Reset"/>, rather than go on to a valid stream without the content lost.
 /// </para>
 /// <para>
 /// An encoder keeps its window, hash tables and buffers from one stream to the next: once warm, it
@@ -57,6 +62,9 @@ public sealed class XzEncoder : IPooledCodec
 
         /// <summary>In blocks: a block handed out.</summary>
         BlockOut,
+
+        /// <summary>A call threw while compressing: the stream cannot go on, short of the content it lost.</summary>
+        Failed,
     }
 
     private const int ActionRun = LzWindow.ActionRun;
@@ -86,6 +94,9 @@ public sealed class XzEncoder : IPooledCodec
 
     /// <summary>On several threads: the blocks in flight, oldest first.</summary>
     private readonly Queue<BlockJob> _jobs = new();
+
+    /// <summary>On several threads: the slots of the blocks compressing, the degree of them.</summary>
+    private readonly WorkerSlots? _slots;
 
     /// <summary>On several threads: buffers of the blocks done, for the next ones.</summary>
     private readonly Stack<byte[]> _freeInputs = new();
@@ -133,6 +144,7 @@ public sealed class XzEncoder : IPooledCodec
             _blockCompressor = new XzCompressor(options);
             _blockSize = _blockCompressor.BlockSize;
             _blockCompressor.PrepareWorkers();
+            _slots = _degree > 1 ? new WorkerSlots(_degree) : null;
         }
 
         Reset();
@@ -143,6 +155,15 @@ public sealed class XzEncoder : IPooledCodec
     /// filter, and its multithreaded encoder has none.
     /// </summary>
     internal bool FlushEndsBlock => _blockCompressor is not null || Array.Exists(_filterList, f => f.Id != FilterId.Delta);
+
+    /// <summary>Whether a call threw while compressing: the stream is cut short, and its end is not to be written.</summary>
+    internal bool Failed => _stage == Stage.Failed;
+
+    /// <summary>For the tests, on several threads: the compressors of the workers, idle (see <see cref="XzCompressor.IdleWorkerCount"/>).</summary>
+    internal int IdleWorkerCount => _blockCompressor!.IdleWorkerCount;
+
+    /// <summary>For the tests, on several threads: what each block's compression runs first, on its worker.</summary>
+    internal Action? BlockFault { get; set; }
 
     /// <summary>The memory the encoder holds on to, roughly.</summary>
     internal long RetainedBytes
@@ -180,7 +201,7 @@ public sealed class XzEncoder : IPooledCodec
 
     /// <summary>
     /// Forgets the stream in progress: the next call begins a new one. On several threads, it first
-    /// waits for the blocks still compressing.
+    /// waits for the blocks still compressing. The one way on for an encoder a call threw from.
     /// </summary>
     public void Reset()
     {
@@ -210,7 +231,10 @@ public sealed class XzEncoder : IPooledCodec
     /// <see cref="OperationStatus.DestinationTooSmall"/> when the destination filled first: call again
     /// with the rest of the source.
     /// </returns>
-    /// <exception cref="InvalidOperationException">A flush is in progress, which must end first.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// A flush is in progress, which must end first; or an earlier call threw while compressing, which
+    /// left the stream cut short: <see cref="Reset"/> begins another.
+    /// </exception>
     public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock) =>
         Code(source, destination, out bytesConsumed, out bytesWritten, isFinalBlock ? ActionFinish : ActionRun);
 
@@ -223,18 +247,29 @@ public sealed class XzEncoder : IPooledCodec
     /// <see cref="OperationStatus.Done"/> once all of it is written; <see cref="OperationStatus.DestinationTooSmall"/>
     /// when the destination filled first: flush again.
     /// </returns>
-    /// <exception cref="InvalidOperationException">Another action is in progress, which must end first.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Another action is in progress, which must end first; or an earlier call threw while compressing:
+    /// <see cref="Reset"/> begins another stream.
+    /// </exception>
     public OperationStatus Flush(Span<byte> destination, out int bytesWritten) =>
         Code([], destination, out _, out bytesWritten, FlushEndsBlock ? ActionFullFlush : ActionSyncFlush);
 
     /// <summary>Ends the block: <c>LZMA_FULL_FLUSH</c>. The next content goes into a new block, which a decoder can start from.</summary>
     /// <returns>As <see cref="Flush"/>.</returns>
-    /// <exception cref="InvalidOperationException">Another action is in progress, which must end first.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Another action is in progress, which must end first; or an earlier call threw while compressing:
+    /// <see cref="Reset"/> begins another stream.
+    /// </exception>
     public OperationStatus FlushBlock(Span<byte> destination, out int bytesWritten) =>
         Code([], destination, out _, out bytesWritten, ActionFullFlush);
 
     private OperationStatus Code(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, int action)
     {
+        if (_stage == Stage.Failed)
+        {
+            throw new InvalidOperationException("A call threw while compressing: the stream is cut short, and goes no further until a reset.");
+        }
+
         if (_action != ActionRun && action != _action)
         {
             throw new InvalidOperationException("An action is in progress: repeat it until it is done.");
@@ -242,7 +277,19 @@ public sealed class XzEncoder : IPooledCodec
 
         int inPos = 0;
         int outPos = 0;
-        bool done = Run(source, ref inPos, destination, ref outPos, action);
+        bool done;
+        try
+        {
+            done = Run(source, ref inPos, destination, ref outPos, action);
+        }
+        catch
+        {
+            // A block's compression threw, on this thread or on a worker's: its content is lost, and a
+            // stream that went on without it would be valid. The encoder refuses to go on instead.
+            AbandonJobs();
+            _stage = Stage.Failed;
+            throw;
+        }
         bytesConsumed = inPos;
         bytesWritten = outPos;
         if (action == ActionRun)
@@ -597,9 +644,8 @@ public sealed class XzEncoder : IPooledCodec
     {
         int capacity = (int)XzCompressor.BlockCapacity(_gathered, _blockSize);
         byte[] output = _freeOutputs.TryPop(out byte[]? free) && free.Length >= capacity ? free : GC.AllocateUninitializedArray<byte>(capacity);
-        var job = new BlockJob(_blockCompressor!, _blockInput, _gathered, output, _blockSize);
-        job.Task = Task.Factory.StartNew(
-            static state => ((BlockJob)state!).Compress(), job, CancellationToken.None, TaskCreationOptions.DenyChildAttach, TaskScheduler.Default);
+        var job = new BlockJob(_blockCompressor!, _blockInput, _gathered, output, _blockSize, BlockFault);
+        job.Task = _slots!.RunAsync(static state => ((BlockJob)state!).Compress(), job);
         _jobs.Enqueue(job);
 
         // After a whole block, the next ones most likely are too: a block's room at once, rather than
@@ -658,7 +704,7 @@ public sealed class XzEncoder : IPooledCodec
     }
 
     /// <summary>A block compressing on the pool: its content, its output, and once done its record.</summary>
-    private sealed class BlockJob(XzCompressor owner, byte[] input, int length, byte[] output, long blockSize)
+    private sealed class BlockJob(XzCompressor owner, byte[] input, int length, byte[] output, long blockSize, Action? fault)
     {
         public byte[] Input { get; } = input;
 
@@ -674,6 +720,7 @@ public sealed class XzEncoder : IPooledCodec
             XzCompressor worker = owner.RentWorker();
             try
             {
+                fault?.Invoke();
                 int capacity = (int)XzCompressor.BlockCapacity(length, blockSize);
                 int size = worker.EncodeBlockInBlocks(Input.AsSpan(0, length), Output.AsSpan(0, capacity), blockSize, out ulong unpadded);
                 if (size < 0)

@@ -79,10 +79,16 @@ public sealed class XzDecompressionOptions
     /// takes its degree as an argument instead.
     /// </para>
     /// <para>
-    /// Each block in flight holds its compressed bytes and its content, at most
-    /// <see cref="MaxParallelMemory"/> for all of them: a call waits for the oldest once they would hold
-    /// more, or twice the degree of them are in flight, and a block too large for that memory alone is
-    /// decoded on the calling thread, as liblzma's <c>memlimit_threading</c> has it.
+    /// Up to twice the degree of blocks are in flight, the degree of them decoding at once. Each holds
+    /// its compressed bytes and its content, in buffers of the shared array pool counted as it hands them
+    /// out (up to the power of two above each), at most <see cref="MaxParallelMemory"/> for all of them:
+    /// a call waits for the oldest before a block would take more, or once twice the degree of them are
+    /// in flight, and a block too large for that memory alone is decoded on the calling thread, as
+    /// liblzma's <c>memlimit_threading</c> has it.
+    /// </para>
+    /// <para>
+    /// A call that waits for a block blocks its thread, that of <see cref="XzStream.ReadAsync(Memory{byte}, System.Threading.CancellationToken)"/>
+    /// included, as liblzma's <c>lzma_code</c> blocks its own; the blocks themselves go on on the pool.
     /// </para>
     /// </remarks>
     public int MaxDegreeOfParallelism { get; set; } = 1;
@@ -94,7 +100,8 @@ public sealed class XzDecompressionOptions
 
     /// <summary>
     /// The memory the blocks in flight may hold together when <see cref="MaxDegreeOfParallelism"/> is
-    /// above 1, their compressed bytes and their content: <see cref="DefaultMaxParallelMemory"/> by default.
+    /// above 1, the buffers of their compressed bytes and of their content as the array pool hands
+    /// them out: <see cref="DefaultMaxParallelMemory"/> by default.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is negative.</exception>
     public long MaxParallelMemory
