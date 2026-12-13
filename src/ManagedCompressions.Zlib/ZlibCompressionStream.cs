@@ -220,7 +220,7 @@ public sealed class ZlibCompressionStream : Stream
         {
             while (true)
             {
-                if (NeedsInput)
+                if (AwaitsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
                     int kept = KeepInput(_buffer);
@@ -262,7 +262,7 @@ public sealed class ZlibCompressionStream : Stream
 
             while (true)
             {
-                if (NeedsInput)
+                if (AwaitsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
                     int kept = KeepInput(_buffer);
@@ -306,7 +306,7 @@ public sealed class ZlibCompressionStream : Stream
             content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
-                if (NeedsInput)
+                if (AwaitsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
                     int kept = KeepInput(_buffer);
@@ -349,7 +349,7 @@ public sealed class ZlibCompressionStream : Stream
             content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
-                if (NeedsInput)
+                if (AwaitsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
                     int kept = KeepInput(_buffer);
@@ -690,7 +690,7 @@ public sealed class ZlibCompressionStream : Stream
     };
 
     /// <summary>Whether a read needs more of the underlying stream: no input left, or one byte that the next must follow.</summary>
-    private bool NeedsInput => !_ended && !_finished && (_inputStart == _inputEnd || _awaitsSecondByte);
+    private bool AwaitsInput => !_ended && !_finished && (_inputStart == _inputEnd || _awaitsSecondByte);
 
     /// <summary>
     /// Moves the input kept for the next read, the byte that awaits its second, to the start of
