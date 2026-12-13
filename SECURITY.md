@@ -38,27 +38,45 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
 - `ZlibStreamDecoder.Decompress` returns `OperationStatus.InvalidData` for a stream zlib-ng's `inflate`
   refuses, with its reason, however the stream arrives and into whatever rooms.
 - `ZlibCompressionStream` throws `InvalidDataException` for such a stream, and for one its underlying
-  stream ends inside, which .NET's `DeflateStream`, `ZLibStream` and `GZipStream` end quietly.
+  stream ends inside, which .NET's `DeflateStream`, `ZLibStream` and `GZipStream` end quietly. So do
+  the other decompressing streams, `ZstdStream`, `BrotliCompressionStream`, `Lz4Stream`, `XzStream` and
+  `LzmaStream`, for what their decoder refuses and for an underlying stream that ends inside a frame, a
+  stream or a file. An underlying stream that holds no byte at all reads as empty in all six, as .NET's
+  streams read it, where the `xz`, `gzip` and `zstd` programs refuse an empty file.
 
-None reads nor writes outside the spans it is given, and none allocates what the input asks for:
-a decompressor's memory is bounded by the format's block size and by the dictionary the caller passes,
-and its output by the destination the caller passes. A `ZstdDecoder` also holds the window of the frame
-it decodes, which `ZstdDecompressionOptions.MaxWindowLog` bounds: 128 MiB and a block by default. A
-`BrotliDecompressor` holds its prefix codes, at most 256 of each kind and a few megabytes, whatever the
-stream's size: the destination is its window. An `Lz4FrameDecoder` holds what its blocks need as their
-bytes arrive, not what the frame declares: a block, gathered, and a window of 128 KiB and what a block
-decodes to, 255 times its compressed size at most; 8.2 MiB at most for frames of 4 MiB blocks, and
-16.2 MiB for legacy frames, read only on request. An `XzDecompressor` and an `LzmaDecompressor` hold
-LZMA's probabilities, 28 KiB, whatever the file declares: the destination is their dictionary, and the
-former verifies each index against its stream's blocks in constant memory. An `XzDecoder` and an
-`LzmaDecoder` hold a window grown with the content, up to the dictionary a block or the header declares
-and half as much again, at most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB by
-default): a block or a header that declares more is refused. An `XzDecoder` also holds a chunk of input,
-64 KiB, and on several threads its blocks in flight, `XzDecompressionOptions.MaxParallelMemory`
-together (512 MiB by default). A `ZlibDecompressor` holds its decode tables, 32 KiB, whatever the
-stream: the destination is its window. A `ZlibStreamDecoder` holds them and 64 KiB for the last 32 KiB of
-content, DEFLATE's farthest distance, and a dynamic block's header cut by the end of a call, 320 bytes. The tests fuzz the decoders with each buffer placed against an
-inaccessible memory page, so that a single byte read or written out of bounds faults.
+A refusal is final. A streaming decoder (`ZstdDecoder`, `BrotliStreamDecoder`, `Lz4FrameDecoder`,
+`XzDecoder`, `LzmaDecoder`, `LzmaRawDecoder`, `ZlibStreamDecoder`) that has refused its input refuses
+every call after it, taking and writing nothing, whatever it is given, until it is reset. A
+decompressing stream throws its exception again at every read after the first, and gives out nothing
+more: one cut short is never decoded twice from where the cut left it. The tests check it on the six
+streams at every cut of their input and for any number of reads after it, and the fuzzers on each
+streaming decoder after each refusal they reach.
+
+No codec, decoder or compressor, reads or writes outside the spans it is given, whatever the sizes of
+the input and of the destination, and no decoder allocates what the input asks for: a decompressor's
+memory is bounded by the format's block size and by the dictionary the caller passes, and its output by
+the destination the caller passes. A `ZstdDecoder` also holds the window of the frame it decodes, which
+`ZstdDecompressionOptions.MaxWindowLog` bounds: 128 MiB and a block by default. A `BrotliDecompressor`
+holds its prefix codes, at most 256 of each kind and a few megabytes, whatever the stream's size: the
+destination is its window. An `Lz4FrameDecoder` holds what its blocks need as their bytes arrive, not
+what the frame declares: a block, gathered, and a window of 128 KiB and what a block decodes to, 255
+times its compressed size at most; 8.2 MiB at most for frames of 4 MiB blocks, and 16.2 MiB for legacy
+frames, read only on request. An `XzDecompressor` and an `LzmaDecompressor` hold LZMA's probabilities,
+28 KiB, whatever the file declares: the destination is their dictionary, and the former verifies each
+index against its stream's blocks in constant memory. An `XzDecoder` and an `LzmaDecoder` hold a window
+grown with the content, up to the dictionary a block or the header declares and half as much again, at
+most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB by default): a block or a header that
+declares more is refused. An `XzDecoder` also holds a chunk of input, 64 KiB, and on several threads its
+blocks in flight, at most `XzDecompressionOptions.MaxParallelMemory` together (512 MiB by default),
+counted as the shared array pool hands out their buffers, up to the power of two above what each block
+declares: it waits for the oldest block before another would take more, and decodes a block too large
+for that memory alone on the calling thread, in its window. A `ZlibDecompressor` holds its decode
+tables, 32 KiB, whatever the stream: the destination is its window. A `ZlibStreamDecoder` holds them and
+64 KiB for the last 32 KiB of content, DEFLATE's farthest distance, and a dynamic block's header cut by
+the end of a call, 320 bytes. The tests fuzz the decoders and the compressors with each buffer placed
+against an inaccessible memory page, so that a single byte read or written out of bounds faults; tests
+run on request (`MANAGEDCOMPRESSIONS_LARGE_TESTS=1`) compress LZ4 frames of 2 GiB into destinations
+below their bound.
 
 The libraries run in 64-bit processes on little-endian processors, and refuse to start anywhere else
 (`PlatformNotSupportedException`): their codecs read the formats' fields in the processor's byte order,
@@ -87,7 +105,9 @@ synchronous or asynchronous: another one meanwhile, on any thread, throws `Inval
 rather than run the codec twice at once; and disposed of while a call runs, a stream leaves that call
 its codec and buffers, which then never go back to the pools another stream takes from. A parallel
 codec given up half-way, by a reset, a refusal or the disposal of its stream, waits for its workers
-before it returns their buffers to the shared array pool.
+before it returns their buffers to the shared array pool. An `XzEncoder` whose call throws refuses every
+call after it until `Reset`, and an `XzStream` then leaves the stream it was writing without its end:
+a file a failure cut short is refused by the decoders, never read as complete.
 
 The tests check each of these properties for every public API, and check that they fail on code changed
 to break them; the fuzzers check them too (`isolation-decompress`, `isolation-compress`).
@@ -126,7 +146,14 @@ zlib-ng, the zlib .NET ships.
 - **Bounded compression costs.** A compressor's memory and time grow with its level and its input;
   a service that lets an untrusted party choose either has to bound them. An `XzCompressor` takes at
   most the memory liblzma's encoder takes for the same options, about 94 MiB at presets 5 and 6 and
-  674 MiB at preset 9, the hash tables (16 and 64 MiB) from the start and the rest as the input grows.
+  674 MiB at preset 9, the hash tables (16 and 64 MiB) from the start and the rest as the input grows,
+  and dictionaries of 1 GiB at most (`LzmaOptions.MaxDictionarySize`), the most the decoders take: a
+  larger one is refused when it is set, and one a binary-tree match finder cannot index when the encoder
+  is built, rather than after gigabytes. On several threads, an `XzEncoder`, an `XzStream` and
+  `XzCompressor.CompressAsync` hold the degree's compressors and up to twice the degree's blocks with
+  their output, some 1.5 GiB at preset 6 on 8 threads: the degree bounds it, as it bounds liblzma's
+  `lzma_stream_encoder_mt`, and with 0 or less the degree is the machine's processors.
+  An `Lz4FrameCompressor` holds its level's tables and one block, whatever the source's size.
   A `ZlibCompressor` holds 330 KiB with the default level, window and memory level, 460 KiB at most, whatever
   the input: its hash table, its chains and a block's symbols.
   A `ZlibStreamEncoder` holds 450 KiB with the defaults, 590 KiB at most: those and its input and output

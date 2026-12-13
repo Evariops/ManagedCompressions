@@ -135,12 +135,25 @@ internal static class LzmaTargets
             if ((step == OperationStatus.Done && pos == file.Length) || step == OperationStatus.InvalidData || (step == OperationStatus.NeedMoreData && pos == file.Length))
             {
                 content = output.ToArray();
-                return step switch
+                XzError verdict = step switch
                 {
                     OperationStatus.Done => XzError.None,
                     OperationStatus.InvalidData => Decoder.LastError,
                     _ => Decoder.EndOfInput(),
                 };
+
+                // Once it has refused, the decoder holds to it: the same verdict asked again, every call refused.
+                if (verdict != XzError.None)
+                {
+                    if (Decoder.EndOfInput() is var again && again != verdict)
+                    {
+                        throw new FuzzFailure($"the end of the input asked again: {again}, then {verdict}");
+                    }
+
+                    Verdicts.RefusesAgain(Decoder.Decompress, file.AsSpan(pos), Buffer.AsSpan(0, random.Next(0, 300)), "LzmaDecoder");
+                }
+
+                return verdict;
             }
         }
     }

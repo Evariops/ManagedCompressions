@@ -351,6 +351,22 @@ public sealed partial class XzCompressor
     /// <summary>The compressors kept for blocks compressed on other threads, made before any thread rents one.</summary>
     internal void PrepareWorkers() => _idleWorkers ??= new Stack<XzCompressor>();
 
+    /// <summary>
+    /// For the tests: the compressors kept, idle. One is made only when every other is busy: with no
+    /// block compressing, and none let go of, the most blocks that compressed at once.
+    /// </summary>
+    internal int IdleWorkerCount
+    {
+        get
+        {
+            Stack<XzCompressor> idle = _idleWorkers!;
+            lock (idle)
+            {
+                return idle.Count;
+            }
+        }
+    }
+
     internal XzCompressor RentWorker()
     {
         Stack<XzCompressor> idle = _idleWorkers!;

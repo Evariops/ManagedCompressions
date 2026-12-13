@@ -225,6 +225,23 @@ public sealed partial class XzDecompressor
     /// </summary>
     private XzError DecodeFile(ReadOnlySpan<byte> source, Span<byte> destination, out int written, List<BlockJob>? jobs)
     {
+        XzError error = DecodeStreams(source, destination, out written, jobs);
+        if (error != XzError.None)
+        {
+            // A refused file lets go of the index's SHA-256 states, native handles; a file decoded keeps
+            // them for the next, so that a warm decompressor allocates nothing.
+            _index.Release();
+        }
+
+        return error;
+    }
+
+    /// <summary>For the tests: whether a SHA-256 state, a native handle, is held.</summary>
+    internal bool HoldsNativeState => _index.HoldsNativeState;
+
+    /// <summary>The streams of the file, one after the other, and the padding after each: <see cref="DecodeFile"/>'s work.</summary>
+    private XzError DecodeStreams(ReadOnlySpan<byte> source, Span<byte> destination, out int written, List<BlockJob>? jobs)
+    {
         written = 0;
         int pos = 0;
         int outPos = 0;

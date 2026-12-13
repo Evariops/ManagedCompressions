@@ -107,13 +107,19 @@ internal sealed unsafe partial class DecodeEngine
         matchLength = 0;
         matchDistance = 0;
         byte* next = c.In;
-        byte* inLimit = c.InEnd - FastInputMargin;
         byte* outNext = c.Out;
-        byte* outLimit = c.OutEnd - FastOutputMargin;
-        if (next >= inLimit || outNext >= outLimit)
+
+        // The room left compared, not the pointers moved back by the margins: an empty span may be at
+        // address zero (default, Span<byte>.Empty), where a pointer moved back wraps around to the top
+        // of the address space and passes any comparison. Past this check, each end lies a margin
+        // above its cursor, so the limits do not wrap.
+        if (c.InEnd - next < FastInputMargin || c.OutEnd - outNext < FastOutputMargin)
         {
             return MarginReached;
         }
+
+        byte* inLimit = c.InEnd - FastInputMargin;
+        byte* outLimit = c.OutEnd - FastOutputMargin;
 
         Bounds.Within(next, FastInputMargin, c.InStart, c.InEnd);
         Bounds.Within(outNext, FastOutputMargin, c.OutStart, c.OutEnd);

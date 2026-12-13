@@ -60,6 +60,9 @@ public sealed class ZlibStreamEncoder : IPooledCodec
     /// <summary>The container the stream comes in.</summary>
     public ZlibFormat Format => _engine.Format;
 
+    /// <summary>For the tests: the engine, its pending buffer's high-water mark in it.</summary>
+    internal CompressEngine Engine => _engine;
+
     /// <summary>The level, from <see cref="ZlibCompressor.MinLevel"/> to <see cref="ZlibCompressor.MaxLevel"/>.</summary>
     public int Level => _engine.Level;
 

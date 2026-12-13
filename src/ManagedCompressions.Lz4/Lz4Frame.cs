@@ -44,13 +44,13 @@ public static class Lz4Frame
                 return false;
             }
 
-            info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, default, false, false, false, BinaryPrimitives.ReadUInt32LittleEndian(source[MagicSize..]), null);
+            info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, Lz4BlockSize.None, false, false, false, BinaryPrimitives.ReadUInt32LittleEndian(source[MagicSize..]), null);
             return true;
         }
 
         if (magic == LegacyMagic)
         {
-            info = new Lz4FrameInfo(Lz4FrameKind.Legacy, MagicSize, default, true, false, false, null, null);
+            info = new Lz4FrameInfo(Lz4FrameKind.Legacy, MagicSize, Lz4BlockSize.None, true, false, false, null, null);
             return true;
         }
 

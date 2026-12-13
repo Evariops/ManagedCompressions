@@ -201,13 +201,16 @@ internal static class XzStreamTargets
         Content.SetLength(0);
         int position = 0;
         XzError error;
+
+        // Its own draws, so that the seed's pieces and rooms are those of the inputs kept before.
+        var empty = new Random(input[1]);
         while (true)
         {
             int piece = Math.Min(file.Length - position, random.Next(4) switch { 0 => 1, 1 => random.Next(1, 40), 2 => random.Next(1, 70_000), _ => file.Length });
             int room = random.Next(4) switch { 0 => random.Next(0, 2), 1 => random.Next(0, 100), 2 => random.Next(0, 70_000), _ => Destination.Capacity };
-            Span<byte> src = Source.AtEnd(piece);
+            Span<byte> src = Verdicts.OrDefault(Source.AtEnd(piece), empty);
             file.Slice(position, piece).CopyTo(src);
-            Span<byte> dst = Destination.AtEnd(room);
+            Span<byte> dst = Verdicts.OrDefault(Destination.AtEnd(room), empty);
             OperationStatus status = decoder.Decompress(src, dst, out int consumed, out int written);
             if (consumed < 0 || consumed > piece || written < 0 || written > room
                 || (status == OperationStatus.NeedMoreData && consumed != piece)
@@ -244,6 +247,17 @@ internal static class XzStreamTargets
         if (error == XzError.None && !Content.GetBuffer().AsSpan(0, (int)Content.Length).SequenceEqual(expected))
         {
             throw new FuzzFailure($"the content differs: {Content.Length} bytes, liblzma's {expected.Length}");
+        }
+
+        // Asked again, the decoder gives the same verdict; once it has refused, it refuses every call.
+        if (decoder.EndOfInput() is var again && again != error)
+        {
+            throw new FuzzFailure($"the end of the input asked again: {again}, then {error}");
+        }
+
+        if (error != XzError.None)
+        {
+            Verdicts.RefusesAgain(decoder.Decompress, file[Math.Min(position, file.Length)..], Destination.AtEnd(empty.Next(0, 300)), "XzDecoder");
         }
     }
 

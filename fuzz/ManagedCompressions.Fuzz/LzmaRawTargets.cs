@@ -103,6 +103,17 @@ internal static class LzmaRawTargets
             }
         }
 
+        // Once it has refused, the decoder holds to it: the same verdict asked again, every call refused.
+        if (error != XzError.None)
+        {
+            if (decoder.EndOfInput() is var again && again != error)
+            {
+                throw new FuzzFailure($"the end of the input asked again: {again}, then {error}");
+            }
+
+            Verdicts.RefusesAgain(decoder.Decompress, data.AsSpan(pos), Buffer.AsSpan(0, random.Next(0, 300)), "LzmaRawDecoder");
+        }
+
         bool same = ret switch
         {
             NativeLzma.Ret.StreamEnd => error == XzError.None && pos == data.Length - leftover,

@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zlib.Internal;
 
@@ -262,11 +263,12 @@ internal sealed unsafe partial class CompressEngine
             return true;
         }
 
-        /// <summary>Writes the bits of the buffer up to the next byte boundary.</summary>
+        /// <summary>Writes the bits of the buffer up to the next byte boundary, each byte checked against the end.</summary>
         public void Align()
         {
             while (Count > 0)
             {
+                Invariant.Require(Next < End);
                 *Next++ = (byte)Bits;
                 Bits >>= 8;
                 Count -= 8;

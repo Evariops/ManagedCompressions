@@ -51,6 +51,13 @@ public sealed partial class XzDecompressor
     /// unspecified. The source and the destination must not change until the task completes, and the
     /// decompressor must not be used meanwhile.
     /// </para>
+    /// <para>
+    /// The pass through the file, and the blocks without sizes, run on the calling thread before the
+    /// call returns: a file whose blocks all lack sizes is decoded whole by then, and the task comes
+    /// back completed. To keep the calling thread free of it, start the call on the thread pool. Every
+    /// error, a refusal, a destination too small or a token cancelled before the call, comes in the
+    /// task, as an <see langword="async"/> method's; none is thrown by the call itself.
+    /// </para>
     /// </remarks>
     /// <exception cref="InvalidDataException">The source is not a valid <c>.xz</c> file, or it ends inside a stream.</exception>
     /// <exception cref="ArgumentException">The content does not fit in <paramref name="destination"/>.</exception>
@@ -58,7 +65,28 @@ public sealed partial class XzDecompressor
     public ValueTask<int> DecompressAsync(
         ReadOnlyMemory<byte> source, Memory<byte> destination, int maxDegreeOfParallelism = -1, CancellationToken cancellationToken = default)
     {
-        cancellationToken.ThrowIfCancellationRequested();
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        }
+
+        try
+        {
+            return Start(source, destination, maxDegreeOfParallelism, cancellationToken);
+        }
+        catch (Exception e)
+        {
+            // In the task, as an async method has it: a refusal on the calling thread too.
+            return ValueTask.FromException<int>(e);
+        }
+    }
+
+    /// <summary>
+    /// The part of <see cref="DecompressAsync"/> on the calling thread: the pass through the file, the
+    /// blocks without sizes, and the workers started.
+    /// </summary>
+    private ValueTask<int> Start(ReadOnlyMemory<byte> source, Memory<byte> destination, int maxDegreeOfParallelism, CancellationToken cancellationToken)
+    {
         int degree = maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount;
         if (degree < 2)
         {

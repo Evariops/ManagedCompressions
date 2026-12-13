@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 
-namespace ManagedCompressions.Lz4.Internal;
+namespace ManagedCompressions.Internal;
 
 /// <summary>A codec <see cref="CodecPool{TKey, TCodec}"/> can keep.</summary>
 internal interface IPooledCodec
@@ -18,26 +18,24 @@ internal interface IPooledCodec
 }
 
 /// <summary>
-/// The frame encoders and decoders of the <see cref="Lz4Stream"/>s that create
-/// their own, kept for the next streams of the same settings, as ZstdStream's are: an encoder's input
-/// buffer (a block and 128 KiB) and tables, a decoder's window, which a stream per request or per
-/// file would otherwise allocate each time. A codec comes back as a new one, the buffers that grew with a
-/// large call let go of; one that still holds more than <see cref="MaxRetainedBytes"/> is left to the
-/// collector.
+/// The encoders and decoders of the streams that create their own (<c>Lz4Stream</c>, <c>XzStream</c>
+/// and <c>LzmaStream</c>, <c>ZlibCompressionStream</c>), kept for the next streams of the same settings,
+/// as ZstdStream's are: tables, windows and buffers that a stream per request or per file would
+/// otherwise allocate each time. A codec comes back reset, as a new one, the buffers that grew with a
+/// large call let go of (<see cref="PoolLimits.GrownLimit"/>); one that still holds more than
+/// <see cref="PoolLimits.MaxRetainedBytes"/> is left to the collector. The limits are each library's.
 /// </summary>
 /// <remarks>
 /// Each setting keeps up to <see cref="PerSetting"/> codecs. A codec not taken again between two gen 2
 /// collections is released at the second: an application that stops streaming gets its memory back.
+/// Compiled into the libraries that pool their streams' codecs (src/Directory.Build.props).
 /// </remarks>
 internal static class CodecPool<TKey, TCodec>
     where TKey : notnull
     where TCodec : class, IPooledCodec
 {
-    /// <summary>The most a codec may hold to be kept: blocks of 4 MiB, gathered and decoded, take 8.3 MiB.</summary>
-    public const long MaxRetainedBytes = 16L << 20;
-
-    /// <summary>What the buffers that grew with a call may keep: those of a block of 4 MiB.</summary>
-    private const long GrownLimit = 9L << 20;
+    /// <inheritdoc cref="PoolLimits.MaxRetainedBytes"/>
+    public const long MaxRetainedBytes = PoolLimits.MaxRetainedBytes;
 
     private static readonly int PerSetting = Math.Clamp(Environment.ProcessorCount, 2, 16);
     private static readonly Lock Gate = new();
@@ -68,7 +66,7 @@ internal static class CodecPool<TKey, TCodec>
     /// <summary>A codec a stream is done with: reset, its grown buffers trimmed, and kept unless it holds too much or enough are kept.</summary>
     public static void Return(TKey key, TCodec codec)
     {
-        codec.Trim(GrownLimit);
+        codec.Trim(PoolLimits.GrownLimit);
         if (codec.RetainedBytes > MaxRetainedBytes)
         {
             return;

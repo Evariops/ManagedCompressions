@@ -423,6 +423,50 @@ public sealed class FrameIsolationTests
         }
     }
 
+    /// <summary>
+    /// The content checksum hashed on another thread is that of the frame's content, call after call,
+    /// into a destination of the bound (in one pass) and into one of the frame's length (a piece at a
+    /// time): the helper starts once the frame's header has reset the hash, never before, which would
+    /// lose what it hashed first, the more surely the warmer the pool's threads. The reference hashes
+    /// on the calling thread.
+    /// </summary>
+    [Fact]
+    public void The_parallel_checksum_is_the_contents_call_after_call()
+    {
+        var random = new Random(39_100);
+        byte[] data = Content(random, 9_000_000);
+        var serial = new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true, MaxDegreeOfParallelism = 1 };
+        byte[] expected = Compress(new Lz4FrameCompressor(serial), data);
+        var compressor = new Lz4FrameCompressor(new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true, MaxDegreeOfParallelism = 2 });
+        for (int call = 0; call < 8; call++)
+        {
+            byte[] destination = new byte[call % 2 == 0 ? compressor.GetMaxCompressedLength(data.Length) : expected.Length];
+            Assert.True(compressor.TryCompress(data, destination, out int written));
+            AssertSame(expected, destination.AsSpan(0, written).ToArray(), $"call {call}, {(call % 2 == 0 ? "in one pass" : "in pieces")}");
+        }
+    }
+
+    /// <summary>
+    /// A destination too small for the frame's header, with the content checksum on another thread: the
+    /// helper never starts, the call returns false, and the next frame is written whole.
+    /// </summary>
+    [Fact]
+    public void A_header_that_does_not_fit_starts_no_parallel_checksum()
+    {
+        var random = new Random(39_200);
+        byte[] data = Content(random, 5_000_000);
+        var serial = new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true, MaxDegreeOfParallelism = 1 };
+        var options = new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true, MaxDegreeOfParallelism = 2 };
+        byte[] expected = Compress(new Lz4FrameCompressor(serial), data);
+        foreach (int room in (int[])[0, 3, 6])
+        {
+            var compressor = new Lz4FrameCompressor(options);
+            Assert.False(compressor.TryCompress(data, new byte[room], out int written));
+            Assert.Equal(0, written);
+            AssertSame(expected, Compress(compressor, data), $"after a room of {room}");
+        }
+    }
+
     /// <summary>A few sets of options of the level: block sizes, linked and independent, checksums, a dictionary.</summary>
     private static IEnumerable<Lz4FrameCompressionOptions> OptionSets(Random random, int level)
     {

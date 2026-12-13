@@ -5,7 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
-using ManagedCompressions.Lz4.Internal;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Lz4;
 
@@ -26,7 +26,8 @@ namespace ManagedCompressions.Lz4;
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the
 /// underlying stream. The end of the underlying stream ends this one, between frames; inside a frame,
 /// it is a truncation, and the read throws <see cref="InvalidDataException"/>, as for any data that is
-/// not LZ4.
+/// not LZ4. An underlying stream that holds nothing at all ends before the first frame, and reads as
+/// empty, as .NET's streams read it.
 /// </para>
 /// <para>
 /// A stream created without an encoder or a decoder of the caller's, nor a dictionary, takes one of its
@@ -55,6 +56,9 @@ public sealed class Lz4Stream : Stream
     private const int CopySize = 4 << 20;
 
     private readonly Lz4FrameDecoder? _decoder;
+
+    /// <summary>For the tests: the decoder, null when the stream compresses.</summary>
+    internal Lz4FrameDecoder? Decoder => _decoder;
     private readonly Lz4FrameEncoder? _encoder;
 
     /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did.</summary>
@@ -69,7 +73,7 @@ public sealed class Lz4Stream : Stream
     private byte[]? _output;
     private int _outputSize;
 
-    /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
+    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
 
     /// <summary>
@@ -103,8 +107,8 @@ public sealed class Lz4Stream : Stream
         }
         else
         {
-            _pooledDecoder = new DecoderKey(true, true, false);
-            _decoder = Rent(_pooledDecoder.Value);
+            _pooledDecoder = DecoderKey.Of(new Lz4FrameDecompressionOptions());
+            _decoder = Rent(_pooledDecoder!.Value);
         }
 
         _leaveOpen = leaveOpen;
@@ -282,9 +286,11 @@ public sealed class Lz4Stream : Stream
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = Reading();
         Begin();
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? buffer = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            buffer = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 bool done = Decode(buffer.AsSpan(0, CopySize), out int written);
@@ -305,7 +311,11 @@ public sealed class Lz4Stream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            if (buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
             End();
         }
     }
@@ -316,9 +326,11 @@ public sealed class Lz4Stream : Stream
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = Reading();
         Begin();
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? buffer = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            buffer = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 bool done = Decode(buffer.AsSpan(0, CopySize), out int written);
@@ -342,7 +354,11 @@ public sealed class Lz4Stream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            if (buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
             End();
         }
     }
@@ -882,14 +898,26 @@ public sealed class Lz4Stream : Stream
         };
     }
 
-    /// <summary>A decoder's settings, those of <see cref="Lz4FrameDecompressionOptions"/> but a dictionary, whose decoders are not kept.</summary>
-    private readonly record struct DecoderKey(bool VerifyBlockChecksums, bool VerifyContentChecksum, bool LegacyFrames)
+    /// <summary>
+    /// A decoder's settings, those of <see cref="Lz4FrameDecompressionOptions"/> but a dictionary, whose
+    /// decoders are not kept; the degree as the decoder takes it, 0 and less the processors.
+    /// </summary>
+    private readonly record struct DecoderKey(bool VerifyBlockChecksums, bool VerifyContentChecksum, bool LegacyFrames, int Degree)
     {
         public static DecoderKey? Of(Lz4FrameDecompressionOptions options) => options.Dictionary.IsEmpty
-            ? new DecoderKey(options.VerifyBlockChecksums, options.VerifyContentChecksum, options.LegacyFrames)
+            ? new DecoderKey(
+                options.VerifyBlockChecksums,
+                options.VerifyContentChecksum,
+                options.LegacyFrames,
+                options.MaxDegreeOfParallelism > 0 ? options.MaxDegreeOfParallelism : Environment.ProcessorCount)
             : null;
 
-        public Lz4FrameDecompressionOptions Options() =>
-            new() { VerifyBlockChecksums = VerifyBlockChecksums, VerifyContentChecksum = VerifyContentChecksum, LegacyFrames = LegacyFrames };
+        public Lz4FrameDecompressionOptions Options() => new()
+        {
+            VerifyBlockChecksums = VerifyBlockChecksums,
+            VerifyContentChecksum = VerifyContentChecksum,
+            LegacyFrames = LegacyFrames,
+            MaxDegreeOfParallelism = Degree,
+        };
     }
 }

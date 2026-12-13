@@ -188,13 +188,28 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     /// What the end of the input means where the decoder stands, as liblzma's <c>LZMA_FINISH</c> finds:
     /// <see cref="XzError.None"/> at the file's end, otherwise why the input cannot end here.
     /// </summary>
-    internal XzError EndOfInput() => _stage switch
+    /// <remarks>
+    /// Any verdict but <see cref="XzError.None"/> is final, as a refusal of <see cref="Decompress"/> is,
+    /// and as <see cref="XzDecoder"/>'s: the decoder refuses every call after it with that verdict,
+    /// until <see cref="Reset"/>, and this gives it again.
+    /// </remarks>
+    internal XzError EndOfInput()
     {
-        Stage.End => XzError.None,
-        Stage.Failed => LastError,
-        Stage.Corrupt => XzError.CorruptData,
-        _ => XzError.Truncated,
-    };
+        XzError verdict = _stage switch
+        {
+            Stage.End => XzError.None,
+            Stage.Failed => LastError,
+            Stage.Corrupt => XzError.CorruptData,
+            _ => XzError.Truncated,
+        };
+
+        if (verdict != XzError.None && _stage != Stage.Failed)
+        {
+            Fail(verdict);
+        }
+
+        return verdict;
+    }
 
     private OperationStatus Fail(XzError error)
     {
@@ -475,7 +490,9 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
             if (!moveOnly && (_window.Length < required || (_pos + wanted > _window.Length && _window.Length < _windowLimit)))
             {
                 long size = Math.Max(required, Math.Min(_windowLimit, Math.Max((long)_window.Length * 2, 1 << 16)));
-                byte[] window = GC.AllocateUninitializedArray<byte>((int)size, pinned: true);
+                // Not pinned: the decoding pins it for its call (fixed), as XzDecoder's window. On the
+                // pinned heap, it could never be compacted, up to 1.5 GiB of it.
+                byte[] window = GC.AllocateUninitializedArray<byte>((int)size);
                 _window.AsSpan(_pos - keep, keep).CopyTo(window);
                 _window = window;
             }

@@ -14,6 +14,29 @@ namespace ManagedCompressions.Lz4.Tests;
 /// </summary>
 public sealed class Lz4StreamTests
 {
+    /// <summary>
+    /// The degree the options ask for is the decoder's, whether the stream makes it or takes it from the
+    /// pool, where decoders of other degrees wait: a decoder is kept with its degree.
+    /// </summary>
+    [Fact]
+    public void A_decompressing_stream_decodes_at_the_degree_its_options_ask_for()
+    {
+        byte[] content = Lz4BlockTests.Shaped(new Random(7), 300_000, 1);
+        byte[] frame = new byte[Lz4Frame.GetMaxCompressedLength(content.Length)];
+        frame = frame[..new Lz4FrameCompressor().Compress(content, frame)];
+        foreach (int degree in new[] { 4, 1, 4, 0, 2, 1, -1 })
+        {
+            using var stream = new Lz4Stream(new MemoryStream(frame), new Lz4FrameDecompressionOptions { MaxDegreeOfParallelism = degree });
+            Assert.Equal(degree > 0 ? degree : Environment.ProcessorCount, stream.Decoder!.Degree);
+            var read = new MemoryStream();
+            stream.CopyTo(read);
+            Assert.Equal(content, read.ToArray());
+        }
+
+        using var plain = new Lz4Stream(new MemoryStream(frame), CompressionMode.Decompress);
+        Assert.Equal(1, plain.Decoder!.Degree);
+    }
+
     [Theory]
     [InlineData(0, false)]
     [InlineData(1, true)]

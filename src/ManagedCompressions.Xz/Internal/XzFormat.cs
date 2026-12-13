@@ -148,6 +148,22 @@ internal sealed class IndexHash
         Records = default;
     }
 
+    /// <summary>For the tests: whether a SHA-256 state, a native handle, is held.</summary>
+    internal bool HoldsNativeState => _blocksHash is not null || _recordsHash is not null;
+
+    /// <summary>
+    /// Lets go of the SHA-256 states, native handles, once their stream is refused: kept otherwise, from
+    /// stream to stream, so that a warm codec allocates nothing. The sums stay; a list hashed again
+    /// starts anew.
+    /// </summary>
+    public void Release()
+    {
+        _blocksHash?.Dispose();
+        _blocksHash = null;
+        _recordsHash?.Dispose();
+        _recordsHash = null;
+    }
+
     /// <summary>A block as decoded: <c>lzma_index_hash_append</c>.</summary>
     public void AppendBlock(ulong unpadded, ulong uncompressed) => Append(ref Blocks, _blockPairs, ref _blocksHash, unpadded, uncompressed);
 

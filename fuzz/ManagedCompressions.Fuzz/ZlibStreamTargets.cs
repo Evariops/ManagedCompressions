@@ -57,6 +57,9 @@ internal static class ZlibStreamTargets
         var content = new MemoryStream();
         int at = 0;
         OperationStatus status;
+
+        // Its own draws, so that the seed's pieces and rooms are those of the inputs kept before.
+        var empty = new Random(input[1]);
         for (int call = 0; ; call++)
         {
             int piece = ((flags >> 2) & 3) switch
@@ -67,9 +70,9 @@ internal static class ZlibStreamTargets
             };
             int room = Size(random, MaxRoom);
             bool low = random.Next(2) == 0;
-            Span<byte> src = low ? Source.AtStart(piece) : Source.AtEnd(piece);
+            Span<byte> src = Verdicts.OrDefault(low ? Source.AtStart(piece) : Source.AtEnd(piece), empty);
             stream.Slice(at, piece).CopyTo(src);
-            Span<byte> dst = low ? Destination.AtEnd(room) : Destination.AtStart(room);
+            Span<byte> dst = Verdicts.OrDefault(low ? Destination.AtEnd(room) : Destination.AtStart(room), empty);
             status = decoder.Decompress(src, dst, out int consumed, out int written);
             string where = $"{format}, call {call}: {piece} bytes at {at} into {room}";
             if (consumed < 0 || consumed > piece || written < 0 || written > room)
@@ -103,6 +106,11 @@ internal static class ZlibStreamTargets
             {
                 throw new FuzzFailure($"{where}: no end");
             }
+        }
+
+        if (status == OperationStatus.InvalidData)
+        {
+            Verdicts.RefusesAgain(decoder.Decompress, stream[at..], Destination.AtEnd(empty.Next(0, 300)), $"ZlibStreamDecoder ({format})");
         }
 
         string verdict = $"{format}: managed {status} ({decoder.LastError}), zlib-ng {expected.Status} ({expected.Error})";

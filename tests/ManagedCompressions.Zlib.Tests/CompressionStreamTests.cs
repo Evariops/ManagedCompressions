@@ -137,7 +137,10 @@ public sealed class CompressionStreamTests
                 Assert.Throws<InvalidDataException>(() => Read(damaged, format, new Random(1)));
             }
 
-            Assert.Throws<InvalidDataException>(() => Read([], format == ZlibFormat.Deflate ? ZlibFormat.Zlib : format, new Random(1)));
+            Assert.Throws<InvalidDataException>(() => Read(compressed[..1], format, new Random(1)));
+
+            // Nothing at all reads as empty, as .NET's streams read it.
+            Assert.Empty(Read([], format, new Random(1)));
         }
 
         // A preset dictionary: FDICT, then the dictionary's Adler-32.
@@ -171,6 +174,37 @@ public sealed class CompressionStreamTests
                 Assert.True(fresh.AsSpan().SequenceEqual(WriteWith(CompressionLevel.Optimal, data, format)), $"{format}: a pooled encoder writes otherwise");
                 Assert.True(data.AsSpan().SequenceEqual(Read(fresh, format, random)), $"{format}: a pooled decoder reads otherwise");
             }
+        }
+    }
+
+    /// <summary>
+    /// A stream of each format cut short, or with a byte changed, read again after its refusal, as a retry policy
+    /// around a read loop does: the same refusal each time, nothing more given out (see
+    /// <see cref="ManagedCompressions.Tests.ReadsAfterARefusal"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task A_stream_read_again_after_its_refusal_is_refused_again_with_nothing_more_given_out()
+    {
+        byte[] content = DataKinds.Generate("text", 1_500_000, 9);
+        foreach (ZlibFormat format in new[] { ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip })
+        {
+            await ManagedCompressions.Tests.ReadsAfterARefusal.CheckAsync(
+                s => new ZlibCompressionStream(s, CompressionMode.Decompress, format), content, WriteWith(CompressionLevel.Optimal, content, format));
+        }
+    }
+
+    /// <summary>
+    /// An underlying stream that holds nothing at all reads as empty, through every read, as .NET's
+    /// streams read it; the first byte of a stream alone is still refused (see
+    /// <see cref="ManagedCompressions.Tests.EmptyUnderlyingStreams"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task An_empty_underlying_stream_reads_as_empty()
+    {
+        foreach (ZlibFormat format in new[] { ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip })
+        {
+            await ManagedCompressions.Tests.EmptyUnderlyingStreams.CheckAsync(
+                s => new ZlibCompressionStream(s, CompressionMode.Decompress, format), WriteWith(CompressionLevel.Optimal, new byte[1000], format));
         }
     }
 

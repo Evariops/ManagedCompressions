@@ -497,6 +497,32 @@ public sealed class Lz4FrameDecoderTests
         Assert.False(Lz4Frame.TryGetFrameInfo(frame.AsSpan(0, 18), out _));
     }
 
+    /// <summary>
+    /// Legacy and skippable frames declare no block size: <see cref="Lz4BlockSize.None"/>, whether the
+    /// header is read on its own or by the decoder; and no frame is written with it.
+    /// </summary>
+    [Fact]
+    public void FramesWithoutADescriptorDeclareNoBlockSize()
+    {
+        byte[] legacy = [0x02, 0x21, 0x4C, 0x18, 0x02, 0x00, 0x00, 0x00, 0x10, 0x41];
+        byte[] skippable = [0x53, 0x2A, 0x4D, 0x18, 0x03, 0x00, 0x00, 0x00, 1, 2, 3];
+        foreach ((byte[] frame, Lz4FrameKind kind) in new[] { (legacy, Lz4FrameKind.Legacy), (skippable, Lz4FrameKind.Skippable) })
+        {
+            Assert.True(Lz4Frame.TryGetFrameInfo(frame, out Lz4FrameInfo info));
+            Assert.Equal(kind, info.Kind);
+            Assert.Equal(Lz4BlockSize.None, info.BlockSize);
+
+            var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { LegacyFrames = true });
+            byte[] output = new byte[16];
+            decoder.Decompress(frame.AsSpan(0, frame.Length - 1), output, out _, out _);
+            Assert.Equal(kind, decoder.CurrentFrame?.Kind);
+            Assert.Equal(Lz4BlockSize.None, decoder.CurrentFrame?.BlockSize);
+        }
+
+        Assert.Equal(0, (int)Lz4BlockSize.None);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new Lz4FrameCompressionOptions { BlockSize = Lz4BlockSize.None });
+    }
+
     [Fact]
     public void LegacyFramesAreReadOnRequest()
     {

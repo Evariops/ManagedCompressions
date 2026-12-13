@@ -4,7 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
-using ManagedCompressions.Xz.Internal;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Xz;
 
@@ -32,7 +32,9 @@ namespace ManagedCompressions.Xz;
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the
 /// underlying stream. The end of the underlying stream ends this one between streams, after padding of
 /// a multiple of four bytes; anywhere else, the read throws <see cref="InvalidDataException"/>, as for
-/// any data that is not <c>.xz</c>, with the verdict liblzma gives at the end of its input. With a
+/// any data that is not <c>.xz</c>, with the verdict liblzma gives at the end of its input. An
+/// underlying stream that holds nothing at all reads as empty, as .NET's streams and the other
+/// libraries' read it, where the <c>xz</c> program refuses it. With a
 /// <see cref="XzDecompressionOptions.MaxDegreeOfParallelism"/> above 1, the blocks of <c>xz -T</c>
 /// decode on the thread pool while the next ones are read (<see cref="XzDecoder"/>).
 /// </para>
@@ -76,7 +78,10 @@ public sealed class XzStream : Stream
     private int _inputEnd;
     private bool _ended;
 
-    /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
+    /// <summary>Whether the underlying stream has given a byte yet: one that gives none reads as empty.</summary>
+    private bool _inputSeen;
+
+    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
 
     /// <summary>
@@ -361,9 +366,11 @@ public sealed class XzStream : Stream
         Stream stream = EnsureOpen();
         XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
         Begin();
-        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? content = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 if (_inputStart == _inputEnd && !_ended)
@@ -387,7 +394,11 @@ public sealed class XzStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(content);
+            if (content is not null)
+            {
+                ArrayPool<byte>.Shared.Return(content);
+            }
+
             End();
         }
     }
@@ -533,7 +544,9 @@ public sealed class XzStream : Stream
     /// operation its buffer and its codec, which the garbage collector then takes, rather than return
     /// them to their pools, where the underlying stream could still be filling or sending the buffer, and
     /// another stream would take the codec the operation still uses; nor does it end the
-    /// stream, whose bytes would go through the same buffer.
+    /// stream, whose bytes would go through the same buffer. Nor does it end a stream a write threw
+    /// into while compressing, a block's compression on a worker included: that content is lost, and
+    /// the stream is left cut short, which readers refuse, rather than whole without it.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
@@ -541,9 +554,10 @@ public sealed class XzStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && _stream is { } stream && _encoder is { Failed: false })
             {
-                // The stream's end: its last block, index and footer.
+                // The stream's end: its last block, index and footer. Not after a write that threw while
+                // compressing, which lost content: the stream is left cut short, which readers refuse.
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
                 do
@@ -557,7 +571,7 @@ public sealed class XzStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = _encoder?.Failed != true;
         }
         finally
         {
@@ -587,7 +601,7 @@ public sealed class XzStream : Stream
         bool ended = false;
         try
         {
-            if (holds && _stream is { } stream && _encoder is not null)
+            if (holds && _stream is { } stream && _encoder is { Failed: false })
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
@@ -602,7 +616,7 @@ public sealed class XzStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = _encoder?.Failed != true;
         }
         finally
         {
@@ -702,6 +716,7 @@ public sealed class XzStream : Stream
         _inputStart = 0;
         _inputEnd = read;
         _ended = read == 0;
+        _inputSeen |= read > 0;
     }
 
     /// <summary>Decodes what input there is into <paramref name="buffer"/>: whether the read is over, with what it wrote.</summary>
@@ -711,7 +726,7 @@ public sealed class XzStream : Stream
         _inputStart += consumed;
         if (status == OperationStatus.InvalidData)
         {
-            throw new InvalidDataException($"The data is not valid .xz: {decoder.LastError}.");
+            throw Refusal(decoder.LastError);
         }
 
         if (written > 0)
@@ -724,14 +739,23 @@ public sealed class XzStream : Stream
             return false;
         }
 
-        // The end of the underlying stream: between streams, or a verdict.
+        if (!_inputSeen)
+        {
+            // Nothing at all, rather than data cut short: read as empty, as .NET's streams and the other
+            // libraries' read it. The decoder, whose verdict would be liblzma's refusal, is not asked.
+            return true;
+        }
+
+        // The end of the underlying stream: between streams, or a verdict, which is final. A read after
+        // it finds the decoder refusing, with the same verdict.
         XzError error = decoder.EndOfInput();
-        return error == XzError.None
-            ? true
-            : throw new InvalidDataException(error == XzError.Truncated
-                ? "The .xz data ends inside a stream."
-                : $"The data is not valid .xz: {error}.");
+        return error == XzError.None ? true : throw Refusal(error);
     }
+
+    /// <summary>The exception for the decoder's verdict, the same however many reads ask.</summary>
+    private static InvalidDataException Refusal(XzError error) => new(error == XzError.Truncated
+        ? "The .xz data ends inside a stream."
+        : $"The data is not valid .xz: {error}.");
 
     private Stream EnsureOpen() => _stream ?? throw new ObjectDisposedException(nameof(XzStream));
 

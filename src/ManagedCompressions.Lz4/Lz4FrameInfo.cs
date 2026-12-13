@@ -3,6 +3,13 @@ namespace ManagedCompressions.Lz4;
 /// <summary>The largest content an LZ4 frame's block holds: the descriptor's Block Maximum Size, with its code as value.</summary>
 public enum Lz4BlockSize
 {
+    /// <summary>
+    /// No block size declared: the <see cref="Lz4FrameInfo.BlockSize"/> of a legacy frame, whose blocks
+    /// hold 8 MiB at most, and of a skippable frame, which has no blocks. Not a size a frame can be
+    /// written with.
+    /// </summary>
+    None = 0,
+
     /// <summary>64 KiB: lz4frame's default.</summary>
     Max64KB = 4,
 
@@ -50,7 +57,11 @@ public readonly struct Lz4FrameInfo
     /// <summary>The bytes of the header: magic number and descriptor, 7 to 19 for an LZ4 frame, 8 for a skippable one, 4 for a legacy one.</summary>
     public int HeaderLength { get; }
 
-    /// <summary>The largest content a block holds (8 MiB for a legacy frame, which this enumeration does not name).</summary>
+    /// <summary>
+    /// The largest content a block holds, as the descriptor of an LZ4 frame declares it;
+    /// <see cref="Lz4BlockSize.None"/> for a legacy frame, whose blocks hold 8 MiB at most, and for a
+    /// skippable frame.
+    /// </summary>
     public Lz4BlockSize BlockSize { get; }
 
     /// <summary>Whether each block decodes on its own, rather than from the 64 KiB of content before it.</summary>

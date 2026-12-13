@@ -80,7 +80,8 @@ internal sealed unsafe class LzWindow
     /// </summary>
     public bool Prepare(uint beforeSize, uint dictSize, uint afterSize, uint matchLenMax, uint niceLen, LzmaMatchFinder kind, uint depth)
     {
-        if (dictSize < 4096 || dictSize > (1u << 30) + (1u << 29) || niceLen > matchLenMax)
+        if (dictSize < 4096 || dictSize > LzmaOptions.MaxDictionarySize || niceLen > matchLenMax
+            || (((uint)kind & 0x10) != 0 && dictSize > LzmaOptions.MaxBinaryTreeDictionarySize))
         {
             return false;
         }
@@ -450,6 +451,7 @@ internal sealed unsafe class LzWindow
             uint temp = HashTable[cur[0]] ^ cur[1];
             uint hash2 = temp & Hash2Mask;
             uint hashValue = (temp ^ ((uint)cur[2] << 8)) & HashMask;
+            HashedAt(hash2, Fix3HashSize + hashValue);
             uint delta2 = pos - hash[hash2];
             uint curMatch = hash[Fix3HashSize + hashValue];
             hash[hash2] = pos;
@@ -464,6 +466,7 @@ internal sealed unsafe class LzWindow
                 count = 1;
                 if (lenBest == lenLimit)
                 {
+                    Bounds.Index((nint)CyclicPos, _son.Length);
                     son[CyclicPos] = curMatch;
                     MovePos();
                     return 1;
@@ -495,9 +498,11 @@ internal sealed unsafe class LzWindow
                 uint temp = HashTable[cur[0]] ^ cur[1];
                 uint hash2 = temp & Hash2Mask;
                 uint hashValue = (temp ^ ((uint)cur[2] << 8)) & HashMask;
+                HashedAt(hash2, Fix3HashSize + hashValue);
                 uint curMatch = hash[Fix3HashSize + hashValue];
                 hash[hash2] = pos;
                 hash[Fix3HashSize + hashValue] = pos;
+                Bounds.Index((nint)CyclicPos, _son.Length);
                 son[CyclicPos] = curMatch;
                 MovePos();
             }
@@ -520,6 +525,7 @@ internal sealed unsafe class LzWindow
             byte* cur = buffer + ReadPos;
             uint pos = ReadPos + Offset;
             Hash4(cur, out uint hash2, out uint hash3, out uint hashValue);
+            HashedAt(hash2, Fix3HashSize + hash3, Fix4HashSize + hashValue);
             uint delta2 = pos - hash[hash2];
             uint delta3 = pos - hash[Fix3HashSize + hash3];
             uint curMatch = hash[Fix4HashSize + hashValue];
@@ -550,6 +556,7 @@ internal sealed unsafe class LzWindow
                 m[count - 1].Len = lenBest;
                 if (lenBest == lenLimit)
                 {
+                    Bounds.Index((nint)CyclicPos, _son.Length);
                     son[CyclicPos] = curMatch;
                     MovePos();
                     return count;
@@ -584,15 +591,27 @@ internal sealed unsafe class LzWindow
                 byte* cur = buffer + ReadPos;
                 uint pos = ReadPos + Offset;
                 Hash4(cur, out uint hash2, out uint hash3, out uint hashValue);
+                HashedAt(hash2, Fix3HashSize + hash3, Fix4HashSize + hashValue);
                 uint curMatch = hash[Fix4HashSize + hashValue];
                 hash[hash2] = pos;
                 hash[Fix3HashSize + hash3] = pos;
                 hash[Fix4HashSize + hashValue] = pos;
                 PrefetchNext(cur, pos, hash, son, tree: false);
+                Bounds.Index((nint)CyclicPos, _son.Length);
                 son[CyclicPos] = curMatch;
                 MovePos();
             }
             while (--amount != 0);
+        }
+    }
+
+    /// <summary>Asserts that the hash table's entries at <paramref name="indices"/> are in it: the hashes are masked into it.</summary>
+    [System.Diagnostics.Conditional("DEBUG")]
+    private void HashedAt(params ReadOnlySpan<uint> indices)
+    {
+        foreach (uint index in indices)
+        {
+            Bounds.Index((nint)index, _hash.Length);
         }
     }
 
@@ -643,6 +662,7 @@ internal sealed unsafe class LzWindow
         uint depth = Depth;
         uint cyclicPos = CyclicPos;
         uint cyclicSize = CyclicSize;
+        Bounds.Index((nint)cyclicPos, _son.Length);
         son[cyclicPos] = curMatch;
         while (true)
         {
@@ -653,7 +673,12 @@ internal sealed unsafe class LzWindow
             }
 
             byte* pb = cur - delta;
-            curMatch = son[cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0)];
+            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
+
+            // SAFETY: a candidate less than the cycle back is a position the window filled, whose link the
+            // table has, grown with the positions (Grow).
+            Bounds.Index((nint)link, _son.Length);
+            curMatch = son[link];
             if (pb[lenBest] == cur[lenBest] && pb[0] == cur[0])
             {
                 uint len = CompareLength(pb, cur, 1, lenLimit);
@@ -687,6 +712,7 @@ internal sealed unsafe class LzWindow
             byte* cur = buffer + ReadPos;
             uint pos = ReadPos + Offset;
             uint hashValue = (uint)(cur[0] | (cur[1] << 8));
+            HashedAt(hashValue);
             uint curMatch = hash[hashValue];
             hash[hashValue] = pos;
             uint count = (uint)(BtFind(lenLimit, pos, cur, curMatch, son, m, 1) - m);
@@ -712,6 +738,7 @@ internal sealed unsafe class LzWindow
             uint temp = HashTable[cur[0]] ^ cur[1];
             uint hash2 = temp & Hash2Mask;
             uint hashValue = (temp ^ ((uint)cur[2] << 8)) & HashMask;
+            HashedAt(hash2, Fix3HashSize + hashValue);
             uint delta2 = pos - hash[hash2];
             uint curMatch = hash[Fix3HashSize + hashValue];
             hash[hash2] = pos;
@@ -753,6 +780,7 @@ internal sealed unsafe class LzWindow
             byte* cur = buffer + ReadPos;
             uint pos = ReadPos + Offset;
             Hash4(cur, out uint hash2, out uint hash3, out uint hashValue);
+            HashedAt(hash2, Fix3HashSize + hash3, Fix4HashSize + hashValue);
             uint delta2 = pos - hash[hash2];
             uint delta3 = pos - hash[Fix3HashSize + hash3];
             uint curMatch = hash[Fix4HashSize + hashValue];
@@ -819,6 +847,7 @@ internal sealed unsafe class LzWindow
                 if (hashBytes == 2)
                 {
                     uint hashValue = (uint)(cur[0] | (cur[1] << 8));
+                    HashedAt(hashValue);
                     curMatch = hash[hashValue];
                     hash[hashValue] = pos;
                 }
@@ -827,6 +856,7 @@ internal sealed unsafe class LzWindow
                     uint temp = HashTable[cur[0]] ^ cur[1];
                     uint hash2 = temp & Hash2Mask;
                     uint hashValue = (temp ^ ((uint)cur[2] << 8)) & HashMask;
+                    HashedAt(hash2, Fix3HashSize + hashValue);
                     curMatch = hash[Fix3HashSize + hashValue];
                     hash[hash2] = pos;
                     hash[Fix3HashSize + hashValue] = pos;
@@ -834,6 +864,7 @@ internal sealed unsafe class LzWindow
                 else
                 {
                     Hash4(cur, out uint hash2, out uint hash3, out uint hashValue);
+                    HashedAt(hash2, Fix3HashSize + hash3, Fix4HashSize + hashValue);
                     curMatch = hash[Fix4HashSize + hashValue];
                     hash[hash2] = pos;
                     hash[Fix3HashSize + hash3] = pos;
@@ -854,6 +885,7 @@ internal sealed unsafe class LzWindow
         uint depth = Depth;
         uint cyclicPos = CyclicPos;
         uint cyclicSize = CyclicSize;
+        Bounds.Range((nint)(cyclicPos << 1), 2, _son.Length);
         uint* ptr0 = son + (cyclicPos << 1) + 1;
         uint* ptr1 = son + (cyclicPos << 1);
         uint len0 = 0;
@@ -868,7 +900,12 @@ internal sealed unsafe class LzWindow
                 return matches;
             }
 
-            uint* pair = son + ((cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0)) << 1);
+            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
+
+            // SAFETY: a candidate less than the cycle back is a position the window filled, whose pair
+            // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
+            Bounds.Range((nint)(link << 1), 2, _son.Length);
+            uint* pair = son + (link << 1);
             byte* pb = cur - delta;
             uint len = Math.Min(len0, len1);
             if (pb[len] == cur[len])
@@ -912,6 +949,7 @@ internal sealed unsafe class LzWindow
         uint depth = Depth;
         uint cyclicPos = CyclicPos;
         uint cyclicSize = CyclicSize;
+        Bounds.Range((nint)(cyclicPos << 1), 2, _son.Length);
         uint* ptr0 = son + (cyclicPos << 1) + 1;
         uint* ptr1 = son + (cyclicPos << 1);
         uint len0 = 0;
@@ -926,7 +964,12 @@ internal sealed unsafe class LzWindow
                 return;
             }
 
-            uint* pair = son + ((cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0)) << 1);
+            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
+
+            // SAFETY: a candidate less than the cycle back is a position the window filled, whose pair
+            // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
+            Bounds.Range((nint)(link << 1), 2, _son.Length);
+            uint* pair = son + (link << 1);
             byte* pb = cur - delta;
             uint len = Math.Min(len0, len1);
             if (pb[len] == cur[len])

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using ManagedCompressions.Internal;
 using static ManagedCompressions.Zlib.Internal.DecodeTable;
 
 namespace ManagedCompressions.Zlib.Internal;
@@ -168,9 +169,7 @@ internal sealed unsafe partial class CompressEngine
         ulong bits = o.Bits;
         int count = o.Count;
         byte* next = o.Next;
-
-        // Eight bytes stored at a time while 16 bytes of room remain: a symbol takes 48 bits at most.
-        byte* fastEnd = o.End - 16;
+        byte* end = o.End;
         for (int i = 0; i < symbols; i++)
         {
             uint s = buffer[i];
@@ -211,7 +210,10 @@ internal sealed unsafe partial class CompressEngine
                 count += codeLength + extraCount;
             }
 
-            if (next <= fastEnd)
+            // Eight bytes stored at a time while 16 bytes of room remain: a symbol takes 48 bits at most.
+            // Near the end, a byte at a time, each checked: the room is the block's exact cost, which
+            // WriteBlock checked against the bits it counted.
+            if (end - next >= 16)
             {
                 Unsafe.WriteUnaligned(next, bits);
                 next += count >> 3;
@@ -222,6 +224,7 @@ internal sealed unsafe partial class CompressEngine
             {
                 while (count >= 8)
                 {
+                    Invariant.Require(next < end);
                     *next++ = (byte)bits;
                     bits >>= 8;
                     count -= 8;
@@ -237,7 +240,7 @@ internal sealed unsafe partial class CompressEngine
         Put(ref o, (uint)(literalCodes[256]), literalLengths[256]);
     }
 
-    /// <summary>Writes <paramref name="count"/> bits, below 32, then the whole bytes they complete.</summary>
+    /// <summary>Writes <paramref name="count"/> bits, below 32, then the whole bytes they complete, each checked against the end.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Put(ref BitOutput o, uint value, int count)
     {
@@ -245,6 +248,7 @@ internal sealed unsafe partial class CompressEngine
         o.Count += count;
         while (o.Count >= 8)
         {
+            Invariant.Require(o.Next < o.End);
             *o.Next++ = (byte)o.Bits;
             o.Bits >>= 8;
             o.Count -= 8;

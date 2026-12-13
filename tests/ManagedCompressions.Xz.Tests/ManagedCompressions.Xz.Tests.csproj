@@ -18,7 +18,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="../Shared/DisposalDuringACall.cs" Link="Shared/DisposalDuringACall.cs" />
+    <!-- What the tests of every library check of their streams alike (tests/Shared). -->
+    <Compile Include="../Shared/*.cs" Link="Shared/%(Filename)%(Extension)" />
   </ItemGroup>
 
   <ItemGroup>

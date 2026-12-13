@@ -1,4 +1,4 @@
-# Sourced by build-lz4.sh and lz4-testdata.sh: lz4's sources, downloaded once into tools/native-ref/out/
+# Sourced by build-lz4.sh: lz4's sources, downloaded once into tools/native-ref/out/
 # and checked against their SHA-256, or LZ4_SRC=<dir> for an extracted tree. Sets `out`, `lz4_version`
 # and `lz4_src`. lz4 publishes no release tarball of its own: this is GitHub's archive of the tag.
 

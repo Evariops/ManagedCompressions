@@ -330,11 +330,15 @@ internal static unsafe class BrotliTargets
         int position = 0;
         OperationStatus status;
         int steps = 0;
+
+        // Its own draws, so that the seed's pieces and rooms are those of the inputs kept before.
+        var empty = new Random(input[0]);
         do
         {
             int piece = Math.Min(stream.Length - position, random.Next(3) == 0 ? random.Next(0, 8) : random.Next(0, 1 << 16));
             int room = random.Next(4) == 0 ? random.Next(0, 8) : random.Next(0, buffer.Length);
-            status = decoder.Decompress(stream.Slice(position, piece), buffer.AsSpan(0, room), out int consumed, out int written);
+            ReadOnlySpan<byte> source = piece == 0 && empty.Next(2) == 0 ? default : stream.Slice(position, piece);
+            status = decoder.Decompress(source, Verdicts.OrDefault(buffer.AsSpan(0, room), empty), out int consumed, out int written);
             content.AddRange(buffer.AsSpan(0, written));
             position += consumed;
             if (content.Count > MaxContent || ++steps > 10_000_000)
@@ -343,6 +347,11 @@ internal static unsafe class BrotliTargets
             }
         }
         while (status == OperationStatus.DestinationTooSmall || (status == OperationStatus.NeedMoreData && position < stream.Length));
+
+        if (status == OperationStatus.InvalidData)
+        {
+            Verdicts.RefusesAgain(decoder.Decompress, stream[position..], buffer.AsSpan(0, empty.Next(0, 300)), "BrotliStreamDecoder");
+        }
 
         string verdict = $"managed {status} ({decoder.LastError}), {position} consumed, {content.Count} written; one-shot {expectedStatus} ({Decompressor.LastError}), {expectedConsumed} consumed, {expectedWritten} written";
         switch (expectedStatus)

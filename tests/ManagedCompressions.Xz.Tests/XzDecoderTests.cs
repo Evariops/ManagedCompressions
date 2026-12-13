@@ -220,7 +220,10 @@ public sealed class XzDecoderTests
         Assert.Throws<InvalidDataException>(() => ReadAll(file.AsSpan(0, file.Length - 1).ToArray()));
         Assert.Throws<InvalidDataException>(() => ReadAll([.. file, 1]));
         Assert.Throws<InvalidDataException>(() => ReadAll([.. file, 0, 0]));
-        Assert.Throws<InvalidDataException>(() => ReadAll([]));
+        Assert.Throws<InvalidDataException>(() => ReadAll(file[..1]));
+
+        // Nothing at all reads as empty, as .NET's streams read it; the xz program refuses it.
+        Assert.Empty(ReadAll([]));
         Assert.Equal(expected.Length, ReadAll([.. file, 0, 0, 0, 0]).Length);
 
     }
