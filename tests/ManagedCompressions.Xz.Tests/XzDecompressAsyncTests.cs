@@ -102,4 +102,43 @@ public sealed class XzDecompressAsyncTests
         await cancelled.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await new XzDecompressor().DecompressAsync(file, new byte[data.Length], 4, cancelled.Token));
     }
+
+    /// <summary>
+    /// Every error comes in the task, as an async method's, whichever path finds it: the pass on the
+    /// calling thread (a file cut short, blocks without sizes, one thread), the workers (a block left to
+    /// them that fails), a destination too small, a token cancelled before the call. None is thrown by
+    /// the call itself.
+    /// </summary>
+    [Fact]
+    public async Task EveryErrorComesInTheTask()
+    {
+        var random = new Random(71);
+        byte[] data = Shapes.Make(random, 600_000, 2);
+        byte[] sized = XzSamples.Encode(data, 1, Check.Crc64, 0, 0, XzSamples.Layout.Threads, random);
+        byte[] unsized = XzSamples.Encode(data, 1, Check.Crc64, 0, 0, XzSamples.Layout.Blocks, random);
+        byte[] damaged = (byte[])sized.Clone();
+        damaged[damaged.Length / 2] ^= 0x40;
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        foreach (int degree in (int[])[1, 4])
+        {
+            foreach ((byte[] file, int room, CancellationToken token, Type expected) in new (byte[], int, CancellationToken, Type)[]
+            {
+                (sized[..^7], data.Length, default, typeof(InvalidDataException)),
+                (unsized[..^7], data.Length, default, typeof(InvalidDataException)),
+                (damaged, data.Length, default, typeof(InvalidDataException)),
+                (sized, data.Length - 1, default, typeof(ArgumentException)),
+                (unsized, data.Length - 1, default, typeof(ArgumentException)),
+                (sized, data.Length, cancelled.Token, typeof(TaskCanceledException)),
+            })
+            {
+                var decompressor = new XzDecompressor();
+                ValueTask<int> call = default;
+                Exception? thrown = Record.Exception(() => call = decompressor.DecompressAsync(file, new byte[room], degree, token));
+                Assert.True(thrown is null, $"degree {degree}, {expected.Name}: the call threw {thrown?.GetType().Name}");
+                Exception? faulted = await Record.ExceptionAsync(async () => await call);
+                Assert.IsType(expected, faulted, exactMatch: false);
+            }
+        }
+    }
 }
