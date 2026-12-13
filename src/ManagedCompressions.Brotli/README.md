@@ -14,7 +14,7 @@ fully managed C#.
 - Both are at least as fast as the brotli .NET ships at every quality (see [Performance](#performance)):
   the compressor 1.00 to 1.29× on a sample of the Silesia corpus and 1.03 to 21× on JSON records of 800
   bytes; the decompressor 1.07 to 1.37× on the Silesia corpus and 1.06 to 1.10× on the JSON records.
-- A warm compressor or decompressor allocates nothing.
+- A warm compressor or decompressor allocates nothing; a stream takes its codec from a pool.
 
 ManagedCompressions.Brotli is an independent implementation of the format. It is not affiliated with the
 brotli project or with Google.
@@ -111,6 +111,13 @@ using (var output = new BrotliCompressionStream(file, CompressionLevel.Optimal))
 using var reader = new BrotliCompressionStream(compressedFile, CompressionMode.Decompress);
 reader.CopyTo(destination);   // InvalidDataException for an invalid or truncated stream
 ```
+
+A stream takes its encoder or decoder from a pool the library keeps, and gives it back, reset, once
+disposed of: a stream per request or per file reuses the tables and buffers of the streams before it,
+some 10 MiB at the default quality, and allocates nothing but itself. Its buffer comes from the shared
+array pool. The pool keeps at most 24 MiB of an encoder: one that holds more, after a few megabytes of
+content at the default quality or from the start at quality 9, lets go of its tables, which its next
+stream builds again.
 
 Underneath, `BrotliStreamEncoder` and `BrotliStreamDecoder` work piece by piece, as `System.IO.Compression`'s
 `BrotliEncoder` and `BrotliDecoder` do:

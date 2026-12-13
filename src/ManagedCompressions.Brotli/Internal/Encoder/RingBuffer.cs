@@ -27,6 +27,9 @@ internal sealed unsafe class RingBuffer
     /// <summary>The window's mask.</summary>
     public uint Mask { get; private set; }
 
+    /// <summary>The bytes the ring buffer holds.</summary>
+    public long RetainedBytes => _array.Length;
+
     /// <summary>The position to write at, its bit 31 set past the first lap.</summary>
     public uint Pos { get; private set; }
 

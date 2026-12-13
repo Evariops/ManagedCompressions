@@ -13,6 +13,9 @@ internal sealed unsafe class OnePassArena
 {
     public readonly byte[] Buffer = GC.AllocateArray<byte>(Size, pinned: true);
 
+    /// <summary>The bytes the arena holds.</summary>
+    public long RetainedBytes => Buffer.Length;
+
     private const int LitDepthOffset = 0;
     private const int LitBitsOffset = LitDepthOffset + 256;
     private const int CmdDepthOffset = LitBitsOffset + (256 * 2);

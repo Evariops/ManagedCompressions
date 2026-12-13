@@ -27,7 +27,7 @@ namespace ManagedCompressions.Brotli;
 /// thread-safe: use one per thread.
 /// </para>
 /// </remarks>
-public sealed unsafe class BrotliStreamDecoder : IDisposable
+public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 {
     private const int CompactThreshold = 1 << 16;
 
@@ -53,14 +53,33 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable
     /// <summary>The input the decoder keeps between calls, for the tests.</summary>
     internal long BufferedInput => _inputLength;
 
+    /// <summary>The bytes the decoder holds: its tables, and the buffers it rented.</summary>
+    internal long RetainedBytes => (long)_input.Length + _history.Length + _decoder.RetainedBytes;
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
     /// <summary>Returns the buffers to <see cref="ArrayPool{T}.Shared"/>; the decoder takes new ones if it is used again.</summary>
     public void Dispose()
+    {
+        ReturnBuffers();
+        Reset();
+    }
+
+    /// <summary>
+    /// Returns the input and history buffers to <see cref="ArrayPool{T}.Shared"/>, whatever their size,
+    /// rather than hold them while the decoder waits for another stream: it keeps its tables, and rents
+    /// its buffers again for its next stream.
+    /// </summary>
+    void IPooledCodec.Trim(long limit) => ReturnBuffers();
+
+    void IPooledCodec.Reset() => Reset();
+
+    private void ReturnBuffers()
     {
         Return(_input);
         Return(_history);
         _input = [];
         _history = [];
-        Reset();
     }
 
     private static void Return(byte[] array)

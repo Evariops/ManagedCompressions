@@ -26,6 +26,9 @@ internal sealed unsafe class TwoPassArena
     public readonly uint[] CommandArray = GC.AllocateUninitializedArray<uint>(BlockSize, pinned: true);
     public readonly byte[] LiteralArray = GC.AllocateUninitializedArray<byte>(BlockSize, pinned: true);
 
+    /// <summary>The bytes the arena holds.</summary>
+    public long RetainedBytes => (long)Buffer.Length + (4L * CommandArray.Length) + LiteralArray.Length;
+
     public TwoPassArena()
     {
         byte* b = (byte*)Unsafe.AsPointer(ref Buffer[0]);

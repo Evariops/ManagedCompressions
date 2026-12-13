@@ -789,6 +789,21 @@ internal sealed unsafe class MetaBlockStorage
     private readonly PinnedBuffer<HistogramDistance> _distanceHistogram = new();
     private readonly byte* _fixedBase;
 
+    /// <summary>The bytes the storage's arenas hold.</summary>
+    public long RetainedBytes
+    {
+        get
+        {
+            long bytes = _tree.Bytes + _fixed.Bytes + _rleSymbols.Bytes + _literalHistogram.Bytes + _commandHistogram.Bytes + _distanceHistogram.Bytes;
+            for (int i = 0; i < _depths.Length; i++)
+            {
+                bytes += _depths[i].Bytes + _bits[i].Bytes;
+            }
+
+            return bytes;
+        }
+    }
+
     private const int ContextMapSymbols = Prefix.MaxBlockTypes + 16;
     private const int CodesOffset = 0;
     private const int CodesSize = ((Prefix.MaxBlockTypes + 2 + Prefix.NumBlockLengthSymbols) * 3) + 8;

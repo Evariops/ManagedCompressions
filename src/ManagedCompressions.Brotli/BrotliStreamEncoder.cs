@@ -25,7 +25,7 @@ namespace ManagedCompressions.Brotli;
 /// not thread-safe: use one per thread.
 /// </para>
 /// </remarks>
-public sealed unsafe class BrotliStreamEncoder
+public sealed unsafe class BrotliStreamEncoder : IPooledCodec
 {
     private const int OperationProcess = 0;
     private const int OperationFlush = 1;
@@ -127,6 +127,28 @@ public sealed unsafe class BrotliStreamEncoder
 
     /// <summary>Starts a new stream, with the same parameters, the tables and buffers kept.</summary>
     public void Reset() => _initialized = false;
+
+    /// <summary>The bytes the encoder's tables and buffers hold.</summary>
+    internal long RetainedBytes => _tinyArray.Length + (_state?.RetainedBytes ?? 0) + (_fast?.RetainedBytes ?? 0);
+
+    long IPooledCodec.RetainedBytes => RetainedBytes;
+
+    /// <summary>
+    /// Lets go of all of the tables and buffers when they hold more than <paramref name="limit"/>: the next
+    /// stream builds them again, as a new encoder does. The tables a quality needs and the buffers a large
+    /// stream grew are not told apart.
+    /// </summary>
+    void IPooledCodec.Trim(long limit)
+    {
+        if (RetainedBytes > limit)
+        {
+            _state = null;
+            _fast = null;
+            _initialized = false;
+        }
+    }
+
+    void IPooledCodec.Reset() => Reset();
 
     /// <summary>
     /// Compresses <paramref name="source"/> into <paramref name="destination"/>, as

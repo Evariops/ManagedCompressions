@@ -18,11 +18,11 @@ internal interface IPooledCodec
 }
 
 /// <summary>
-/// The encoders and decoders of the streams that create their own (<c>Lz4Stream</c>, <c>XzStream</c>
-/// and <c>LzmaStream</c>, <c>ZlibCompressionStream</c>), kept for the next streams of the same settings,
-/// as ZstdStream's are: tables, windows and buffers that a stream per request or per file would
-/// otherwise allocate each time. A codec comes back reset, as a new one, the buffers that grew with a
-/// large call let go of (<see cref="PoolLimits.GrownLimit"/>); one that still holds more than
+/// The encoders and decoders of the streams that create their own (<c>BrotliCompressionStream</c>,
+/// <c>Lz4Stream</c>, <c>XzStream</c> and <c>LzmaStream</c>, <c>ZlibCompressionStream</c>), kept for the next
+/// streams of the same settings, as ZstdStream's are: tables, windows and buffers that a stream per request
+/// or per file would otherwise allocate each time. A codec comes back reset, as a new one, the buffers that
+/// grew with a large call let go of (<see cref="PoolLimits.GrownLimit"/>); one that still holds more than
 /// <see cref="PoolLimits.MaxRetainedBytes"/> is left to the collector. The limits are each library's.
 /// </summary>
 /// <remarks>

@@ -555,6 +555,10 @@ internal sealed unsafe class ClusterArena
     private readonly PinnedBuffer<byte> _histograms = new();
     private readonly PinnedBuffer<byte> _tmp = new();
 
+    /// <summary>The bytes the arena holds.</summary>
+    public long RetainedBytes =>
+        _clusterSize.Bytes + _clusters.Bytes + _newIndex.Bytes + _pairs.Bytes + _pairsGrown.Bytes + _histograms.Bytes + _tmp.Bytes;
+
     public uint* ClusterSize(nuint count) => _clusterSize.Ensure(count);
 
     public uint* Clusters(nuint count) => _clusters.Ensure(count);
