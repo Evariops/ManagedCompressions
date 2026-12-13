@@ -79,6 +79,11 @@ internal static class Lz4FrameTargets
                 return;
             }
 
+            if (status == OperationStatus.InvalidData)
+            {
+                Verdicts.RefusesAgain(decoder.Decompress, src[position..], dst, "Lz4FrameDecoder");
+            }
+
             NativeLz4.FrameResult expected = Compare(stream[start..], status, decoder, skipChecksums);
             if (!everyFrame || status != OperationStatus.Done || position == src.Length)
             {

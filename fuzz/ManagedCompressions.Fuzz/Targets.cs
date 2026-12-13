@@ -49,6 +49,7 @@ internal static class Targets
         new("zlib-compress", "[level and format][window and memory][flags][content]", ZlibTargets.Compress, ZlibTargets.CompressSeeds),
         new("zlib-stream-decompress", "[flags][seed][stream]", ZlibStreamTargets.Decompress, ZlibStreamTargets.DecompressSeeds),
         new("zlib-stream-compress", "[level and format][window and memory][seed][content]", ZlibStreamTargets.Compress, ZlibStreamTargets.CompressSeeds),
+        new("stream-decompress", "[codec and flags][seed][data]", StreamTargets.Decompress, StreamTargets.DecompressSeeds),
         new("isolation-decompress", "[codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Decompress, IsolationTargets.DecompressSeeds),
         new("isolation-compress", "[level][codec][earlier length, 2 bytes][earlier][probe]", IsolationTargets.Compress, IsolationTargets.CompressSeeds),
     ];
@@ -265,6 +266,9 @@ internal static unsafe class ZstdTargets
         int longestAtFrameStart = 0;
         int stalls = 0;
         OperationStatus status;
+
+        // Its own draws, so that the seed's pieces and rooms are those of the inputs kept before.
+        var empty = new Random(input[1]);
         while (true)
         {
             int take = Math.Min(Draw((flags >> 1) & 3, random), stream.Length - at);
@@ -275,9 +279,9 @@ internal static unsafe class ZstdTargets
             }
 
             int room = Math.Min(Draw((flags >> 3) & 3, random), MaxContent - total);
-            Span<byte> src = random.Next(2) == 0 ? Source.AtEnd(take) : Source.AtStart(take);
+            Span<byte> src = Verdicts.OrDefault(random.Next(2) == 0 ? Source.AtEnd(take) : Source.AtStart(take), empty);
             stream.Slice(at, take).CopyTo(src);
-            Span<byte> dst = random.Next(2) == 0 ? Destination.AtEnd(room) : Destination.AtStart(room);
+            Span<byte> dst = Verdicts.OrDefault(random.Next(2) == 0 ? Destination.AtEnd(room) : Destination.AtStart(room), empty);
             status = decoder.Decompress(src, dst, out int consumed, out int written);
             if (consumed < 0 || consumed > take || written < 0 || written > room)
             {
@@ -328,6 +332,11 @@ internal static unsafe class ZstdTargets
             {
                 throw new FuzzFailure($"{status}: no progress at byte {at} of {stream.Length}");
             }
+        }
+
+        if (status == OperationStatus.InvalidData)
+        {
+            Verdicts.RefusesAgain(decoder.Decompress, stream[at..], Destination.AtEnd(empty.Next(0, 300)), "ZstdDecoder");
         }
 
         int windowLogMax = limited ? LowWindowLog : ZstdDecompressionOptions.DefaultMaxWindowLog;

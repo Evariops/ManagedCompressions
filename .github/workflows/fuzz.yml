@@ -16,6 +16,9 @@ on:
         type: choice
         options: [Release, Debug]
         default: Release
+      max_len:
+        description: The longest input libFuzzer makes, in bytes
+        default: '65536'
 
 permissions:
   contents: read
@@ -41,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [zstd-decompress, zstd-stream-decompress, zstd-compress, zstd-stream-compress, lz4-decompress, lz4-compress, lz4-frame-decompress, lz4-frame-compress, brotli-decompress, brotli-compress, brotli-stream-compress, brotli-stream-decompress, xz-decompress, xz-stream-decompress, xz-compress, xz-stream-compress, xz-blocks-compress, lzma-decompress, lzma-compress, lzma-raw-decompress, lzma-raw-compress, zlib-decompress, zlib-compress, zlib-stream-decompress, zlib-stream-compress, isolation-decompress, isolation-compress]
+        target: [zstd-decompress, zstd-stream-decompress, zstd-compress, zstd-stream-compress, lz4-decompress, lz4-compress, lz4-frame-decompress, lz4-frame-compress, brotli-decompress, brotli-compress, brotli-stream-compress, brotli-stream-decompress, xz-decompress, xz-stream-decompress, xz-compress, xz-stream-compress, xz-blocks-compress, lzma-decompress, lzma-compress, lzma-raw-decompress, lzma-raw-compress, zlib-decompress, zlib-compress, zlib-stream-decompress, zlib-stream-compress, stream-decompress, isolation-decompress, isolation-compress]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,16 +154,21 @@ jobs:
           dotnet sharpfuzz "$RUNNER_TEMP/fuzz/ManagedCompressions.Xz.dll"
           dotnet sharpfuzz "$RUNNER_TEMP/fuzz/ManagedCompressions.Zlib.dll"
 
+      # Pull requests keep to inputs of 64 KiB, which fuzz fastest. The nightly runs go to 4 MiB, the
+      # most a decoding target's source holds, for the paths that take more input than 64 KiB: LZ4
+      # blocks stored whole, files of many LZMA2 chunks, the zlib stream encoder's buffer sliding with
+      # a block gathered.
       - name: Fuzz
         env:
           TARGET: ${{ matrix.target }}
           FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '3000' || inputs.seconds || '120' }}
+          MAX_LEN: ${{ github.event_name == 'schedule' && '4194304' || inputs.max_len || '65536' }}
         run: |
           set -euo pipefail
           mkdir -p findings
           tools/native-ref/out/libfuzzer-dotnet \
             --target_path="$RUNNER_TEMP/fuzz/ManagedCompressions.Fuzz" --target_arg="$TARGET" \
-            -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=4096 -max_len=65536 \
+            -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=4096 -max_len="$MAX_LEN" \
             -print_final_stats=1 -artifact_prefix=findings/ "corpus/$TARGET"
 
       # The corpus grows from run to run: pull requests start from the nightly one.

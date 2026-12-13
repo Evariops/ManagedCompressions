@@ -43,8 +43,17 @@ an access may use, which the pages around the buffer cannot tell apart.
 | `zlib-compress` | `[level and format][window and memory][flags][content]` | `ZlibCompressor`, levels 0 to 9, the five strategies, windows of 8 to 15 bits, memory levels 1 to 9, the three formats, reused from input to input: a stream into the bound, which zlib-ng's `inflate` and `ZlibDecompressor` read back to the content, whose codes are all complete and whose matches stay within the window (a plain reading of RFC 1951 checks it); into the stream's size, one byte less or a few hundred bytes, the same stream where it fits and nothing, refused, where it does not |
 | `zlib-stream-decompress` | `[flags][seed][stream]` | `ZlibStreamDecoder`, reused after `Reset`, given the stream in pieces of nothing to 64 KiB (or a byte at a time, or whole) into rooms of nothing to 128 KiB, which the seed draws, against guard pages: each call within its spans, the whole piece taken when it needs more, the room filled when it needs room, progress unless its piece or room is empty; at the end the verdict, reason and content of zlib-ng's `inflate` given the whole stream, and for a stream that ends the bytes it takes |
 | `zlib-stream-compress` | `[level and format][window and memory][seed][content]` | `ZlibStreamEncoder`, reused after `Reset`, given the calls the seed draws (pieces of nothing to 64 KiB, sync flushes, the final call; destinations of nothing to 128 KiB), against guard pages: each call within its spans and keeping the statuses' contract, what is written up to each flush decoding through zlib-ng to the content up to it, the whole stream read back by zlib-ng and `ZlibDecompressor` and passing the audit; one input in four through a new encoder too, the same bytes |
+| `stream-decompress` | `[codec and flags][seed][data]` | the decompressing stream of each library (`ZstdStream`, `Lz4Stream`, `BrotliCompressionStream`, `XzStream`, on one thread or two, `LzmaStream`, `ZlibCompressionStream` for raw DEFLATE, zlib and gzip), read whole, then through the reads the seed draws (`Read` into an array or a span, `ReadByte`, `ReadAsync`, `CopyTo`, `CopyToAsync`, of a byte to 128 KiB) from an underlying stream that hands out a byte to all it is asked for: the same content, or the same refusal with content before it that is a prefix of the other's; after the refusal, every read refuses again with the same message and gives nothing more, after the end every read gives nothing (`regressions/stream-decompress/xz-read-again-after-truncation`, a `.xz` stream read again after its truncation, which wrote out of the decoder's window) |
 | `isolation-decompress` | `[codec][earlier length, 2 bytes][earlier][probe]` | the probe through a new Zstd, Brotli, `.xz` or zlib decoder (one-shot or streaming), LZ4 frame decoder or `.lzma` decoder, with the shared array pool filled with one byte, then with another, and through a decoder kept from input to input that decoded the earlier input first (the LZ4 frame decoder in pieces into a small destination, then the probe without a reset; the streaming `.xz` and `.lzma` decoders after a megabyte of content, their windows grown): the same verdict, the same bytes taken and written, and the same whole destination, past the content too (`regressions/isolation-decompress/window-reach-after-restart`, GHSA-99cf-26f8-vjpp; `lzma-content-before-corruption`, the content an `.lzma` decoder gave out before corrupt data; `lzma-stretch-past-the-destination`, the input an `.lzma` decoder took into a destination too small) |
 | `isolation-compress` | `[level][codec][earlier length, 2 bytes][earlier][probe]` | the probe through a new Zstd, Brotli, LZ4, `.xz`, `.lzma` or zlib compressor (one-shot or streaming, LZ4 blocks or frames), into a destination of zeros, then of ones, and through a compressor that compressed the earlier input first: the same bytes, so the same size |
+
+The streaming decoder targets (`zstd-stream-decompress`, `lz4-frame-decompress`,
+`brotli-stream-decompress`, `xz-stream-decompress`, `lzma-decompress`, `lzma-raw-decompress`,
+`zlib-stream-decompress`) hold the decoders to their refusals besides: once a decoder has refused the
+input, or found at its end that it cannot end there, it gives that verdict again and refuses every call,
+taking and writing nothing, spans of no memory included ([`Verdicts.cs`](ManagedCompressions.Fuzz/Verdicts.cs)).
+Half of their empty pieces and rooms are such spans, `default`, whose pointer is null, rather than
+empty spans against a guard page.
 
 The flags and the exact rules are in [`Targets.cs`](ManagedCompressions.Fuzz/Targets.cs). The LZ4 decoder
 departs from lz4 on three kinds of blocks, all by design. It decodes blocks that break the format's
@@ -84,9 +93,11 @@ decoders do.
 ## In CI
 
 `.github/workflows/fuzz.yml` runs each target for two minutes on every pull request, and for 50 minutes
-each night. Pull requests fuzz the Release build, the one that ships; the nightly runs fuzz the Debug
-build, with its bounds assertions, optimized as the Release one is. A manual run takes either. The corpus
-is kept from run to run in the Actions cache, so pull requests start from what the nightly runs found.
+each night. Pull requests fuzz the Release build, the one that ships, with inputs of up to 64 KiB; the
+nightly runs fuzz the Debug build, with its bounds assertions, optimized as the Release one is, with
+inputs of up to 4 MiB, for the paths that take more input than 64 KiB. A manual run takes either build
+and any length. The corpus is kept from run to run in the Actions cache, so pull requests start from
+what the nightly runs found.
 Before fuzzing, every input of the corpus and of `regressions/<target>/` runs once. A failing input is
 uploaded as the `findings-<target>` artifact.
 
