@@ -28,8 +28,17 @@ public static unsafe class Lz4Block
     /// <summary>The most bytes <paramref name="length"/> bytes compress to: <c>LZ4_compressBound</c>.</summary>
     public static int MaxCompressedLength(int length) => Lz4Compressor.GetMaxCompressedLength(length);
 
-    /// <summary>Decompresses <paramref name="source"/> into all of <paramref name="destination"/>.</summary>
-    /// <exception cref="InvalidDataException">The block is corrupt, or does not decode to exactly the destination's length.</exception>
+    /// <summary>
+    /// Decompresses <paramref name="source"/>, a whole block and nothing after it, into all of
+    /// <paramref name="destination"/>.
+    /// </summary>
+    /// <remarks>
+    /// A block records neither its length nor its content's, and ends with no mark: the decoder reads to
+    /// the end of <paramref name="source"/>, as <c>LZ4_decompress_safe</c> does. Slice the buffer a
+    /// compressor wrote to the length it returned: bytes after the block are read as more of it, and
+    /// make it corrupt.
+    /// </remarks>
+    /// <exception cref="InvalidDataException">The block is corrupt, or does not decode to exactly the destination's length. The destination's bytes are then unspecified.</exception>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public static void Decompress(ReadOnlySpan<byte> source, Span<byte> destination)
     {
@@ -53,9 +62,16 @@ public static unsafe class Lz4Block
     }
 
     /// <summary>
-    /// Decompresses <paramref name="source"/>, a whole block, into <paramref name="destination"/>;
-    /// false when the block is corrupt or its content does not fit.
+    /// Decompresses <paramref name="source"/>, a whole block and nothing after it, into
+    /// <paramref name="destination"/>; false when the block is corrupt or its content does not fit.
     /// </summary>
+    /// <remarks>
+    /// A block records neither its length nor its content's, and ends with no mark: the decoder reads to
+    /// the end of <paramref name="source"/>, as <c>LZ4_decompress_safe</c> does, and
+    /// <paramref name="destination"/> only bounds the content. Slice the buffer a compressor wrote to the
+    /// length it returned: bytes after the block are read as more of it, and the call returns false, or
+    /// true with bytes past the content. On false, the destination's bytes are unspecified.
+    /// </remarks>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public static bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
     {

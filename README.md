@@ -149,6 +149,8 @@ byte[] content = new byte[data.Length];              // a block does not record 
 Lz4Block.Decompress(block.AsSpan(0, blockLength), content);
 ```
 
+A block has no end mark either: `Lz4Block.Decompress` and `Lz4Block.TryDecompress` read to the end of
+their source, as `LZ4_decompress_safe` does, so give them the block alone, sliced to `blockLength`.
 `Lz4Block.TryDecompress` reads into a larger destination and returns false on a corrupt block.
 `Lz4Compressor.TryCompress` returns false when the destination is too small.
 

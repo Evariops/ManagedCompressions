@@ -30,7 +30,9 @@ dotnet add package ManagedCompressions.Lz4
 
 ### Blocks
 
-A block holds no size and no checksum: store the content's size beside it.
+A block holds no size, no end mark and no checksum: store its length and its content's beside it. The
+decoder reads to the end of its source, as `LZ4_decompress_safe` does: give it the block alone, sliced to
+the length the compressor returned, since bytes after it are read as more of the block.
 
 ```csharp
 using ManagedCompressions.Lz4;
