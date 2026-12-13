@@ -1,0 +1,58 @@
+using System;
+using Xunit;
+
+namespace ManagedCompressions.Lz4.Tests;
+
+/// <summary>
+/// A source of <see cref="Array.MaxLength"/> bytes, whose frame bound passes what an array holds, into
+/// destinations under that bound: the frame compressor capped its buffer at Array.MaxLength and wrote
+/// up to the bound through it, past its end. It now writes the frame a piece at a time, each piece in
+/// place or through a buffer of one block. Some 4 GiB of memory: run only when
+/// <c>MANAGEDCOMPRESSIONS_LARGE_TESTS=1</c>.
+/// </summary>
+public sealed class LargeSourceTests
+{
+    private static bool Enabled => Environment.GetEnvironmentVariable("MANAGEDCOMPRESSIONS_LARGE_TESTS") == "1";
+
+    [Fact]
+    public void A_frame_whose_bound_passes_what_an_array_holds_is_written_in_pieces_or_refused()
+    {
+        Assert.SkipUnless(Enabled, "MANAGEDCOMPRESSIONS_LARGE_TESTS=1 runs it: some 4 GiB of memory");
+        byte[] source = GC.AllocateUninitializedArray<byte>(Array.MaxLength);
+        ulong x = 0x9E3779B97F4A7C15;
+        for (int i = 0; i < source.Length; i++)
+        {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            source[i] = (byte)x;
+        }
+
+        var options = new Lz4FrameCompressionOptions { BlockSize = Lz4BlockSize.Max4MB, BlockChecksum = true, ContentChecksum = true };
+        var compressor = new Lz4FrameCompressor(options);
+        Assert.True(compressor.GetMaxCompressedLength(source.Length) > Array.MaxLength);
+
+        // Noise: stored blocks, a frame larger than any destination.
+        Assert.False(compressor.TryCompress(source, new byte[1 << 20], out int written));
+        Assert.Equal(0, written);
+        byte[] large = GC.AllocateUninitializedArray<byte>(Array.MaxLength);
+        Assert.False(compressor.TryCompress(source, large, out written));
+
+        // Zeros with a byte every 4 KiB: the whole frame in pieces, up to the last block, which ends at
+        // the source's length.
+        Array.Clear(source);
+        for (long i = 0; i < source.Length; i += 4096)
+        {
+            source[i] = (byte)((uint)i * 2654435761u >> 24);
+        }
+
+        Assert.True(compressor.TryCompress(source, large.AsSpan(0, 64 << 20), out written));
+        byte[] frame = large[..written];
+        large = [];
+        byte[] content = GC.AllocateUninitializedArray<byte>(Array.MaxLength);
+        Assert.Equal(System.Buffers.OperationStatus.Done, new Lz4FrameDecoder().Decompress(frame, content, out int consumed, out int produced));
+        Assert.Equal(frame.Length, consumed);
+        Assert.Equal(source.Length, produced);
+        Assert.True(source.AsSpan().SequenceEqual(content));
+    }
+}

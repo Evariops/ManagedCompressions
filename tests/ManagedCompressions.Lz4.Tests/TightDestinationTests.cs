@@ -65,9 +65,9 @@ public sealed class TightDestinationTests
     }
 
     /// <summary>
-    /// The frame compressor writes the frame <c>LZ4F_compressFrame</c> writes or nothing, whatever the
-    /// destination: straight into one of the bound, through its own buffer into a smaller one, which it
-    /// fills only with the whole frame, the same bytes, and never past its end.
+    /// The frame compressor writes the frame <c>LZ4F_compressFrame</c> writes or refuses it, whatever the
+    /// destination: straight into one of the bound, a piece at a time into a smaller one (through a
+    /// buffer of one block where the room left is short), the same bytes, and never past its end.
     /// </summary>
     [Theory]
     [InlineData(-5)]

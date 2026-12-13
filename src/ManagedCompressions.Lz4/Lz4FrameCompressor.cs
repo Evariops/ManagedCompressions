@@ -56,72 +56,150 @@ public sealed unsafe class Lz4FrameCompressor
             : throw new ArgumentException("The destination is too small for the frame: see GetMaxCompressedLength.", nameof(destination));
 
     /// <summary>Compresses <paramref name="source"/> into a frame at the start of <paramref name="destination"/>; false when it does not fit.</summary>
+    /// <remarks>
+    /// Into a destination of <see cref="GetMaxCompressedLength"/> or more, the frame is written in place,
+    /// in one pass. Into less, it is written a piece at a time (its header, each block, its end), each
+    /// in place while the room left holds the most it can take, else into a buffer of one block, copied
+    /// over when it fits: the same bytes, and false at the first piece that does not fit, the pieces
+    /// before it left in the destination. Either way the compressor holds no more than a block's worth.
+    /// </remarks>
     public bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
     {
         // LZ4F_compressFrame's preferences.
         Lz4FrameCompressionOptions o = _options;
         Lz4BlockSize blockSize = Lz4FrameWriter.OptimalBlockSize(o.BlockSize, source.Length);
         bool independent = o.IndependentBlocks || source.Length <= (1L << (8 + (2 * (int)blockSize)));
-        long bound = Lz4FrameWriter.FrameBound(source.Length, blockSize, o.BlockChecksum, o.ContentChecksum);
-        bool direct = destination.Length >= bound;
-        if (!direct && _buffer.Length < bound)
+        bool whole = destination.Length >= Lz4FrameWriter.FrameBound(source.Length, blockSize, o.BlockChecksum, o.ContentChecksum);
+        int pieceBound = PieceBound(blockSize, o.BlockChecksum);
+        if (!whole && _buffer.Length < pieceBound)
         {
-            _buffer = GC.AllocateUninitializedArray<byte>((int)Math.Min(bound, Array.MaxLength));
+            _buffer = GC.AllocateUninitializedArray<byte>(pieceBound);
         }
 
         int written;
         fixed (byte* src = source)
-        fixed (byte* dst0 = destination)
+        fixed (byte* dst = destination)
         fixed (byte* buffer = _buffer)
         {
-            byte* dst = direct ? dst0 : buffer;
             _writer.Fresh(smallBlock: source.Length <= 64 * 1024);
-            byte* p = dst;
-            p += _writer.Begin(p, o.Level, blockSize, independent, o.BlockChecksum, o.ContentChecksum, autoFlush: true, o.FavorDecompressionSpeed, o.WriteContentSize ? (ulong)source.Length : 0, o.DictionaryId, _dictionary);
-            if (!source.IsEmpty)
+            int degree = o.MaxDegreeOfParallelism > 0 ? o.MaxDegreeOfParallelism : Environment.ProcessorCount;
+            bool parallelHash = o.ContentChecksum && degree > 1 && source.Length >= ParallelHashMin;
+            if (parallelHash)
             {
-                int degree = o.MaxDegreeOfParallelism > 0 ? o.MaxDegreeOfParallelism : Environment.ProcessorCount;
-                bool parallelHash = o.ContentChecksum && degree > 1 && source.Length >= ParallelHashMin;
-                if (parallelHash)
-                {
-                    // The whole content hashed on another thread while its blocks compress here.
-                    ParallelContentHash helper = _parallelHash ??= new ParallelContentHash();
-                    helper.Start(_writer.ContentHash, src);
-                    helper.Publish(source.Length);
-                }
-
-                try
-                {
-                    p += _writer.Update(p, src, source.Length, stableSrc: true, hashContent: !parallelHash);
-                }
-                finally
-                {
-                    if (parallelHash)
-                    {
-                        _parallelHash!.Complete();
-                    }
-                }
+                // The whole content hashed on another thread while its blocks compress here.
+                ParallelContentHash helper = _parallelHash ??= new ParallelContentHash();
+                helper.Start(_writer.ContentHash, src);
+                helper.Publish(source.Length);
             }
 
-            p += _writer.End(p);
-            written = (int)(p - dst);
+            try
+            {
+                written = whole
+                    ? WriteWhole(src, source.Length, dst, blockSize, independent, parallelHash)
+                    : WriteInPieces(src, source.Length, dst, destination.Length, buffer, pieceBound, blockSize, independent, parallelHash);
+            }
+            finally
+            {
+                // A piece that did not fit, or an exception, before the frame's end: the helper is
+                // done with the source before it is unpinned.
+                if (parallelHash && _parallelHash!.Active)
+                {
+                    _parallelHash.Complete();
+                }
+            }
         }
 
         GC.KeepAlive(this);
-        if (direct)
+        bytesWritten = Math.Max(written, 0);
+        return written >= 0;
+    }
+
+    /// <summary>The most a piece of the frame takes: a block of <paramref name="blockSize"/> stored, its header and checksum; more than the frame's header or end.</summary>
+    private static int PieceBound(Lz4BlockSize blockSize, bool blockChecksum) =>
+        Lz4FrameFormat.BlockHeaderSize + Lz4FrameFormat.BlockSize((int)blockSize) + Lz4FrameFormat.ChecksumSize + (blockChecksum ? Lz4FrameFormat.ChecksumSize : 0);
+
+    private int Begin(byte* dst, int length, Lz4BlockSize blockSize, bool independent)
+    {
+        Lz4FrameCompressionOptions o = _options;
+        return _writer.Begin(dst, o.Level, blockSize, independent, o.BlockChecksum, o.ContentChecksum, autoFlush: true, o.FavorDecompressionSpeed, o.WriteContentSize ? (ulong)length : 0, o.DictionaryId, _dictionary);
+    }
+
+    /// <summary>The frame in one pass into <paramref name="dst"/>, which holds its bound; its length.</summary>
+    private int WriteWhole(byte* src, int length, byte* dst, Lz4BlockSize blockSize, bool independent, bool parallelHash)
+    {
+        byte* p = dst;
+        p += Begin(p, length, blockSize, independent);
+        if (length > 0)
         {
-            bytesWritten = written;
-            return true;
+            p += _writer.Update(p, src, length, stableSrc: true, hashContent: !parallelHash);
         }
 
-        if (written > destination.Length)
+        p += End(p, parallelHash);
+        return (int)(p - dst);
+    }
+
+    /// <summary>
+    /// The frame a piece at a time into the <paramref name="capacity"/> bytes at <paramref name="dst"/>,
+    /// less than its bound: each piece in place while the room left holds <paramref name="pieceBound"/>,
+    /// else into <paramref name="buffer"/>, which does, and copied over when it fits. Its length, or -1
+    /// when it does not fit.
+    /// </summary>
+    /// <remarks>
+    /// The writer compresses each call's input whole (autoFlush), so a block per call: its bytes are those
+    /// of one call over the whole source, the history of linked blocks staying in the source, which is
+    /// stable (stableSrc) as it is for <c>LZ4F_compressFrame</c>.
+    /// </remarks>
+    private int WriteInPieces(byte* src, int length, byte* dst, int capacity, byte* buffer, int pieceBound, Lz4BlockSize blockSize, bool independent, bool parallelHash)
+    {
+        int position = 0;
+        bool inPlace = capacity - position >= pieceBound;
+        if (!Place(inPlace, Begin(inPlace ? dst + position : buffer, length, blockSize, independent), dst, capacity, buffer, ref position))
         {
-            bytesWritten = 0;
-            return false;
+            return -1;
         }
 
-        _buffer.AsSpan(0, written).CopyTo(destination);
-        bytesWritten = written;
+        // By the block taken, which ends the loop at the length exactly: a block's size past the last
+        // offset of a source near Array.MaxLength would wrap around.
+        int block = Lz4FrameFormat.BlockSize((int)blockSize);
+        for (int offset = 0, count; offset < length; offset += count)
+        {
+            inPlace = capacity - position >= pieceBound;
+            count = Math.Min(block, length - offset);
+            if (!Place(inPlace, _writer.Update(inPlace ? dst + position : buffer, src + offset, count, stableSrc: true, hashContent: !parallelHash), dst, capacity, buffer, ref position))
+            {
+                return -1;
+            }
+        }
+
+        inPlace = capacity - position >= pieceBound;
+        return Place(inPlace, End(inPlace ? dst + position : buffer, parallelHash), dst, capacity, buffer, ref position) ? position : -1;
+    }
+
+    /// <summary>The frame's end, its content checksum once the helper hashing it on another thread, if any, is done.</summary>
+    private int End(byte* dst, bool parallelHash)
+    {
+        if (parallelHash)
+        {
+            _parallelHash!.Complete();
+        }
+
+        return _writer.End(dst);
+    }
+
+    /// <summary>A piece of <paramref name="count"/> bytes written in place, or in <paramref name="buffer"/> and copied over when it fits: whether it is in the destination.</summary>
+    private static bool Place(bool inPlace, int count, byte* dst, int capacity, byte* buffer, ref int position)
+    {
+        if (!inPlace)
+        {
+            if (count > capacity - position)
+            {
+                return false;
+            }
+
+            Buffer.MemoryCopy(buffer, dst + position, capacity - position, count);
+        }
+
+        position += count;
         return true;
     }
 }
