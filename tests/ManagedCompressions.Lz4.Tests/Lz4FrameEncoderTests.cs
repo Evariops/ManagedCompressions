@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Linq;
 using Xunit;
 using static ManagedCompressions.Lz4.Tests.NativeLz4;
 
@@ -308,6 +309,113 @@ public sealed class Lz4FrameEncoderTests
             int reusedLength = compressor.Compress(data, reused);
             int freshLength = new Lz4FrameCompressor(options).Compress(data, fresh);
             Assert.True(fresh.AsSpan(0, freshLength).SequenceEqual(reused.AsSpan(0, reusedLength)), $"frame {frame}: the reused compressor's {reusedLength} bytes, a new one's {freshLength}");
+        }
+    }
+
+    /// <summary>
+    /// A call with an empty source that is not final, after a call left output waiting for room: the
+    /// output goes out, and Done comes only once none waits, as for any call. It returned Done at once,
+    /// with nothing written: a loop that calls until Done thought the output all out.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OutputThatWaitsGoesOutBeforeAnEmptyCallIsDone(bool autoFlush)
+    {
+        byte[] data = new byte[100 * 1024];
+        new Random(1).NextBytes(data);
+        var options = new Lz4FrameCompressionOptions { AutoFlush = autoFlush };
+        byte[] room = new byte[1 << 20];
+        Assert.Equal(OperationStatus.Done, new Lz4FrameEncoder(options).Compress(data, room, out _, out int whole, isFinalBlock: false));
+
+        var encoder = new Lz4FrameEncoder(options);
+        var frame = new List<byte>();
+        byte[] small = new byte[1024];
+        Assert.Equal(OperationStatus.DestinationTooSmall, encoder.Compress(data, small, out int consumed, out int written, isFinalBlock: false));
+        Assert.Equal(data.Length, consumed);
+        frame.AddRange(small[..written]);
+
+        // Done, once the rest of the first call's output is out.
+        Assert.Equal(OperationStatus.Done, encoder.Compress(default, room, out consumed, out written, isFinalBlock: false));
+        Assert.Equal(0, consumed);
+        Assert.Equal(whole - small.Length, written);
+        frame.AddRange(room[..written]);
+
+        // Nothing waits any more: the input held (without autoFlush), the frame's end, then the content back.
+        Assert.Equal(OperationStatus.Done, encoder.Flush(room, out written));
+        frame.AddRange(room[..written]);
+        Assert.Equal(OperationStatus.Done, encoder.Compress(default, room, out _, out written, isFinalBlock: true));
+        frame.AddRange(room[..written]);
+        byte[] content = new byte[data.Length];
+        Assert.Equal(OperationStatus.Done, new Lz4FrameDecoder().Decompress(frame.ToArray(), content, out _, out int produced));
+        Assert.True(data.AsSpan().SequenceEqual(content.AsSpan(0, produced)));
+    }
+
+    /// <summary>
+    /// <see cref="Lz4FrameEncoder.GetMaxCompressedLength"/> for a call's source holds the call's output,
+    /// whatever input earlier calls left held: each call into a destination of that size, or of the
+    /// size for the largest source asked once before the first call, is done. The bound left out the
+    /// held input: a final call after 60 KiB held, into the bound of its 10 KiB, found no room.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void TheBoundOfACallsSourceHoldsTheCallsOutput(int seed)
+    {
+        var random = new Random(seed);
+        for (int round = 0; round < 40; round++)
+        {
+            var options = new Lz4FrameCompressionOptions
+            {
+                Level = Levels[random.Next(Levels.Length)],
+                BlockSize = (Lz4BlockSize)(4 + random.Next(4)),
+                IndependentBlocks = random.Next(2) == 0,
+                BlockChecksum = random.Next(2) == 0,
+                ContentChecksum = random.Next(2) == 0,
+                AutoFlush = random.Next(3) == 0,
+            };
+            // Noise, stored blocks as large as the bound allows, or half of it.
+            byte[] data = new byte[random.Next(0, 600_000)];
+            random.NextBytes(data.AsSpan(0, random.Next(2) == 0 ? data.Length : data.Length / 2));
+            var pieces = new List<int>();
+            for (int at = 0; at < data.Length;)
+            {
+                int length = Math.Min(data.Length - at, random.Next(3) switch { 0 => random.Next(1, 100), 1 => random.Next(1, 70_000), _ => random.Next(1, 300_000) });
+                pieces.Add(length);
+                at += length;
+            }
+
+            // The last piece final, or a final call of its own; one size for every call, or each its own.
+            bool lastFinal = pieces.Count > 0 && random.Next(2) == 0;
+            bool once = random.Next(2) == 0;
+            var encoder = new Lz4FrameEncoder(options);
+            long single = encoder.GetMaxCompressedLength(pieces.Count == 0 ? 0 : pieces.Max());
+            var frame = new List<byte>();
+            int offset = 0;
+            for (int i = 0; i < pieces.Count + (lastFinal ? 0 : 1); i++)
+            {
+                bool final = i == pieces.Count - (lastFinal ? 1 : 0);
+                ReadOnlySpan<byte> piece = i == pieces.Count ? default : data.AsSpan(offset, pieces[i]);
+                byte[] destination = new byte[once ? single : encoder.GetMaxCompressedLength(piece.Length)];
+                OperationStatus status = encoder.Compress(piece, destination, out int consumed, out int written, final);
+                Assert.True(status == OperationStatus.Done, $"seed {seed}, round {round}, call {i} of {pieces.Count}, {piece.Length} bytes into {destination.Length}: {status}");
+                Assert.Equal(piece.Length, consumed);
+                frame.AddRange(destination[..written]);
+                offset += piece.Length;
+                if (!final && random.Next(5) == 0)
+                {
+                    destination = new byte[once ? single : encoder.GetMaxCompressedLength(0)];
+                    Assert.Equal(OperationStatus.Done, encoder.Flush(destination, out written));
+                    frame.AddRange(destination[..written]);
+                }
+            }
+
+            byte[] content = new byte[data.Length];
+            Assert.Equal(OperationStatus.Done, new Lz4FrameDecoder().Decompress(frame.ToArray(), content, out _, out int produced));
+            Assert.Equal(data.Length, produced);
+            Assert.True(data.AsSpan().SequenceEqual(content));
         }
     }
 

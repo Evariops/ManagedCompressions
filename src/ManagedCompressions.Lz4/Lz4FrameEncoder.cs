@@ -83,14 +83,23 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
 
     /// <summary>
     /// The room in which a call with <paramref name="inputLength"/> bytes of source writes all its
-    /// output, the frame's header and end included: lz4frame's <c>LZ4F_compressBound</c>, and a header.
+    /// output, the frame's header and end included, whatever input the encoder holds from earlier calls:
+    /// lz4frame's <c>LZ4F_compressBound</c>, which counts a block short of a byte as held, and a header;
+    /// with the output that waits from a call given less room, if any.
     /// </summary>
+    /// <remarks>
+    /// Without autoFlush, the encoder holds up to a block short of a byte between calls, which the next
+    /// call completes and writes: a call's output is that input's and its own. The bound counts the most
+    /// it may hold, so that a destination of this size for a call's source holds that call's output
+    /// whichever calls came before: one size, from the largest source, does for all of them.
+    /// </remarks>
     public long GetMaxCompressedLength(long inputLength)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(inputLength);
         long blockSize = 1L << (8 + (2 * (int)_options.BlockSize));
         long blockCrc = _options.BlockChecksum ? 4 : 0;
-        long blocks = (inputLength / blockSize) + 1;
+        long held = _options.AutoFlush ? 0 : blockSize - 1;
+        long blocks = ((held + inputLength) / blockSize) + 1;
         return Lz4FrameWriter.MaxHeader + (blocks * (blockSize + 4 + blockCrc)) + 8 + (_outEnd - _outStart);
     }
 
@@ -134,7 +143,7 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     /// <c>LZ4F_compressUpdate</c>: whole blocks compressed, the rest gathered until a block fills, or
     /// <paramref name="isFinalBlock"/> ends the frame.
     /// </summary>
-    /// <param name="source">The content's next bytes. An empty source that is not final does nothing.</param>
+    /// <param name="source">The content's next bytes. An empty source that is not final hands out the output that waits, if any, and does nothing else.</param>
     /// <param name="destination">Where the frame's next bytes go.</param>
     /// <param name="bytesConsumed">The bytes of <paramref name="source"/> taken: all of it, or none while earlier output waits.</param>
     /// <param name="bytesWritten">The bytes written to <paramref name="destination"/>.</param>
@@ -156,11 +165,7 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
             return OperationStatus.InvalidData;
         }
 
-        if (source.IsEmpty && !isFinalBlock)
-        {
-            return OperationStatus.Done;
-        }
-
+        // The output that waits goes out first, whatever the call: Done promises that none waits.
         if (!Drain(destination, ref bytesWritten))
         {
             return OperationStatus.DestinationTooSmall;
@@ -174,6 +179,11 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
             {
                 return OperationStatus.Done;
             }
+        }
+
+        if (source.IsEmpty && !isFinalBlock)
+        {
+            return OperationStatus.Done;
         }
 
         Span<byte> rest = destination[bytesWritten..];
