@@ -193,11 +193,12 @@ public sealed class ZlibCompressionStream : Stream
 
     /// <inheritdoc/>
     /// <exception cref="InvalidDataException">The data is not a valid stream of the format, or ends inside one.</exception>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
     public override int Read(Span<byte> buffer)
     {
         EnsureNoOperation();
         Stream stream = EnsureOpen();
-        ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        ZlibStreamDecoder decoder = _decoder ?? throw new InvalidOperationException("A compression stream cannot be read.");
         if (buffer.IsEmpty)
         {
             return 0;
@@ -235,10 +236,11 @@ public sealed class ZlibCompressionStream : Stream
 
     /// <inheritdoc/>
     /// <exception cref="InvalidDataException">The data is not a valid stream of the format, or ends inside one.</exception>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = EnsureOpen();
-        ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        ZlibStreamDecoder decoder = _decoder ?? throw new InvalidOperationException("A compression stream cannot be read.");
         Begin();
         try
         {
@@ -278,12 +280,13 @@ public sealed class ZlibCompressionStream : Stream
 
     /// <summary>Decompresses the rest of the data into <paramref name="destination"/>, 256 KiB of content at a time.</summary>
     /// <exception cref="InvalidDataException">The data is not a valid stream of the format, or ends inside one.</exception>
+    /// <exception cref="NotSupportedException">The stream compresses.</exception>
     public override void CopyTo(Stream destination, int bufferSize)
     {
         ValidateCopyToArguments(destination, bufferSize);
         EnsureNoOperation();
         Stream stream = EnsureOpen();
-        ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("A compression stream cannot be read.");
         Begin();
         byte[]? content = null;
         try
@@ -325,7 +328,7 @@ public sealed class ZlibCompressionStream : Stream
     {
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = EnsureOpen();
-        ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("A compression stream cannot be read.");
         Begin();
         byte[]? content = null;
         try
@@ -375,11 +378,12 @@ public sealed class ZlibCompressionStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream decompresses.</exception>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         EnsureNoOperation();
         Stream stream = EnsureOpen();
-        ZlibStreamEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
+        ZlibStreamEncoder encoder = _encoder ?? throw new InvalidOperationException("A decompression stream cannot be written.");
         Begin();
         try
         {
@@ -408,10 +412,11 @@ public sealed class ZlibCompressionStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream decompresses.</exception>
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = EnsureOpen();
-        ZlibStreamEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
+        ZlibStreamEncoder encoder = _encoder ?? throw new InvalidOperationException("A decompression stream cannot be written.");
         Begin();
         try
         {

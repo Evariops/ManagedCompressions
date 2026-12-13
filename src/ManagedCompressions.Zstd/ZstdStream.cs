@@ -291,11 +291,11 @@ public sealed class ZstdStream : Stream
     /// Decompresses the rest of the stream into <paramref name="destination"/>, written straight from
     /// the decoder's window rather than copied through a buffer first.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
+    /// <exception cref="NotSupportedException">The stream compresses.</exception>
     public override void CopyTo(Stream destination, int bufferSize)
     {
         ValidateCopyToArguments(destination, bufferSize);
-        Stream stream = Reading();
+        Stream stream = Copying();
         Begin();
         try
         {
@@ -328,7 +328,7 @@ public sealed class ZstdStream : Stream
     public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken cancellationToken)
     {
         ValidateCopyToArguments(destination, bufferSize);
-        Stream stream = Reading();
+        Stream stream = Copying();
         Begin();
         try
         {
@@ -671,6 +671,17 @@ public sealed class ZstdStream : Stream
         ThrowIfDisposed();
         EnsureNoOperation();
         return _decoder is not null ? _stream : throw new InvalidOperationException("A compression stream cannot be read.");
+    }
+
+    /// <summary>
+    /// <see cref="Reading"/> for a copy: a stream that compresses does not support it, which is how
+    /// <see cref="Stream.CopyTo(Stream, int)"/> and System.IO.Compression's streams refuse it.
+    /// </summary>
+    private Stream Copying()
+    {
+        ThrowIfDisposed();
+        EnsureNoOperation();
+        return _decoder is not null ? _stream : throw new NotSupportedException("A compression stream cannot be read.");
     }
 
     private Stream Writing()

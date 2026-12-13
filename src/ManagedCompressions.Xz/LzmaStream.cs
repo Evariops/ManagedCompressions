@@ -228,11 +228,12 @@ public sealed class LzmaStream : Stream
 
     /// <inheritdoc/>
     /// <exception cref="InvalidDataException">The data is not valid <c>.lzma</c>, ends inside the file, or goes on after it.</exception>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
     public override int Read(Span<byte> buffer)
     {
         EnsureNoOperation();
         Stream stream = EnsureOpen();
-        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        LzmaDecoder decoder = _decoder ?? throw new InvalidOperationException("A compression stream cannot be read.");
         if (buffer.IsEmpty)
         {
             return 0;
@@ -270,10 +271,11 @@ public sealed class LzmaStream : Stream
 
     /// <inheritdoc/>
     /// <exception cref="InvalidDataException">The data is not valid <c>.lzma</c>, ends inside the file, or goes on after it.</exception>
+    /// <exception cref="InvalidOperationException">The stream compresses.</exception>
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = EnsureOpen();
-        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        LzmaDecoder decoder = _decoder ?? throw new InvalidOperationException("A compression stream cannot be read.");
         Begin();
         try
         {
@@ -313,12 +315,13 @@ public sealed class LzmaStream : Stream
 
     /// <summary>Decompresses the rest of the file into <paramref name="destination"/>, a megabyte of content at a time.</summary>
     /// <exception cref="InvalidDataException">The data is not valid <c>.lzma</c>, or does not end with the underlying stream.</exception>
+    /// <exception cref="NotSupportedException">The stream compresses.</exception>
     public override void CopyTo(Stream destination, int bufferSize)
     {
         ValidateCopyToArguments(destination, bufferSize);
         EnsureNoOperation();
         Stream stream = EnsureOpen();
-        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("A compression stream cannot be read.");
         Begin();
         try
         {
@@ -360,7 +363,7 @@ public sealed class LzmaStream : Stream
     {
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = EnsureOpen();
-        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
+        LzmaDecoder decoder = _decoder ?? throw new NotSupportedException("A compression stream cannot be read.");
         Begin();
         byte[]? content = null;
         try
@@ -407,11 +410,12 @@ public sealed class LzmaStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream decompresses.</exception>
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         EnsureNoOperation();
         Stream stream = EnsureOpen();
-        LzmaEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
+        LzmaEncoder encoder = _encoder ?? throw new InvalidOperationException("A decompression stream cannot be written.");
         Begin();
         try
         {
@@ -454,10 +458,11 @@ public sealed class LzmaStream : Stream
     }
 
     /// <inheritdoc/>
+    /// <exception cref="InvalidOperationException">The stream decompresses.</exception>
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = EnsureOpen();
-        LzmaEncoder encoder = _encoder ?? throw new NotSupportedException("The stream decompresses.");
+        LzmaEncoder encoder = _encoder ?? throw new InvalidOperationException("A decompression stream cannot be written.");
         Begin();
         try
         {

@@ -188,10 +188,11 @@ public sealed class ZstdStreamTests
         Assert.Throws<NotSupportedException>(() => zstd.Position);
         Assert.Throws<NotSupportedException>(() => zstd.Seek(0, SeekOrigin.Begin));
 
-        // As System.IO.Compression's ZstandardStream: what the mode does not do is an invalid operation.
+        // As System.IO.Compression's ZstandardStream: what the mode does not do is an invalid operation,
+        // but a copy, which a stream that cannot be read does not support.
         Assert.Throws<InvalidOperationException>(() => zstd.Write([1], 0, 1));
         Assert.Throws<InvalidOperationException>(() => zstd.SetSourceLength(1));
-        Assert.Throws<InvalidOperationException>(() => new ZstdStream(new MemoryStream(), CompressionMode.Compress).CopyTo(Stream.Null));
+        Assert.Throws<NotSupportedException>(() => new ZstdStream(new MemoryStream(), CompressionMode.Compress).CopyTo(Stream.Null));
         Assert.Throws<InvalidOperationException>(() => new ZstdStream(new MemoryStream(), CompressionMode.Compress).ReadByte());
         Assert.Throws<ArgumentException>(() => new ZstdStream(new Unreadable(), CompressionMode.Decompress));
     }
