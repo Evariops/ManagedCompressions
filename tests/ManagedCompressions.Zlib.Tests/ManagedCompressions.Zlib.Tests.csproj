@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>ManagedCompressions.Zlib.Tests</RootNamespace>
+    <TestingPlatformDotnetTestSupport>true</TestingPlatformDotnetTestSupport>
+    <TestingPlatformCaptureOutput>false</TestingPlatformCaptureOutput>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <!-- The oracle is called through function pointers, and the guard-page buffers call mmap/mprotect. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <!-- The oracle is zlib-ng 2.2.5 as .NET 10 and .NET 11 ship it, in System.IO.Compression.Native:
+       nothing to restore or build, the same library on both targets (NativeZlib.cs). System.IO.Hashing
+       is a second reference for the CRC-32. -->
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" />
+    <PackageReference Include="System.IO.Hashing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/ManagedCompressions.Zlib/ManagedCompressions.Zlib.csproj" />
+  </ItemGroup>
+
+  <!-- Every test runs beside the others, each row of a theory a test of its own: tests/xunit.runner.json. -->
+  <ItemGroup>
+    <Compile Include="../Shared/DisposalDuringACall.cs" Link="Shared/DisposalDuringACall.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../xunit.runner.json" Link="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using ManagedCompressions.Brotli;
 using ManagedCompressions.Lz4;
 using ManagedCompressions.Xz;
+using ManagedCompressions.Zlib;
 using ManagedCompressions.Zstd;
 
 namespace ManagedCompressions.AotSmoke;
@@ -140,6 +141,29 @@ internal static class Program
             OperationStatus status = new BrotliDecompressor().Decompress(stream.AsSpan(0, size), content, out int consumed, out int written);
             bool decoded = status == OperationStatus.Done && consumed == size && written == input.Length;
             Expect(failures, $"brotli q{quality}", input, decoded ? content : []);
+        }
+
+        // Raw DEFLATE, zlib and gzip streams that zlib-ng writes, through .NET's System.IO.Compression, decoded back.
+        foreach (CompressionLevel level in (CompressionLevel[])[CompressionLevel.Fastest, CompressionLevel.Optimal, CompressionLevel.SmallestSize])
+        {
+            foreach (ZlibFormat format in (ZlibFormat[])[ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip])
+            {
+                using var compressed = new MemoryStream();
+                using (Stream writer = format switch
+                {
+                    ZlibFormat.Deflate => new DeflateStream(compressed, level, leaveOpen: true),
+                    ZlibFormat.Zlib => new ZLibStream(compressed, level, leaveOpen: true),
+                    _ => new GZipStream(compressed, level, leaveOpen: true),
+                })
+                {
+                    writer.Write(text);
+                }
+
+                byte[] content = new byte[text.Length];
+                var decompressor = new ZlibDecompressor(format);
+                bool decoded = decompressor.TryDecompress(compressed.ToArray(), content, out int written) && written == text.Length;
+                Expect(failures, $"zlib {format} {level}", text, decoded ? content : []);
+            }
         }
 
         // The Brotli compressor writes the bytes of the brotli .NET ships on this platform, whose logarithms
