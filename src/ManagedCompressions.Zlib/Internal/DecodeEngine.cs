@@ -69,6 +69,9 @@ internal sealed unsafe partial class DecodeEngine
     private int _matchLeft;
     private int _matchDistance;
 
+    /// <summary>Whether a dynamic header is kept, which its first call found cut short.</summary>
+    private bool _headerKept;
+
     /// <summary>The bytes of the dynamic header kept in <see cref="_stage"/>, and the bits the header started with.</summary>
     private int _staged;
     private ulong _stageBits;
@@ -115,6 +118,7 @@ internal sealed unsafe partial class DecodeEngine
         _storedLeft = 0;
         _matchLeft = 0;
         _matchDistance = 0;
+        _headerKept = false;
         _staged = 0;
         _fieldBytes = 0;
         _fieldHave = 0;

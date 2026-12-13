@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [zstd-decompress, zstd-stream-decompress, zstd-compress, zstd-stream-compress, lz4-decompress, lz4-compress, lz4-frame-decompress, lz4-frame-compress, brotli-decompress, brotli-compress, brotli-stream-compress, brotli-stream-decompress, xz-decompress, xz-stream-decompress, xz-compress, xz-stream-compress, xz-blocks-compress, lzma-decompress, lzma-compress, lzma-raw-decompress, lzma-raw-compress, zlib-decompress, isolation-decompress, isolation-compress]
+        target: [zstd-decompress, zstd-stream-decompress, zstd-compress, zstd-stream-compress, lz4-decompress, lz4-compress, lz4-frame-decompress, lz4-frame-compress, brotli-decompress, brotli-compress, brotli-stream-compress, brotli-stream-decompress, xz-decompress, xz-stream-decompress, xz-compress, xz-stream-compress, xz-blocks-compress, lzma-decompress, lzma-compress, lzma-raw-decompress, lzma-raw-compress, zlib-decompress, zlib-stream-decompress, isolation-decompress, isolation-compress]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

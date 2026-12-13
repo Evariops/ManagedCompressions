@@ -9,7 +9,9 @@ and gzip ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for .NET, in fully
   ship, and reports why it refuses one with zlib-ng's own reason.
 - It decodes 1.0 to 1.2 times as fast as zlib-ng on large streams, and 1.25 to 1.6 times on small ones
   ([Speed](#speed)).
-- A warm decompressor allocates nothing.
+- Its stream decoder takes a stream in pieces of any size, into destinations of any size, with the same
+  content and verdict as the whole stream.
+- A warm decompressor or stream decoder allocates nothing.
 
 ManagedCompressions.Zlib is an implementation of its own, written from the RFCs. zlib-ng is its oracle:
 the tests and the fuzzing call the library .NET ships and compare its verdicts, never its code. It is
@@ -71,6 +73,30 @@ Like .NET's decoders, it takes no preset dictionary (a zlib stream that asks for
 
 A decompressor is not thread-safe: use one per thread.
 
+### Streaming
+
+```csharp
+var decoder = new ZlibStreamDecoder(ZlibFormat.Gzip);   // reuse it after Reset: it keeps its tables and history buffer
+
+OperationStatus status = decoder.Decompress(nextBytes, destination, out int consumed, out int written);
+```
+
+`ZlibStreamDecoder` decodes a stream as it arrives, into destinations of any size, and keeps the last
+32 KiB of content for the matches of the calls after. Each call decodes as much as the source and the
+destination allow:
+
+| status | meaning |
+|---|---|
+| `Done` | The stream has ended, its trailer checked. It took the stream up to its last byte and nothing after it; the calls after return `Done` and take nothing, until `Reset`. |
+| `NeedMoreData` | The source is taken, even the start of a code it could not finish, which it keeps: hand it the bytes that follow. |
+| `DestinationTooSmall` | The destination is full and the content goes on: hand it the rest of the source again, with more room. |
+| `InvalidData` | The stream is not valid; `LastError` says why. The calls after return it again, until `Reset`. |
+
+Whatever the pieces and the rooms, the content and the verdict are those of the whole stream: zlib-ng's,
+with zlib-ng's reason. A call that needs more input or room takes or writes something, unless its
+source or its destination is empty; a stream's end, trailer included, needs no room. A decoder holds
+96 KiB.
+
 ## How it decodes
 
 - **Tables.** A prefix code decodes through a table indexed by the next 10 bits of the stream (8 for
@@ -84,6 +110,11 @@ A decompressor is not thread-safe: use one per thread.
   next code before copying a match, so that the lookup does not wait on the copy. A match copies in
   steps of 16 or 32 bytes; one whose distance is under 16 bytes repeats a 16-byte pattern made by a byte
   shuffle, stored without reading back what it has just written.
+- **The stream decoder** runs the same loops, on the same tables. It reads the stream as items taken
+  whole or not at all: a block's header, a dynamic block's code lengths (kept and read again from their
+  start when the source ends inside them), a literal, a length with its distance; a match that does not
+  fit is copied as far as it does and resumed. A match that reaches before the destination copies from
+  the history first.
 - **Near the ends**, one item at a time: a literal, or a length and its distance, decoded once all of its
   bits have arrived, then written if there is room, a match that overlaps itself copied in pieces that
   double.
@@ -106,9 +137,19 @@ calls it. The best of seven rounds after warming up. × is the managed speed div
 Against a zlib-ng stream kept and reset with `inflateReset2` rather than created for each record, the
 small records go 1.34 to 1.51 times as fast. Into a destination of exactly the content's size, the
 decoder runs its careful loop over the last few hundred bytes: 0 to 10 % slower on these records.
+
+Streaming, silesia.tar as one gzip stream through `ZlibStreamDecoder`, and through zlib-ng's `inflate`
+kept from call to call, both given pieces and rooms of the same size:
+
+| Pieces and rooms | Level 1 | Level 6 | Level 9 |
+|:--|--:|--:|--:|
+| 64 KiB | 1.12× | 1.05× | 1.02× |
+| 4 KiB | 0.96× | 0.95× | 0.90× |
+
+In rooms of 4 KiB, the careful loop decodes the last few hundred bytes of each, 7 % of the content.
 arm64 is not measured yet.
 
 ## Security
 
-See [SECURITY.md](https://github.com/Evariops/ManagedCompressions/blob/main/SECURITY.md): the decoder
-reads and writes nothing outside the spans it is given, and its memory does not depend on the input.
+See [SECURITY.md](https://github.com/Evariops/ManagedCompressions/blob/main/SECURITY.md): the decoders
+read and write nothing outside the spans they are given, and their memory does not depend on the input.

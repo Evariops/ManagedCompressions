@@ -14,7 +14,7 @@ internal sealed unsafe partial class DecodeEngine
     /// </summary>
     private ZlibError ReadDynamicHeader(ref Cursor c)
     {
-        if (_staged == 0)
+        if (!_headerKept)
         {
             ulong startBits = c.Bits;
             int startCount = c.Count;
@@ -25,10 +25,12 @@ internal sealed unsafe partial class DecodeEngine
                 return result;
             }
 
-            // Every byte from the header's start is the header's: keep them, and the bits before them.
+            // Every byte from the header's start is the header's: keep them, and the bits before them, even
+            // when the bits alone are all there is.
             int length = (int)(c.InEnd - start);
             Debug.Assert(length < StageSize, "a header that fits the stage");
             new ReadOnlySpan<byte>(start, length).CopyTo(_stage);
+            _headerKept = true;
             _staged = length;
             _stageBits = startBits & ((1UL << startCount) - 1);
             _stageBitCount = startCount;
@@ -64,6 +66,7 @@ internal sealed unsafe partial class DecodeEngine
             c.In += taken - before;
             c.Bits = t.Bits;
             c.Count = t.Count;
+            _headerKept = false;
             _staged = 0;
             return ZlibError.None;
         }
