@@ -19,6 +19,11 @@ namespace ManagedCompressions.Lz4;
 /// <see cref="Compress(ReadOnlySpan{byte}, Span{byte})"/> writes the bytes <c>LZ4_compress_default</c>
 /// writes; <see cref="Lz4Compressor"/> takes the other levels, and keeps its tables between blocks.
 /// </para>
+/// <para>
+/// A block holds neither its length nor its content's, and no end mark: both decoders take the block
+/// alone. A frame, which <see cref="Lz4FrameCompressor"/> writes, ends itself:
+/// <see cref="Lz4FrameDecoder"/> reads one from a buffer larger than it, and leaves what follows alone.
+/// </para>
 /// </remarks>
 public static unsafe class Lz4Block
 {

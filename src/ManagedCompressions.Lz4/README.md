@@ -32,7 +32,9 @@ dotnet add package ManagedCompressions.Lz4
 
 A block holds no size, no end mark and no checksum: store its length and its content's beside it. The
 decoder reads to the end of its source, as `LZ4_decompress_safe` does: give it the block alone, sliced to
-the length the compressor returned, since bytes after it are read as more of the block.
+the length the compressor returned, since bytes after it are read as more of the block. A
+[frame](#frames-in-one-call) ends itself: `Lz4FrameDecoder` reads one from a buffer larger than it and
+leaves what follows alone, so a frame is the format to write when the length is not kept.
 
 ```csharp
 using ManagedCompressions.Lz4;

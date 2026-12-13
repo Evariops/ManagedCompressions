@@ -150,7 +150,8 @@ Lz4Block.Decompress(block.AsSpan(0, blockLength), content);
 ```
 
 A block has no end mark either: `Lz4Block.Decompress` and `Lz4Block.TryDecompress` read to the end of
-their source, as `LZ4_decompress_safe` does, so give them the block alone, sliced to `blockLength`.
+their source, as `LZ4_decompress_safe` does, so give them the block alone, sliced to `blockLength`. A
+frame ends itself: `Lz4FrameDecoder` reads one from a buffer larger than it.
 `Lz4Block.TryDecompress` reads into a larger destination and returns false on a corrupt block.
 `Lz4Compressor.TryCompress` returns false when the destination is too small.
 
@@ -404,6 +405,16 @@ Conventions the five libraries share, where .NET's differ or say nothing:
   `GZipStream` and `BrotliStream` read it, though the `xz`, `gzip` and `zstd` programs refuse an empty
   file. A stream cut short inside its data throws `InvalidDataException`, where .NET's streams end
   quietly; so does every read after it, with the same message.
+- What may follow the data in the source of a decoder given it whole depends on the format, and on the
+  method. `ZstdDecompressor`, `BrotliDecompressor`, `ZlibDecompressor.Decompress` and `Lz4FrameDecoder`
+  decode the frame or stream their source starts with and leave what follows alone, as
+  `BrotliDecoder.TryDecompress` does: a buffer larger than the data decodes, and `bytesConsumed`, where
+  the method has one, says where the data ended. The others take the data and nothing after it:
+  `XzDecompressor` and `LzmaDecompressor` a whole file (an `.xz` file's streams and their padding),
+  `ZlibDecompressor.TryDecompress` one stream, as .NET 11's `ZLibDecoder.TryDecompress` does, and
+  `Lz4Block` one block. An LZ4 block has no end mark: its decoders read to the end of their source, so
+  what follows the block in a buffer is read as more of it. Slice the source to the block's length, or
+  write a frame, which ends itself.
 
 ## Unsafe code, and what checks it
 

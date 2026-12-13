@@ -482,6 +482,43 @@ public sealed class Lz4FrameDecoderTests
     }
 
     [Fact]
+    public void AFrameIsReadFromABufferLargerThanItAndWhatFollowsIsLeftAlone()
+    {
+        // The frame's side of issue #93: the whole buffer of the bound given as the source. A frame ends
+        // itself, where a block does not: the decoder stops at its end mark, as LZ4F_decompress does,
+        // whether zeros or noise follow it.
+        Random random = new(93);
+        var compressor = new Lz4FrameCompressor();
+        foreach (int length in (int[])[0, 1, 100, 4096, 65_536, 300_000])
+        {
+            for (int shape = 0; shape < Lz4BlockTests.Shapes; shape++)
+            {
+                byte[] data = Lz4BlockTests.Shaped(random, length, shape);
+                byte[] buffer = new byte[compressor.GetMaxCompressedLength(length)];
+                int size = compressor.Compress(data, buffer);
+                Assert.True(size < buffer.Length);
+                foreach (bool noise in (bool[])[false, true])
+                {
+                    if (noise)
+                    {
+                        random.NextBytes(buffer.AsSpan(size));
+                    }
+
+                    string where = $"length {length}, shape {shape}, noise {noise}";
+                    NativeLz4.FrameResult lz4 = NativeLz4.DecompressFrame(buffer);
+                    Assert.True(lz4.Error == 0 && lz4.Ended, $"lz4 refused it: {where}");
+                    Assert.Equal(size, lz4.Consumed);
+
+                    var (status, _, content, consumed) = Decode(new Lz4FrameDecoder(), buffer);
+                    Assert.Equal(OperationStatus.Done, status);
+                    Assert.Equal(size, consumed);
+                    Assert.True(data.AsSpan().SequenceEqual(content), where);
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void TheHeaderReadsAsLz4ReadsIt()
     {
         byte[] frame = CompressFrame(new byte[1000], Prefs(6, true, true, true, true, 1, dictId: 77));
