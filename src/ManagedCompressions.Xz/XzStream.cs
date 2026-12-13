@@ -76,7 +76,7 @@ public sealed class XzStream : Stream
     private int _inputEnd;
     private bool _ended;
 
-    /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
+    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
 
     /// <summary>

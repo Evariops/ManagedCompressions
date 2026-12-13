@@ -70,7 +70,7 @@ public sealed class ZlibCompressionStream : Stream
     /// <summary>Whether a gzip member has ended with no input after it yet: the next input begins another.</summary>
     private bool _memberEnded;
 
-    /// <summary>1 while an operation runs, 0 otherwise.</summary>
+    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
 
     /// <summary>

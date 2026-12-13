@@ -72,7 +72,7 @@ public sealed class Lz4Stream : Stream
     private byte[]? _output;
     private int _outputSize;
 
-    /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
+    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
 
     /// <summary>

@@ -48,7 +48,7 @@ public sealed class BrotliCompressionStream : Stream
     private bool _inputSeen;
     private bool _disposed;
 
-    /// <summary>1 while an asynchronous operation runs, 0 otherwise.</summary>
+    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
     private int _operation;
 
     /// <summary>A stream that compresses at .NET's default quality, 4, or decompresses.</summary>
