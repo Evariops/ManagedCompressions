@@ -65,6 +65,8 @@ internal static class Program
         ["zlib Deflate L9"] = "5af399d06d729933",
         ["zlib Zlib L9"] = "957da38ab3a8ae31",
         ["zlib Gzip L9"] = "2f9c03143797a5f6",
+        ["zlib stream Fastest"] = "e1844d7eb54438c9",
+        ["zlib stream Optimal"] = "97fe71dc7de36709",
     };
 
     private static int Main(string[] args)
@@ -175,6 +177,29 @@ internal static class Program
                 bool decoded = new ZlibDecompressor(format).TryDecompress(stream.AsSpan(0, size), content, out int written) && written == text.Length;
                 Expect(failures, $"zlib {format} L{level}", text, decoded ? content : []);
             }
+        }
+
+
+        // The zlib streams: written through ZlibCompressionStream with a flush, read back through it and .NET's GZipStream.
+        foreach (CompressionLevel level in (CompressionLevel[])[CompressionLevel.Fastest, CompressionLevel.Optimal])
+        {
+            using var compressed = new MemoryStream();
+            using (var writer = new ZlibCompressionStream(compressed, level, ZlibFormat.Gzip, leaveOpen: true))
+            {
+                writer.Write(text, 0, 300_000);
+                writer.Flush();
+                writer.Write(text, 300_000, text.Length - 300_000);
+            }
+
+            Check($"zlib stream {level}", compressed.ToArray());
+            using var reader = new ZlibCompressionStream(new MemoryStream(compressed.ToArray()), CompressionMode.Decompress, ZlibFormat.Gzip);
+            using var content = new MemoryStream();
+            reader.CopyTo(content);
+            Expect(failures, $"zlib stream {level}", text, content.ToArray());
+            using var dotnet = new GZipStream(new MemoryStream(compressed.ToArray()), CompressionMode.Decompress);
+            using var read = new MemoryStream();
+            dotnet.CopyTo(read);
+            Expect(failures, $"zlib stream {level}, read by GZipStream", text, read.ToArray());
         }
 
         // Raw DEFLATE, zlib and gzip streams that zlib-ng writes, through .NET's System.IO.Compression, decoded back.

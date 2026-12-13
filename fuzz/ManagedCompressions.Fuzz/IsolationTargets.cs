@@ -89,9 +89,9 @@ internal static class IsolationTargets
     }
 
     /// <summary>
-    /// [level][codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 10, Zstd one-shot and
+    /// [level][codec][earlier length, 2 bytes][earlier][probe]: the codec 0 to 11, Zstd one-shot and
     /// stream, Brotli one-shot and stream, LZ4 blocks, LZ4 frames one-shot and streamed, .xz one-shot and
-    /// streamed, .lzma, zlib one-shot. The compressed bytes must not depend on what the codec compressed
+    /// streamed, .lzma, zlib one-shot and streamed. The compressed bytes must not depend on what the codec compressed
     /// before, nor on what the destination held.
     /// </summary>
     public static void Compress(ReadOnlySpan<byte> input)
@@ -102,7 +102,7 @@ internal static class IsolationTargets
         }
 
         int selector = input[0];
-        codec %= 11;
+        codec %= 12;
         var outcomes = new (string Verdict, int Consumed, int Written)[3];
         object reused = Encoder(codec, selector);
         for (int run = 0; run < 3; run++)
@@ -406,7 +406,8 @@ internal static class IsolationTargets
         7 => new XzCompressor(XzOptions(selector)),
         8 => new XzEncoder(XzOptions(selector)),
         9 => new LzmaEncoder(LzmaOptionsOf(selector)),
-        _ => new ZlibCompressor(ZlibOptionsOf(selector), ZlibTargets.FormatOf(selector / 10)),
+        10 => new ZlibCompressor(ZlibOptionsOf(selector), ZlibTargets.FormatOf(selector / 10)),
+        _ => new ZlibStreamEncoder(ZlibOptionsOf(selector), ZlibTargets.FormatOf(selector / 10)),
     };
 
     /// <summary>zlib options the selector picks: a level from 0 to 9, a strategy, a window of 10 or 15 bits; its tens pick the format.</summary>
@@ -512,6 +513,13 @@ internal static class IsolationTargets
             case ZlibCompressor zlib:
             {
                 OperationStatus status = zlib.Compress(source, output, out int consumed, out int written);
+                return (status.ToString(), consumed, written);
+            }
+
+            case ZlibStreamEncoder zlibStream:
+            {
+                zlibStream.Reset();
+                OperationStatus status = zlibStream.Compress(source, output, out int consumed, out int written, isFinalBlock: true);
                 return (status.ToString(), consumed, written);
             }
 

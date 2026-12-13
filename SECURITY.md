@@ -37,6 +37,8 @@ A corrupt or hostile input produces an error, never anything worse. The decoders
   without writing past the destination's end.
 - `ZlibStreamDecoder.Decompress` returns `OperationStatus.InvalidData` for a stream zlib-ng's `inflate`
   refuses, with its reason, however the stream arrives and into whatever rooms.
+- `ZlibCompressionStream` throws `InvalidDataException` for such a stream, and for one its underlying
+  stream ends inside, which .NET's `DeflateStream`, `ZLibStream` and `GZipStream` end quietly.
 
 None reads nor writes outside the spans it is given, and none allocates what the input asks for:
 a decompressor's memory is bounded by the format's block size and by the dictionary the caller passes,
@@ -66,7 +68,7 @@ around past a buffer's end.
 ### Isolation
 
 What a codec did before has no bearing on what it does next. A decoder or an encoder kept from call to
-call and from frame to frame, one that a library's stream (`ZstdStream`, `Lz4Stream`, `XzStream`,
+call and from frame to frame, one that a library's stream (`ZstdStream`, `Lz4Stream`, `XzStream`, `ZlibCompressionStream`,
 `LzmaStream`) takes from the pool every stream of the process shares, the workers the parallel codecs
 keep, and the compressor `Lz4Block.Compress` keeps for each thread, produce what a new one would: a
 decoder the same content and the same verdict, an encoder the same bytes, so the same size. On several
@@ -127,6 +129,8 @@ zlib-ng, the zlib .NET ships.
   674 MiB at preset 9, the hash tables (16 and 64 MiB) from the start and the rest as the input grows.
   A `ZlibCompressor` holds 330 KiB with the default level, window and memory level, 460 KiB at most, whatever
   the input: its hash table, its chains and a block's symbols.
+  A `ZlibStreamEncoder` holds 450 KiB with the defaults, 590 KiB at most: those and its input and output
+  buffers, of 64 KiB each.
 
 ## Reporting
 

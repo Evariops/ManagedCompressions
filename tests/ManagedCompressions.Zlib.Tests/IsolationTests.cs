@@ -218,7 +218,7 @@ public sealed class IsolationTests
 
 
     /// <summary>
-    /// The stream a compressor writes into a destination that held zeros, ones or random
+    /// The stream a compressor or an encoder writes into a destination that held zeros, ones or random
     /// bytes, as a rented buffer may: the same bytes.
     /// </summary>
     [Theory]
@@ -236,6 +236,7 @@ public sealed class IsolationTests
                 {
                     byte[] source = DataKinds.Generate(kind, size, seed++);
                     byte[]? first = null;
+                    byte[]? firstStream = null;
                     foreach (int fill in (int[])[0x00, 0xFF, -1])
                     {
                         byte[] destination = Dirty(ZlibCompressor.GetMaxCompressedLength(source.Length, format), fill, seed);
@@ -243,6 +244,10 @@ public sealed class IsolationTests
                         byte[] stream = destination.AsSpan(0, written).ToArray();
                         first ??= stream;
                         AssertSame(first, stream, $"{format} l{level}, {kind} of {size} bytes, into a destination of {fill:X}");
+
+                        byte[] streamed = StreamInto(new ZlibStreamEncoder(level, format), source, fill, seed);
+                        firstStream ??= streamed;
+                        AssertSame(firstStream, streamed, $"{format} l{level}, {kind} of {size} bytes, streamed into destinations of {fill:X}");
                     }
                 }
             }
@@ -274,4 +279,32 @@ public sealed class IsolationTests
 
     private static void AssertSame(byte[] expected, byte[] actual, string name) =>
         Assert.True(expected.AsSpan().SequenceEqual(actual), $"{name}: {actual.Length} bytes, a new codec's {expected.Length}");
+
+    private static byte[] StreamInto(ZlibStreamEncoder encoder, byte[] source, int fill, int seed)
+    {
+        var random = new Random(seed);
+        var output = new List<byte>();
+        int at = 0;
+        while (true)
+        {
+            int take = Math.Min(random.Next(1, 30_000), source.Length - at);
+            bool last = at + take == source.Length;
+            ReadOnlySpan<byte> piece = source.AsSpan(at, take);
+            OperationStatus status;
+            do
+            {
+                byte[] destination = Dirty(random.Next(1, 1 << 16), fill, random.Next());
+                status = encoder.Compress(piece, destination, out int consumed, out int written, last);
+                output.AddRange(destination.AsSpan(0, written));
+                piece = piece[consumed..];
+            }
+            while (status == OperationStatus.DestinationTooSmall || !piece.IsEmpty);
+
+            at += take;
+            if (last)
+            {
+                return [.. output];
+            }
+        }
+    }
 }
