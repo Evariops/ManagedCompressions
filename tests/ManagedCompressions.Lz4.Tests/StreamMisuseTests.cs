@@ -198,6 +198,18 @@ public sealed class StreamMisuseTests
     }
 
     /// <summary>
+    /// A frame cut short, or with a byte changed, read again after its refusal, as a retry policy
+    /// around a read loop does: the same refusal each time, nothing more given out (see
+    /// <see cref="ManagedCompressions.Tests.ReadsAfterARefusal"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task A_frame_read_again_after_its_refusal_is_refused_again_with_nothing_more_given_out()
+    {
+        byte[] content = Lz4BlockTests.Shaped(new Random(79), 1_500_000, 2);
+        await ManagedCompressions.Tests.ReadsAfterARefusal.CheckAsync(s => new Lz4Stream(s, CompressionMode.Decompress), content, Compress(content));
+    }
+
+    /// <summary>
     /// Disposed of on one thread while a read or a write runs on another, blocked in the underlying
     /// stream: the call keeps its codec and buffers, another call is refused, and the streams opened next
     /// get neither (see <see cref="ManagedCompressions.Tests.DisposalDuringACall"/>).

@@ -174,6 +174,22 @@ public sealed class CompressionStreamTests
         }
     }
 
+    /// <summary>
+    /// A stream of each format cut short, or with a byte changed, read again after its refusal, as a retry policy
+    /// around a read loop does: the same refusal each time, nothing more given out (see
+    /// <see cref="ManagedCompressions.Tests.ReadsAfterARefusal"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task A_stream_read_again_after_its_refusal_is_refused_again_with_nothing_more_given_out()
+    {
+        byte[] content = DataKinds.Generate("text", 1_500_000, 9);
+        foreach (ZlibFormat format in new[] { ZlibFormat.Deflate, ZlibFormat.Zlib, ZlibFormat.Gzip })
+        {
+            await ManagedCompressions.Tests.ReadsAfterARefusal.CheckAsync(
+                s => new ZlibCompressionStream(s, CompressionMode.Decompress, format), content, WriteWith(CompressionLevel.Optimal, content, format));
+        }
+    }
+
     [Fact]
     public void A_stream_disposed_of_during_a_call_on_another_thread_leaves_the_call_its_codec()
     {
