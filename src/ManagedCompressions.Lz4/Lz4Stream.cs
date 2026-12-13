@@ -55,6 +55,9 @@ public sealed class Lz4Stream : Stream
     private const int CopySize = 4 << 20;
 
     private readonly Lz4FrameDecoder? _decoder;
+
+    /// <summary>For the tests: the decoder, null when the stream compresses.</summary>
+    internal Lz4FrameDecoder? Decoder => _decoder;
     private readonly Lz4FrameEncoder? _encoder;
 
     /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did.</summary>
@@ -103,8 +106,8 @@ public sealed class Lz4Stream : Stream
         }
         else
         {
-            _pooledDecoder = new DecoderKey(true, true, false);
-            _decoder = Rent(_pooledDecoder.Value);
+            _pooledDecoder = DecoderKey.Of(new Lz4FrameDecompressionOptions());
+            _decoder = Rent(_pooledDecoder!.Value);
         }
 
         _leaveOpen = leaveOpen;
@@ -882,14 +885,26 @@ public sealed class Lz4Stream : Stream
         };
     }
 
-    /// <summary>A decoder's settings, those of <see cref="Lz4FrameDecompressionOptions"/> but a dictionary, whose decoders are not kept.</summary>
-    private readonly record struct DecoderKey(bool VerifyBlockChecksums, bool VerifyContentChecksum, bool LegacyFrames)
+    /// <summary>
+    /// A decoder's settings, those of <see cref="Lz4FrameDecompressionOptions"/> but a dictionary, whose
+    /// decoders are not kept; the degree as the decoder takes it, 0 and less the processors.
+    /// </summary>
+    private readonly record struct DecoderKey(bool VerifyBlockChecksums, bool VerifyContentChecksum, bool LegacyFrames, int Degree)
     {
         public static DecoderKey? Of(Lz4FrameDecompressionOptions options) => options.Dictionary.IsEmpty
-            ? new DecoderKey(options.VerifyBlockChecksums, options.VerifyContentChecksum, options.LegacyFrames)
+            ? new DecoderKey(
+                options.VerifyBlockChecksums,
+                options.VerifyContentChecksum,
+                options.LegacyFrames,
+                options.MaxDegreeOfParallelism > 0 ? options.MaxDegreeOfParallelism : Environment.ProcessorCount)
             : null;
 
-        public Lz4FrameDecompressionOptions Options() =>
-            new() { VerifyBlockChecksums = VerifyBlockChecksums, VerifyContentChecksum = VerifyContentChecksum, LegacyFrames = LegacyFrames };
+        public Lz4FrameDecompressionOptions Options() => new()
+        {
+            VerifyBlockChecksums = VerifyBlockChecksums,
+            VerifyContentChecksum = VerifyContentChecksum,
+            LegacyFrames = LegacyFrames,
+            MaxDegreeOfParallelism = Degree,
+        };
     }
 }

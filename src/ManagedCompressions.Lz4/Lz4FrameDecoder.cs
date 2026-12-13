@@ -53,6 +53,9 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     /// <summary>The most threads a call uses: above 1, the content checksum on another one.</summary>
     private readonly int _degree;
 
+    /// <summary>For the tests: the most threads a call uses.</summary>
+    internal int Degree => _degree;
+
     /// <summary>The content checksum on a thread of the pool, while it runs; made by the first call that uses it.</summary>
     private ParallelContentHash? _parallelHash;
 
@@ -227,11 +230,18 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         ulong startDelivered = _delivered;
         fixed (byte* dst = destination)
         {
-            status = Run(source, dst, destination.Length, ref consumed, ref written);
-            if (_parallelHash is { Active: true } helper)
+            try
             {
-                // The destination goes back to the caller: the helper is done with it before.
-                helper.Complete();
+                status = Run(source, dst, destination.Length, ref consumed, ref written);
+            }
+            finally
+            {
+                if (_parallelHash is { Active: true } helper)
+                {
+                    // The destination goes back to the caller, whether the call returns or throws: the
+                    // helper is done with it before, rather than left waiting with a pointer into it.
+                    helper.Complete();
+                }
             }
 
             if (status != OperationStatus.InvalidData && status != OperationStatus.Done && _linked && InFrame)
