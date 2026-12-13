@@ -695,7 +695,8 @@ public sealed class LzmaStream : Stream
         _inputStart += consumed;
         if (status == OperationStatus.InvalidData)
         {
-            throw new InvalidDataException($"The data is not valid .lzma: {decoder.LastError}.");
+            // A verdict the end of the input gave is final too: read again, the same refusal.
+            throw Refusal(decoder.LastError);
         }
 
         if (written > 0)
@@ -710,12 +711,12 @@ public sealed class LzmaStream : Stream
 
         // The end of the underlying stream: the file's, or a verdict.
         XzError error = decoder.EndOfInput();
-        return error == XzError.None
-            ? true
-            : throw new InvalidDataException(error == XzError.Truncated
-                ? "The .lzma data ends inside the file."
-                : $"The data is not valid .lzma: {error}.");
+        return error == XzError.None ? true : throw Refusal(error);
     }
+
+    private static InvalidDataException Refusal(XzError error) => new(error == XzError.Truncated
+        ? "The .lzma data ends inside the file."
+        : $"The data is not valid .lzma: {error}.");
 
     private Stream EnsureOpen() => _stream ?? throw new ObjectDisposedException(nameof(LzmaStream));
 

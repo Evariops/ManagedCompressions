@@ -93,6 +93,31 @@ public sealed class LzmaDecoderTests
         }
     }
 
+    /// <summary>
+    /// The end of the input inside the file is a final verdict, as <see cref="XzDecoder"/>'s is: asked
+    /// again it is the same, and the decoder then refuses the rest of the file, taking and writing nothing.
+    /// </summary>
+    [Fact]
+    public void ATruncationIsFinal()
+    {
+        byte[] data = Shapes.Make(new Random(89), 100_000, 2);
+        byte[] file = LzmaDecompressorTests.Encode(data, 6, LzmaDecompressorTests.Ending.Marker, 1u << 20);
+        int cut = file.Length / 2;
+        var decoder = new LzmaDecoder();
+        byte[] room = new byte[data.Length];
+        Assert.Equal(OperationStatus.NeedMoreData, decoder.Decompress(file.AsSpan(0, cut), room, out int consumed, out _));
+        Assert.Equal(cut, consumed);
+        Assert.Equal(XzError.Truncated, decoder.EndOfInput());
+        Assert.Equal(XzError.Truncated, decoder.EndOfInput());
+        Assert.Equal(OperationStatus.InvalidData, decoder.Decompress(file.AsSpan(cut), room, out consumed, out int written));
+        Assert.Equal((0, 0), (consumed, written));
+        Assert.Equal(XzError.Truncated, decoder.LastError);
+
+        decoder.Reset();
+        Assert.Equal(OperationStatus.Done, decoder.Decompress(file, room, out _, out written));
+        Assert.Equal(data, room[..written]);
+    }
+
     [Fact]
     public void ALargeDictionaryIsRefused()
     {

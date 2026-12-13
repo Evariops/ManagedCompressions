@@ -188,13 +188,28 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     /// What the end of the input means where the decoder stands, as liblzma's <c>LZMA_FINISH</c> finds:
     /// <see cref="XzError.None"/> at the file's end, otherwise why the input cannot end here.
     /// </summary>
-    internal XzError EndOfInput() => _stage switch
+    /// <remarks>
+    /// Any verdict but <see cref="XzError.None"/> is final, as a refusal of <see cref="Decompress"/> is,
+    /// and as <see cref="XzDecoder"/>'s: the decoder refuses every call after it with that verdict,
+    /// until <see cref="Reset"/>, and this gives it again.
+    /// </remarks>
+    internal XzError EndOfInput()
     {
-        Stage.End => XzError.None,
-        Stage.Failed => LastError,
-        Stage.Corrupt => XzError.CorruptData,
-        _ => XzError.Truncated,
-    };
+        XzError verdict = _stage switch
+        {
+            Stage.End => XzError.None,
+            Stage.Failed => LastError,
+            Stage.Corrupt => XzError.CorruptData,
+            _ => XzError.Truncated,
+        };
+
+        if (verdict != XzError.None && _stage != Stage.Failed)
+        {
+            Fail(verdict);
+        }
+
+        return verdict;
+    }
 
     private OperationStatus Fail(XzError error)
     {
