@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Diagnostics;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zlib.Internal;
 
@@ -35,6 +36,25 @@ internal sealed unsafe partial class CompressEngine
     private int _blockStart;
 
     /// <summary>The compressed bytes not handed out yet, from <see cref="_pendingStart"/> to <see cref="_pendingEnd"/>.</summary>
+    /// <remarks>
+    /// <para>
+    /// It holds one block at a time, and after it at most a flush's marker or the trailer: a block is
+    /// written into it once it is empty, since each turn of <see cref="Encode"/> hands out what it holds
+    /// first, and the block a slide writes goes out before the next one gathers. Alone in it, the
+    /// header takes 10 bytes at most.
+    /// </para>
+    /// <para>
+    /// A block is written in its shortest form, never longer than stored: <c>n</c> bytes of input in
+    /// <c>c = ceil(n / 65,535)</c> stored blocks take <c>n + 5c + 1</c> bytes, the last byte the one the
+    /// header's 3 bits and the 7 bits before them at most spill into. Its input lies in the input
+    /// buffer: <c>n</c> is at most <see cref="InputCapacity"/>, 65,802 bytes, in two stored blocks, so
+    /// <c>n + 11</c>. After it, a flush's marker takes 6 bytes (the 3 bits and the 7 before them, the
+    /// padding, <c>LEN</c> and <c>NLEN</c>), the trailer 9 (the padding, then gzip's 8): 20 of the 64
+    /// bytes the buffer has past <see cref="InputCapacity"/>. Each write checks it all the same, in
+    /// every build (<see cref="Invariant"/>): a block that did not fit would be dropped, and the stream
+    /// written on without it.
+    /// </para>
+    /// </remarks>
     private byte[]? _pending;
     private int _pendingStart;
     private int _pendingEnd;
@@ -71,6 +91,12 @@ internal sealed unsafe partial class CompressEngine
         Body,
         Ended,
     }
+
+    /// <summary>For the tests: the most the pending buffer held, since the engine was made.</summary>
+    internal int MostPending { get; private set; }
+
+    /// <summary>For the tests: what the pending buffer can hold.</summary>
+    internal int PendingCapacity => InputCapacity + 64;
 
     /// <summary>Whether the stream has ended: its trailer is written, or pending.</summary>
     public bool StreamEnded => _state == StreamState.Ended;
@@ -122,7 +148,7 @@ internal sealed unsafe partial class CompressEngine
     public OperationStatus Encode(ReadOnlySpan<byte> source, Span<byte> destination, out int consumed, out int written, Action action)
     {
         _input ??= GC.AllocateUninitializedArray<byte>(InputCapacity, pinned: true);
-        _pending ??= GC.AllocateUninitializedArray<byte>(InputCapacity + 64, pinned: true);
+        _pending ??= GC.AllocateUninitializedArray<byte>(PendingCapacity, pinned: true);
         consumed = 0;
         written = 0;
         for (;;)
@@ -152,8 +178,7 @@ internal sealed unsafe partial class CompressEngine
             if (_state == StreamState.Header)
             {
                 var header = new BitOutput(PendingStart, PendingEnd);
-                bool fits = WriteHeader(ref header);
-                Debug.Assert(fits, "a header within the pending buffer");
+                Invariant.Require(WriteHeader(ref header));
                 _pendingEnd = (int)(header.Next - PendingStart);
                 _state = StreamState.Body;
                 continue;
@@ -166,6 +191,11 @@ internal sealed unsafe partial class CompressEngine
                 if (full)
                 {
                     Slide();
+                    if (_pendingEnd > 0)
+                    {
+                        // The block the slide wrote goes out first: the pending buffer holds one at a time.
+                        continue;
+                    }
                 }
 
                 int take = Math.Min(source.Length - consumed, _input.Length - _filled);
@@ -219,8 +249,7 @@ internal sealed unsafe partial class CompressEngine
                     BitOutput marker = OpenPending();
                     Put(ref marker, 0, 3);
                     marker.Align();
-                    bool fits = marker.TryWriteBytes([0, 0, 0xFF, 0xFF]);
-                    Debug.Assert(fits, "the pending buffer holds a flush");
+                    Invariant.Require(marker.TryWriteBytes([0, 0, 0xFF, 0xFF]));
                     ClosePending(ref marker);
                     _flushed = true;
                     continue;
@@ -229,8 +258,7 @@ internal sealed unsafe partial class CompressEngine
                     EmitBlock(final: true);
                     BitOutput end = OpenPending();
                     end.Align();
-                    bool ended = WriteTrailer(ref end, _check, _size);
-                    Debug.Assert(ended, "the pending buffer holds the trailer");
+                    Invariant.Require(WriteTrailer(ref end, _check, _size));
                     ClosePending(ref end);
                     _state = StreamState.Ended;
                     continue;
@@ -251,6 +279,7 @@ internal sealed unsafe partial class CompressEngine
         _bits = o.Bits;
         _bitCount = o.Count;
         _pendingEnd = (int)(o.Next - Pointer(_pending!));
+        MostPending = Math.Max(MostPending, _pendingEnd);
     }
 
     /// <summary>Writes the block gathered, from <see cref="_blockStart"/> to <see cref="_position"/>, and starts the next.</summary>
@@ -259,8 +288,7 @@ internal sealed unsafe partial class CompressEngine
         fixed (byte* input = _input)
         {
             BitOutput o = OpenPending();
-            bool fits = WriteBlock(ref o, input + _blockStart, _position - _blockStart, final);
-            Debug.Assert(fits, "the pending buffer holds a block");
+            Invariant.Require(WriteBlock(ref o, input + _blockStart, _position - _blockStart, final));
             ClosePending(ref o);
         }
 
