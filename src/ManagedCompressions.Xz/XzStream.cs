@@ -4,7 +4,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
-using ManagedCompressions.Xz.Internal;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Xz;
 

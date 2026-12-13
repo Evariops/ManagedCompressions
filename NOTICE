@@ -141,3 +141,15 @@ notice; this one is given for courtesy and traceability.
 ManagedCompressions.Xz's tests read xz-utils' test files (tests/files at tag
 v5.8.4), which tools/native-ref/xz-testdata.sh writes. The repository does not
 distribute them; they remain under the 0BSD license.
+
+zlib-ng
+-------
+
+src/ManagedCompressions.Zlib is an independent implementation of the DEFLATE,
+zlib and gzip formats (RFC 1951, RFC 1950 and RFC 1952), written from the RFCs.
+Its decompressor accepts and refuses the streams zlib-ng 2.2.5's inflate does
+(https://github.com/zlib-ng/zlib-ng), the zlib .NET 10 and .NET 11 ship, and
+reports a refusal with the reason zlib-ng gives, in zlib-ng's order and words.
+Its compressor writes streams of its own. No source of zlib or zlib-ng is
+copied or translated. zlib-ng is under the zlib License, which asks for no
+notice for that use; this one is given for courtesy and traceability.

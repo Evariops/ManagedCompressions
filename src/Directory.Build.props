@@ -10,4 +10,10 @@
     <Compile Include="$(MSBuildThisFileDirectory)Shared/*.cs" Link="Shared/%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <!-- The pool of the streams' codecs (Shared/Pooling), for the libraries whose streams keep theirs
+       there, each with its own limits (Internal/PoolLimits.cs). Zstd's pool is its own. -->
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'ManagedCompressions.Lz4' Or '$(MSBuildProjectName)' == 'ManagedCompressions.Xz' Or '$(MSBuildProjectName)' == 'ManagedCompressions.Zlib'">
+    <Compile Include="$(MSBuildThisFileDirectory)Shared/Pooling/*.cs" Link="Shared/Pooling/%(Filename)%(Extension)" />
+  </ItemGroup>
+
 </Project>

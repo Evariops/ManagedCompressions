@@ -5,7 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
-using ManagedCompressions.Lz4.Internal;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Lz4;
 
