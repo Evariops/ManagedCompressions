@@ -361,9 +361,11 @@ public sealed class XzStream : Stream
         Stream stream = EnsureOpen();
         XzDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
         Begin();
-        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? content = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 if (_inputStart == _inputEnd && !_ended)
@@ -387,7 +389,11 @@ public sealed class XzStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(content);
+            if (content is not null)
+            {
+                ArrayPool<byte>.Shared.Return(content);
+            }
+
             End();
         }
     }

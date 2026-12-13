@@ -280,9 +280,11 @@ public sealed class ZlibCompressionStream : Stream
         Stream stream = EnsureOpen();
         ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
         Begin();
-        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? content = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 if (_inputStart == _inputEnd && !_ended && !_finished)
@@ -304,7 +306,11 @@ public sealed class ZlibCompressionStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(content);
+            if (content is not null)
+            {
+                ArrayPool<byte>.Shared.Return(content);
+            }
+
             End();
         }
     }
@@ -316,9 +322,11 @@ public sealed class ZlibCompressionStream : Stream
         Stream stream = EnsureOpen();
         ZlibStreamDecoder decoder = _decoder ?? throw new NotSupportedException("The stream compresses.");
         Begin();
-        byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? content = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 if (_inputStart == _inputEnd && !_ended && !_finished)
@@ -342,7 +350,11 @@ public sealed class ZlibCompressionStream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(content);
+            if (content is not null)
+            {
+                ArrayPool<byte>.Shared.Return(content);
+            }
+
             End();
         }
     }

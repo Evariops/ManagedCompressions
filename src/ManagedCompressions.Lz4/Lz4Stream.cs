@@ -285,9 +285,11 @@ public sealed class Lz4Stream : Stream
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = Reading();
         Begin();
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? buffer = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            buffer = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 bool done = Decode(buffer.AsSpan(0, CopySize), out int written);
@@ -308,7 +310,11 @@ public sealed class Lz4Stream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            if (buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
             End();
         }
     }
@@ -319,9 +325,11 @@ public sealed class Lz4Stream : Stream
         ValidateCopyToArguments(destination, bufferSize);
         Stream stream = Reading();
         Begin();
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(CopySize);
+        byte[]? buffer = null;
         try
         {
+            // Rented once the operation has begun, inside the try that ends it.
+            buffer = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
                 bool done = Decode(buffer.AsSpan(0, CopySize), out int written);
@@ -345,7 +353,11 @@ public sealed class Lz4Stream : Stream
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            if (buffer is not null)
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
             End();
         }
     }
