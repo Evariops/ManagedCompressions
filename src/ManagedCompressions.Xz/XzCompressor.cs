@@ -13,7 +13,9 @@ namespace ManagedCompressions.Xz;
 /// </summary>
 /// <remarks>
 /// An instance keeps its window, hash tables and probabilities from one call to the next: a warm
-/// compressor allocates nothing in <see cref="Compress"/>. It is not thread-safe: use one per thread.
+/// compressor allocates nothing in <see cref="Compress"/>, but for a source past the dictionary (and
+/// 1 MiB) with filters, whose filtered copy it rents from the shared array pool for the call rather than
+/// keep. It is not thread-safe: use one per thread.
 /// </remarks>
 public sealed partial class XzCompressor
 {
@@ -23,8 +25,15 @@ public sealed partial class XzCompressor
     private readonly XzFilter[] _filters;
     private readonly long _blockSize;
 
-    /// <summary>The content through the filters, when there are any: grown, never shrunk.</summary>
+    /// <summary>
+    /// The content through the filters, when there are any: grown up to <see cref="KeptFilteredLength"/>
+    /// and kept, as the window is; a larger content's goes through a buffer of the shared array pool for
+    /// the call alone, rather than stay with the compressor at the size of the largest source.
+    /// </summary>
     private byte[] _filtered = [];
+
+    /// <summary>The most of <see cref="_filtered"/> the compressor keeps: 1 MiB, or the dictionary when larger, a window's worth.</summary>
+    private int KeptFilteredLength => (int)Math.Max(1u << 20, _options.DictSize);
 
     /// <summary>Creates a compressor at <paramref name="preset"/>, 0 to 9, with a CRC64 check.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="preset"/> is not 0 to 9.</exception>
@@ -183,38 +192,59 @@ public sealed partial class XzCompressor
     private bool EncodeData(ReadOnlySpan<byte> source, Span<byte> data, ref int outPos)
     {
         ReadOnlySpan<byte> input = source;
-        if (_filters.Length > 0)
+        byte[]? rented = null;
+        try
         {
-            if (_filtered.Length < source.Length)
+            if (_filters.Length > 0)
             {
-                _filtered = GC.AllocateUninitializedArray<byte>(source.Length);
-            }
-
-            Span<byte> filtered = _filtered.AsSpan(0, source.Length);
-            source.CopyTo(filtered);
-            foreach (XzFilter filter in _filters)
-            {
-                if (filter.Id == FilterId.Delta)
+                Span<byte> filtered;
+                if (source.Length > KeptFilteredLength)
                 {
-                    DeltaEncoder.Encode(filtered, (int)filter.Value);
+                    rented = ArrayPool<byte>.Shared.Rent(source.Length);
+                    filtered = rented.AsSpan(0, source.Length);
                 }
                 else
                 {
-                    new BranchFilter(filter.Id, filter.Value).Encode(filtered);
+                    if (_filtered.Length < source.Length)
+                    {
+                        _filtered = GC.AllocateUninitializedArray<byte>(source.Length);
+                    }
+
+                    filtered = _filtered.AsSpan(0, source.Length);
                 }
+
+                source.CopyTo(filtered);
+                foreach (XzFilter filter in _filters)
+                {
+                    if (filter.Id == FilterId.Delta)
+                    {
+                        DeltaEncoder.Encode(filtered, (int)filter.Value);
+                    }
+                    else
+                    {
+                        new BranchFilter(filter.Id, filter.Value).Encode(filtered);
+                    }
+                }
+
+                input = filtered;
             }
 
-            input = filtered;
-        }
+            // The window held to the content, which it then never moves past.
+            if (!_encoder.Start(_options, (uint)Math.Min((long)source.Length + 1, uint.MaxValue)))
+            {
+                throw new ArgumentException("The LZMA2 options are invalid.");
+            }
 
-        // The window held to the content, which it then never moves past.
-        if (!_encoder.Start(_options, (uint)Math.Min((long)source.Length + 1, uint.MaxValue)))
+            int inPos = 0;
+            return _encoder.Code(input, ref inPos, data, ref outPos, LzWindow.ActionFinish);
+        }
+        finally
         {
-            throw new ArgumentException("The LZMA2 options are invalid.");
+            if (rented is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
         }
-
-        int inPos = 0;
-        return _encoder.Code(input, ref inPos, data, ref outPos, LzWindow.ActionFinish);
     }
 
     /// <summary>

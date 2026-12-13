@@ -490,7 +490,9 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
             if (!moveOnly && (_window.Length < required || (_pos + wanted > _window.Length && _window.Length < _windowLimit)))
             {
                 long size = Math.Max(required, Math.Min(_windowLimit, Math.Max((long)_window.Length * 2, 1 << 16)));
-                byte[] window = GC.AllocateUninitializedArray<byte>((int)size, pinned: true);
+                // Not pinned: the decoding pins it for its call (fixed), as XzDecoder's window. On the
+                // pinned heap, it could never be compacted, up to 1.5 GiB of it.
+                byte[] window = GC.AllocateUninitializedArray<byte>((int)size);
                 _window.AsSpan(_pos - keep, keep).CopyTo(window);
                 _window = window;
             }

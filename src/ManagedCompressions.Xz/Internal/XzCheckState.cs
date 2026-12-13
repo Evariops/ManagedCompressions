@@ -30,6 +30,20 @@ internal sealed class XzCheckState
         }
     }
 
+    /// <summary>For the tests: whether the SHA-256 state, a native handle, is held.</summary>
+    internal bool HoldsNativeState => _sha256 is not null;
+
+    /// <summary>
+    /// Lets go of the SHA-256 state, a native handle, once its stream is refused: kept otherwise, from
+    /// block to block and stream to stream, so that a warm codec allocates nothing. The next block of
+    /// that check makes a new one.
+    /// </summary>
+    public void Release()
+    {
+        _sha256?.Dispose();
+        _sha256 = null;
+    }
+
     /// <summary>The block's content, a piece at a time.</summary>
     public void Append(ReadOnlySpan<byte> content)
     {

@@ -443,8 +443,24 @@ public sealed unsafe class XzDecoder : IPooledCodec
     {
         _stage = Stage.Failed;
         LastError = error;
+        ReleaseHashes();
         return OperationStatus.InvalidData;
     }
+
+    /// <summary>
+    /// The SHA-256 states of the check and the index, native handles, let go of at a refusal. A decoder
+    /// that goes on keeps them from stream to stream, as it keeps its window, so that a warm one allocates
+    /// nothing; a decoder no longer used lets them go through their finalizer, as an IncrementalHash
+    /// never disposed of does.
+    /// </summary>
+    private void ReleaseHashes()
+    {
+        _checkState.Release();
+        _index.Release();
+    }
+
+    /// <summary>For the tests: whether a SHA-256 state, a native handle, is held.</summary>
+    internal bool HoldsNativeState => _checkState.HoldsNativeState || _index.HoldsNativeState;
 
     /// <summary>Gathers the first <paramref name="count"/> bytes of something into <see cref="_gather"/>; whether they are all there.</summary>
     private bool Gather(ReadOnlySpan<byte> source, ref int inPos, int count)

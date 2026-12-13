@@ -107,6 +107,17 @@ public sealed class XzEncoder : IPooledCodec
 
     /// <summary>Bytes to hand out before going on: a header, padding and check, the index and footer.</summary>
     private byte[] _pending = new byte[1024];
+
+    /// <summary>
+    /// The most of <see cref="_pending"/> and of <see cref="_records"/> a stream leaves to the next: an
+    /// index of a few thousand blocks. Past that, a stream's index (up to 18 bytes a block) is let go of
+    /// once written.
+    /// </summary>
+    private const int KeptPending = 64 << 10;
+
+    /// <inheritdoc cref="KeptPending"/>
+    private const int KeptRecords = 4096;
+
     private int _pendingPos;
     private int _pendingLength;
 
@@ -159,6 +170,9 @@ public sealed class XzEncoder : IPooledCodec
     /// <summary>Whether a call threw while compressing: the stream is cut short, and its end is not to be written.</summary>
     internal bool Failed => _stage == Stage.Failed;
 
+    /// <summary>For the tests: the length of the buffer of headers, checks and index.</summary>
+    internal int PendingLength => _pending.Length;
+
     /// <summary>For the tests, on several threads: the compressors of the workers, idle (see <see cref="XzCompressor.IdleWorkerCount"/>).</summary>
     internal int IdleWorkerCount => _blockCompressor!.IdleWorkerCount;
 
@@ -209,6 +223,18 @@ public sealed class XzEncoder : IPooledCodec
         _stage = Stage.StreamHeader;
         _action = ActionRun;
         _records.Clear();
+        if (_records.Capacity > KeptRecords)
+        {
+            // The index of a stream of many blocks is written: its records and its bytes are not kept
+            // for the next stream.
+            _records.Capacity = KeptRecords;
+        }
+
+        if (_pending.Length > KeptPending)
+        {
+            _pending = new byte[1024];
+        }
+
         _gathered = 0;
         XzWriter.WriteStreamHeader(_pending, _check);
         _pendingPos = 0;
@@ -287,6 +313,10 @@ public sealed class XzEncoder : IPooledCodec
             // A block's compression threw, on this thread or on a worker's: its content is lost, and a
             // stream that went on without it would be valid. The encoder refuses to go on instead.
             AbandonJobs();
+
+            // The SHA-256 state of the check, a native handle, let go of: kept otherwise, a warm encoder
+            // allocating nothing.
+            _checkState.Release();
             _stage = Stage.Failed;
             throw;
         }
