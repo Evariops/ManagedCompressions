@@ -1,0 +1,53 @@
+# How it is tested
+
+Two promises need checking. The compressors must write the same bytes as the native libraries, and the
+decoders must accept and refuse the same inputs. And because the hot loops run without bounds checks,
+something else has to prove they stay inside their buffers.
+
+## Against the native libraries
+
+The tests check the compressors against the native libraries byte for byte, at every level. They check
+the decoders against every frame and block the native libraries write, against zstd's golden files and
+its decodecorpus frames, and against the test files of brotli and xz-utils.
+
+The native side is the upstream C code. libzstd 1.6.0 comes from NativeCompressions, the binding the
+benchmarks also use. The scripts in `tools/native-ref` build the rest from source: libzstd with threads
+for parallel compression, lz4 1.11.1 with lz4frame, brotli 1.1.1 with its whole API, and liblzma 5.8.4.
+For zlib, the reference is zlib-ng as .NET ships it.
+
+## Unsafe code, and what keeps it honest
+
+The codecs' hot loops read and write through pointers and `Unsafe`, without the bounds checks of spans.
+That choice is measured: on x64, ports of the LZ4 and Zstandard decoders to safe code ran at 74 to 87 %
+of the speed under the JIT, and the Zstandard one at half of it under Native AOT.
+
+In exchange, the code states the bounds it relies on, as Microsoft's
+[unsafe code best practices](https://learn.microsoft.com/dotnet/standard/unsafe-code/best-practices)
+recommend. The decoders, which read untrusted input, state the bounds of every access they make without
+a check. The compressors state the bounds of their writes, to the destination and to their own buffers,
+and of what they read back from those buffers. The Debug build asserts these bounds. The Release build
+drops the assertions along with their arguments, so its machine code is the same as without them
+([`src/Shared/Bounds.cs`](../src/Shared/Bounds.cs)).
+
+## What runs on every pull request
+
+| Check | What it catches |
+|:--|:--|
+| The test suite, on x64 and arm64 | differences from the native libraries, on both architectures |
+| The test suite with AVX-512, AVX2 or all hardware intrinsics turned off, and without intrinsics on arm64 | bugs in the fallback paths a given processor would take |
+| The test suite in Debug | any access past the bounds an assertion states |
+| The test suite under the GC's heap verification (`DOTNET_HeapVerify`) | a write past an array that damages the heap, whether an assertion covers it or not |
+| Guard pages, in the tests and the fuzzers on Linux and macOS | a single byte read or written past either end of a source or destination, which faults |
+| Fuzzing, two minutes per target | crashes, hangs, and any difference from the native libraries ([details](../fuzz/README.md)) |
+| A Native AOT application, on linux-x64 and linux-arm64, .NET 10 and 11 | what trimming and ahead-of-time compilation refuse and the JIT tolerates |
+| The packages | a missing README, NOTICE, LICENSE or symbol package |
+
+Each night, the fuzzers also run for 50 minutes per target on the Debug build, with its bounds
+assertions, optimized like the Release build.
+
+## Running the tests
+
+See [CONTRIBUTING.md](../CONTRIBUTING.md#building-and-testing). Some tests need more memory than CI has,
+and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set: LZ4 frames of 2 GiB compressed into
+destinations below their bound (about 4 GiB), and the largest LZMA2 dictionary fed more input than it
+holds (about 12 GiB).

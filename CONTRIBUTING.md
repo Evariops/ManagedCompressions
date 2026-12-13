@@ -1,0 +1,67 @@
+# Contributing
+
+## Building and testing
+
+You need the .NET 11 SDK (see `global.json`) and the .NET 10 runtime, since every library targets both.
+The tests compare the managed codecs with the native libraries, which the scripts in `tools/native-ref`
+build from source; they need a C compiler, CMake, `curl`, `git`, `tar` and `sha256sum`.
+
+Fetch the test data and build the native references once:
+
+```sh
+tools/native-ref/testdata.sh         # zstd's golden files
+tools/native-ref/build.sh mt         # libzstd with threads, the reference for parallel compression
+tools/native-ref/brotli-testdata.sh  # brotli's test streams
+tools/native-ref/build-brotli.sh     # brotli 1.1.1 with its whole API
+tools/native-ref/build-lz4.sh        # lz4 1.11.1 with lz4frame
+tools/native-ref/xz-testdata.sh      # xz-utils' test files
+tools/native-ref/build-xz.sh         # liblzma 5.8.4
+```
+
+Then build and test:
+
+```sh
+dotnet test -c Release --solution ManagedCompressions.slnx
+```
+
+Run the tests in Debug as well when you touch the codecs: the Debug build asserts the bounds of every
+unchecked memory access. [docs/testing.md](docs/testing.md) explains what each check catches, and
+[fuzz/README.md](fuzz/README.md) how to fuzz locally. To measure a change, see
+[docs/performance.md](docs/performance.md#running-the-benchmarks).
+
+## Pull requests
+
+The repository's hooks run with [prek](https://github.com/j178/prek): betterleaks for secrets, zizmor for
+the workflows, and a check that the zlib package names no other implementation's internals. Run
+`prek install` once to have them run before each commit; CI runs them too.
+
+Give the pull request a [Conventional Commits](https://www.conventionalcommits.org/) title, such as
+`fix(lz4): ...` or `perf(zstd): ...`. The title files the change in the release notes and decides the
+next version: a feature moves the minor version, and so does a breaking change until 1.0; anything else
+moves the patch. The `skip-changelog` label leaves a pull request out of the notes.
+
+CI builds everything, runs the tests on x64 and arm64 and in the configurations
+[docs/testing.md](docs/testing.md#what-runs-on-every-pull-request) lists, fuzzes each target, and packs
+the libraries. It does not run the benchmarks, whose figures mean nothing on a shared runner.
+
+## Releases
+
+Each merged pull request updates a draft GitHub release. Publishing that draft creates the tag, runs
+every check again on it, then pushes the packages to nuget.org through Trusted Publishing.
+
+## Repository layout
+
+| Path | Contents |
+|:--|:--|
+| `src/ManagedCompressions.*` | the five libraries, each with its README |
+| `src/Shared` | code compiled into every library: the bounds assertions, the platform check, the streams' pools |
+| `tests/` | differential tests against the native libraries, and a Native AOT smoke test |
+| `fuzz/` | coverage-guided fuzzing with libFuzzer, against the native libraries |
+| `bench/ManagedCompressions.Bench` | level-by-level comparison with the native libraries |
+| `bench/ManagedCompressions.Benchmarks` | BenchmarkDotNet on silesia.tar, under the JIT and Native AOT |
+| `bench/ManagedCompressions.Zstd.Perf` | Zstandard against libzstd built from source, and micro-benchmarks |
+| `bench/results` | the raw benchmark results, per machine |
+| `docs/` | performance, formats, conventions, security guarantees, testing |
+| `tools/native-ref` | the native references built from source, and the scripts that fetch the test data |
+| `tools/brotli` | the generator of Brotli's tables, from brotli's sources |
+| `tools/upstream-watch.sh` | lists the upstream commits that touch the code the libraries port |
