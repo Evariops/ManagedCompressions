@@ -347,7 +347,32 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// why the input cannot end here: cut short, the padding, or an LZMA chunk that its first bytes
     /// already show corrupt.
     /// </summary>
+    /// <remarks>
+    /// Any verdict but <see cref="XzError.None"/> is final, as a refusal of <see cref="Decompress"/> is:
+    /// the decoder refuses every call after it with that verdict, until <see cref="Reset"/>, and this
+    /// gives it again. Finding it may decode the chunk the input cut, which moves the decoder on past
+    /// the room its header set aside: called again from there, it would decode the chunk a second time,
+    /// further on, out of its window.
+    /// </remarks>
     internal XzError EndOfInput()
+    {
+        if (_stage == Stage.Failed)
+        {
+            return LastError;
+        }
+
+        XzError error = EndOfInputVerdict();
+        if (error != XzError.None)
+        {
+            AbandonJobs();
+            Fail(error);
+        }
+
+        return error;
+    }
+
+    /// <summary>The verdict of <see cref="EndOfInput"/>, the decoder not yet failed.</summary>
+    private XzError EndOfInputVerdict()
     {
         if (HasJobs || _stage == Stage.Drain)
         {
@@ -363,8 +388,6 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         switch (_stage)
         {
-            case Stage.Failed:
-                return LastError;
             case Stage.RawEnd:
                 return XzError.None;
             case Stage.StreamPadding:
@@ -1393,6 +1416,10 @@ public sealed unsafe class XzDecoder : IPooledCodec
     {
         ulong uncompressedLeft = _block.UncompressedSize == ulong.MaxValue ? ulong.MaxValue : _block.UncompressedSize - _blockProduced;
         int room = (int)Math.Min((ulong)_contentSize, uncompressedLeft);
+
+        // The room the chunk's header set aside (EnsureRoom), from where the decoder stands: state an
+        // earlier call left, so checked in every build, once for the whole chunk.
+        Invariant.Require(room >= 0 && (long)_pos + room <= _window.Length);
         LzmaStatus status;
         fixed (byte* src = input)
         fixed (byte* window = _window)

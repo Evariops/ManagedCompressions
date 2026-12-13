@@ -50,6 +50,28 @@ public sealed class StreamMisuseTests
         }
     }
 
+    /// <summary>
+    /// A file cut inside an LZMA chunk, or with a byte changed, read again after its refusal, as a retry
+    /// policy around a read loop does: the same refusal each time, nothing more given out (see
+    /// <see cref="ManagedCompressions.Tests.ReadsAfterARefusal"/>). Read again, <see cref="XzStream"/>
+    /// decoded the cut chunk once more from where its verdict had left it: kilobytes of content that
+    /// were never there, then writes past its window. On one thread and on several, the blocks of the
+    /// second file on workers.
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task A_file_read_again_after_its_refusal_is_refused_again_with_nothing_more_given_out()
+    {
+        byte[] content = Shapes.Make(new Random(11), 1_500_000, 2);
+        byte[] inBlocks = new byte[XzCompressor.GetMaxCompressedLength(content.Length)];
+        inBlocks = inBlocks[..await new XzCompressor(new XzCompressionOptions { Preset = 0, BlockSize = 200_000 })
+            .CompressAsync(content, inBlocks, 4, TestContext.Current.CancellationToken)];
+        await ManagedCompressions.Tests.ReadsAfterARefusal.CheckAsync(s => new XzStream(s, CompressionMode.Decompress), content, CompressXz(content));
+        await ManagedCompressions.Tests.ReadsAfterARefusal.CheckAsync(
+            s => new XzStream(s, new XzDecompressionOptions { MaxDegreeOfParallelism = 4 }), content, inBlocks);
+        await ManagedCompressions.Tests.ReadsAfterARefusal.CheckAsync(
+            s => new LzmaStream(s, CompressionMode.Decompress), content, LzmaDecompressorTests.Encode(content, 1, LzmaDecompressorTests.Ending.Marker));
+    }
+
     [Fact]
     public void Bytes_past_the_files_are_refused_rather_than_read_again()
     {

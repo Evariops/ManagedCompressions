@@ -711,7 +711,7 @@ public sealed class XzStream : Stream
         _inputStart += consumed;
         if (status == OperationStatus.InvalidData)
         {
-            throw new InvalidDataException($"The data is not valid .xz: {decoder.LastError}.");
+            throw Refusal(decoder.LastError);
         }
 
         if (written > 0)
@@ -724,14 +724,16 @@ public sealed class XzStream : Stream
             return false;
         }
 
-        // The end of the underlying stream: between streams, or a verdict.
+        // The end of the underlying stream: between streams, or a verdict, which is final. A read after
+        // it finds the decoder refusing, with the same verdict.
         XzError error = decoder.EndOfInput();
-        return error == XzError.None
-            ? true
-            : throw new InvalidDataException(error == XzError.Truncated
-                ? "The .xz data ends inside a stream."
-                : $"The data is not valid .xz: {error}.");
+        return error == XzError.None ? true : throw Refusal(error);
     }
+
+    /// <summary>The exception for the decoder's verdict, the same however many reads ask.</summary>
+    private static InvalidDataException Refusal(XzError error) => new(error == XzError.Truncated
+        ? "The .xz data ends inside a stream."
+        : $"The data is not valid .xz: {error}.");
 
     private Stream EnsureOpen() => _stream ?? throw new ObjectDisposedException(nameof(XzStream));
 
