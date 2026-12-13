@@ -7,7 +7,7 @@ using Xunit;
 namespace ManagedCompressions.Zlib.Tests;
 
 /// <summary>
-/// A ratchet: a warm decompressor or stream decoder allocates nothing per stream, and the bound below only
+/// A ratchet: a warm compressor, decompressor or stream decoder allocates nothing per stream, and the bound below only
 /// ever goes down.
 /// </summary>
 public sealed class AllocationTests
@@ -99,6 +99,39 @@ public sealed class AllocationTests
             }
 
             perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / Streams);
+        }
+
+        Assert.True(perStream <= MaxBytesPerStream, $"{format} {kind} l{level}: {perStream} bytes allocated per stream");
+    }
+
+    [Theory]
+    [MemberData(nameof(Streams))]
+    public void A_warm_compressor_allocates_nothing(ZlibFormat format, string kind, int size, int level)
+    {
+        Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
+        byte[] data = DataKinds.Generate(kind, size);
+        var compressor = new ZlibCompressor(level, format);
+        byte[] output = new byte[ZlibCompressor.GetMaxCompressedLength(size, format)];
+        byte[] tight = new byte[size / 3];
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out _));
+            compressor.Compress(data, tight, out _, out _);
+        }
+
+        // Into the bound and into too little room, where the compressor stops early.
+        const int Streams = 10;
+        long perStream = long.MaxValue;
+        for (int round = 0; round < 5; round++)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < Streams; i++)
+            {
+                compressor.Compress(data, output, out _, out _);
+                compressor.Compress(data, tight, out _, out _);
+            }
+
+            perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / (2 * Streams));
         }
 
         Assert.True(perStream <= MaxBytesPerStream, $"{format} {kind} l{level}: {perStream} bytes allocated per stream");

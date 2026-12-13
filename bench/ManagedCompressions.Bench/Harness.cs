@@ -94,7 +94,7 @@ internal static class Harness
                 {
                     ratio[c] = (double)set.Content.Length / written.Sum(w => (long)w);
                     compressionDiffers[c] = !RoundTrips(referenceCandidate, set, scratch, bounds, written, decoded)
-                        || (c != 0 && !SameRecords(scratch, written, reference, sizes, bounds));
+                        || (c != 0 && Candidates.SameBytes(codec) && !SameRecords(scratch, written, reference, sizes, bounds));
                 }
 
                 return seconds;

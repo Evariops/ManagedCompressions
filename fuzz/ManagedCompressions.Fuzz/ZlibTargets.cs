@@ -108,4 +108,116 @@ internal static class ZlibTargets
             }
         }
     }
+
+    private static readonly Dictionary<(int, ZlibFormat, int, int, ZlibStrategy), ZlibCompressor> Compressors = [];
+
+    /// <summary>
+    /// <c>[level and format][window and memory][flags][content]</c>. The first byte: the level, its value
+    /// modulo 10; the format, its tenth modulo 3; the strategy, its thirtieth modulo 5. The second: the
+    /// window, 8 plus its low 3 bits; the memory level, 1 plus the rest modulo 9. Flags: bits 0 and 1, the
+    /// destination: the bound, the stream's size, one byte less, or <c>(flags &gt;&gt; 2 &amp; 15) * 97</c>
+    /// bytes; bits 6 and 7, the source and the destination against the lower guard page rather than the
+    /// upper. The content is cut at 1 MiB.
+    /// </summary>
+    /// <remarks>
+    /// The compressor must write a stream into the bound, which zlib-ng's <c>inflate</c> and the
+    /// decompressor decode back to the content, whose DEFLATE data has complete codes only and no match
+    /// past the window (<see cref="DeflateAudit"/>); into any other destination, the same stream when it
+    /// fits, and nothing, refused, when it does not. The compressors are reused from input to input, as an
+    /// application reuses them.
+    /// </remarks>
+    public static void Compress(ReadOnlySpan<byte> input)
+    {
+        if (input.Length < 3)
+        {
+            return;
+        }
+
+        int level = input[0] % 10;
+        ZlibFormat format = FormatOf(input[0] / 10);
+        var strategy = (ZlibStrategy)(input[0] / 30 % 5);
+        int windowLog = 8 + (input[1] & 7);
+        int memoryLevel = 1 + ((input[1] >> 3) % 9);
+        int flags = input[2];
+        ReadOnlySpan<byte> content = input[3..];
+        if (content.Length > 1 << 20)
+        {
+            content = content[..(1 << 20)];
+        }
+
+        (int, ZlibFormat, int, int, ZlibStrategy) key = (level, format, windowLog, memoryLevel, strategy);
+        if (!Compressors.TryGetValue(key, out ZlibCompressor? compressor))
+        {
+            if (Compressors.Count >= 256)
+            {
+                Compressors.Clear();
+            }
+
+            var options = new ZlibCompressionOptions { Level = level, WindowLog = windowLog, MemoryLevel = memoryLevel, Strategy = strategy };
+            Compressors[key] = compressor = new ZlibCompressor(options, format);
+        }
+
+        string what = $"{format} l{level} w{windowLog} m{memoryLevel} {strategy}, {content.Length} bytes";
+        int bound = ZlibCompressor.GetMaxCompressedLength(content.Length, format);
+        byte[] whole = new byte[bound];
+        if (compressor.Compress(content, whole, out int wholeConsumed, out int size) != OperationStatus.Done || wholeConsumed != content.Length)
+        {
+            throw new FuzzFailure($"{what}: over the bound {bound}");
+        }
+
+        byte[] stream = whole.AsSpan(0, size).ToArray();
+        var expected = Oracle.Expected(stream, content.Length, format);
+        if (expected.Status != OperationStatus.Done || expected.Consumed != size || !content.SequenceEqual(expected.Content))
+        {
+            throw new FuzzFailure($"{what}: zlib-ng reads {expected.Status} ({expected.Error})");
+        }
+
+        Span<byte> decoded = Destination.AtStart(content.Length);
+        if (!Decompressors[(int)format].TryDecompress(stream, decoded, out int decodedLength) || decodedLength != content.Length || !content.SequenceEqual(decoded))
+        {
+            throw new FuzzFailure($"{what}: the decompressor reads otherwise");
+        }
+
+        int header = format switch { ZlibFormat.Zlib => 2, ZlibFormat.Gzip => 10, _ => 0 };
+        int trailer = format switch { ZlibFormat.Zlib => 4, ZlibFormat.Gzip => 8, _ => 0 };
+        DeflateAudit.Check(stream.AsSpan(header, size - header - trailer), content, windowLog);
+
+        int capacity = (flags & 3) switch
+        {
+            0 => bound,
+            1 or 2 => size - (flags & 3) + 1,
+            _ => ((flags >> 2) & 15) * 97,
+        };
+        Span<byte> src = (flags & 0x40) != 0 ? Source.AtStart(content.Length) : Source.AtEnd(content.Length);
+        content.CopyTo(src);
+        Span<byte> dst = (flags & 0x80) != 0 ? Destination.AtStart(capacity) : Destination.AtEnd(capacity);
+        OperationStatus status = compressor.Compress(src, dst, out int consumed, out int written);
+        if (capacity >= size)
+        {
+            if (status != OperationStatus.Done || consumed != content.Length || !dst[..written].SequenceEqual(stream))
+            {
+                throw new FuzzFailure($"{what}: into {capacity}, {status} and other bytes than into the bound");
+            }
+        }
+        else if (status != OperationStatus.DestinationTooSmall || consumed != 0 || written != 0)
+        {
+            throw new FuzzFailure($"{what}: into {capacity}, below the stream's {size}, {status} with {consumed} taken and {written} written");
+        }
+    }
+
+    public static IEnumerable<byte[]> CompressSeeds()
+    {
+        int seed = 0;
+        foreach (string kind in DataKinds.All)
+        {
+            foreach (int size in (int[])[0, 1, 100, 5000, 70_000])
+            {
+                int levelAndFormat = (seed * 7) % 150;
+                int windowAndMemory = seed % 5 == 0 ? (seed * 13) & 0xFF : 7 | (7 << 3);
+                byte[] content = DataKinds.Generate(kind, size, seed + 1);
+                yield return [(byte)levelAndFormat, (byte)windowAndMemory, (byte)(seed * 37), .. content];
+                seed++;
+            }
+        }
+    }
 }

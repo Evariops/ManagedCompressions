@@ -125,6 +125,8 @@ zlib-ng, the zlib .NET ships.
   a service that lets an untrusted party choose either has to bound them. An `XzCompressor` takes at
   most the memory liblzma's encoder takes for the same options, about 94 MiB at presets 5 and 6 and
   674 MiB at preset 9, the hash tables (16 and 64 MiB) from the start and the rest as the input grows.
+  A `ZlibCompressor` holds 330 KiB with the default level, window and memory level, 460 KiB at most, whatever
+  the input: its hash table, its chains and a block's symbols.
 
 ## Reporting
 

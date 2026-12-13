@@ -3,9 +3,10 @@
 **Zstandard, LZ4, Brotli and XZ written entirely in C#.** No native library and no P/Invoke: the code
 runs wherever .NET runs on a little-endian processor, trims, and compiles with Native AOT.
 
-- **zlib, gzip and raw DEFLATE decompression 1.0 to 1.6 times as fast as zlib-ng**, the zlib .NET ships,
-  on x64, with zlib-ng's verdict and reason for every stream: an implementation of its own, written from
-  the RFCs ([`src/ManagedCompressions.Zlib`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Zlib/README.md)).
+- **zlib, gzip and raw DEFLATE, an implementation of its own written from the RFCs**: decompression 1.0 to
+  1.6 times as fast as zlib-ng, the zlib .NET ships, on x64, with zlib-ng's verdict and reason for every
+  stream; compression from level 2 on as dense as zlib-ng's within 0.2 % and 0.94 to 1.75 times as fast,
+  level 1 denser by a fifth, in streams zlib, zlib-ng and .NET read back ([`src/ManagedCompressions.Zlib`](https://github.com/Evariops/ManagedCompressions/blob/main/src/ManagedCompressions.Zlib/README.md)).
 
 - **Brotli at least as fast as the brotli .NET ships at every quality**, on x64: compression 1.00 to 1.29×
   on large inputs and 1.03 to 21× on small ones, with brotli 1.1.1's bytes; decompression 1.07 to 1.37×,
@@ -492,7 +493,7 @@ then pushes the packages to nuget.org.
 | `src/ManagedCompressions.Lz4` | LZ4 block format: `Lz4Block` (decoder, default compressor), `Lz4Compressor` (every level) |
 | `src/ManagedCompressions.Brotli` | Brotli: `BrotliCompressor` (every quality), `BrotliDecompressor`, streaming (`BrotliCompressionStream`, `BrotliStreamEncoder`, `BrotliStreamDecoder`) |
 | `src/ManagedCompressions.Xz` | XZ: `XzCompressor` (every preset), `XzDecompressor`, every stream of an `.xz` file, LZMA2 and its filters; streaming (`XzDecoder`, `XzStream`); parallel compression and decompression; `.lzma` files; raw LZMA1 and LZMA2 |
-| `src/ManagedCompressions.Zlib` | DEFLATE, zlib and gzip: `ZlibDecompressor`, `ZlibStreamDecoder` |
+| `src/ManagedCompressions.Zlib` | DEFLATE, zlib and gzip: `ZlibCompressor` (every level), `ZlibDecompressor`, `ZlibStreamDecoder` |
 | `src/Shared` | what the libraries compile in: the unchecked accesses and the bounds they assert |
 | `tests/` | differential tests against the native libraries, golden files, fuzzing |
 | `fuzz/` | coverage-guided fuzzing with libFuzzer, against the native libraries |

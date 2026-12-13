@@ -16,7 +16,7 @@ namespace ManagedCompressions.Bench;
 /// </summary>
 /// <remarks>
 /// <para>
-/// Usage: <c>ManagedCompressions.Bench [--codecs zstd,lz4,lz4f,brotli,xz] [--sets silesia,github] [--levels 1,3]
+/// Usage: <c>ManagedCompressions.Bench [--codecs zstd,lz4,lz4f,brotli,xz,zlib] [--sets silesia,github] [--levels 1,3]
 /// [--seconds S] [--directions compression,decompression] [--results file.tsv] [--markdown file.md]
 /// [--core N] [--aa 1] [--checksum 1] [--block 64K|256K|1M|4M] [--independent 1] [--samples 1]
 /// [--crowd N [--crowd-cpus 0-15]] [--jobs 1,2,4 | --frames 1,2,4] [--repeat N]</c>,
@@ -56,6 +56,7 @@ internal static class Program
         ["lz4f"] = [1, 3, 9],
         ["brotli"] = [1, 4, 5, 9, 11],
         ["xz"] = [0, 1, 3, 6, 9],
+        ["zlib"] = [1, 2, 4, 6, 9],
     };
 
     private static readonly Dictionary<string, string[]> DefaultSets = new()
@@ -65,6 +66,7 @@ internal static class Program
         ["lz4f"] = ["silesia", "silesia-64k", "github"],
         ["brotli"] = ["silesia", "silesia-64k", "github"],
         ["xz"] = ["silesia", "silesia-64k", "github"],
+        ["zlib"] = ["silesia", "silesia-64k", "github"],
     };
 
     public static int Main(string[] args)

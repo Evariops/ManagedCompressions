@@ -7,6 +7,8 @@ using NativeCompressions.Interop;
 using ManagedCompressions.Brotli;
 using ManagedCompressions.Lz4;
 using ManagedCompressions.Xz;
+using ManagedCompressions.Zlib;
+using ManagedCompressions.Zlib.Tests.Support;
 using ManagedCompressions.Zstd;
 
 namespace ManagedCompressions.Bench;
@@ -29,6 +31,13 @@ internal static unsafe class Candidates
     /// noise; a run where it is not measured noise, whatever its other figures say.
     /// </summary>
     public const string AaSuffix = "-aa";
+
+    /// <summary>
+    /// Whether the managed compressor writes the native library's bytes, which the harness then checks:
+    /// all but zlib, whose compressor is an implementation of its own, checked by decoding its streams with
+    /// zlib-ng.
+    /// </summary>
+    public static bool SameBytes(string codec) => codec != "zlib";
 
     /// <summary>
     /// <c>--checksum 1</c>: both Zstandard implementations write the content checksum (XXH64), which
@@ -54,6 +63,7 @@ internal static unsafe class Candidates
         "zstd" => Math.Max(ZstdCompressor.GetMaxCompressedLength(length), (int)ZstandardNativeMethods.ZSTD_compressBound((nuint)length)),
         "brotli" => System.IO.Compression.BrotliEncoder.GetMaxCompressedLength(length),
         "xz" => (int)Math.Min(XzCompressor.GetMaxCompressedLength(length), int.MaxValue),
+        "zlib" => (int)Math.Max(ZlibCompressor.GetMaxCompressedLength(length, ZlibFormat.Zlib), NativeZlib.Bound(length, ZlibFormat.Zlib)),
         "lz4f" => FrameBound(length),
         _ => Math.Max(Lz4Block.MaxCompressedLength(length), LZ4NativeMethods.LZ4_compressBound(length)),
     };
@@ -71,12 +81,13 @@ internal static unsafe class Candidates
             "lz4f" => Lz4Frames(level, release),
             "brotli" => Brotli(level),
             "xz" => Xz(level),
-            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, lz4f, brotli, xz)", nameof(codec)),
+            "zlib" => Zlib(level),
+            _ => throw new ArgumentException("unknown codec " + codec + " (zstd, lz4, lz4f, brotli, xz, zlib)", nameof(codec)),
         };
         if (aa)
         {
             // A fresh managed instance: its tables in other pages, as the A/B arms of another build are.
-            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), "xz" => Xz(level), "lz4f" => Lz4Frames(level, release), _ => Lz4(level, release) }).Single(c => !c.Native);
+            Candidate twin = (codec switch { "zstd" => Zstd(set, level, release), "brotli" => Brotli(level), "xz" => Xz(level), "zlib" => Zlib(level), "lz4f" => Lz4Frames(level, release), _ => Lz4(level, release) }).Single(c => !c.Native);
             candidates.Add(twin with { Name = twin.Name + AaSuffix, Label = twin.Label + " (A/A)" });
         }
 
@@ -366,6 +377,27 @@ internal static unsafe class Candidates
     /// <c>lzma_stream_buffer_decode</c>, each building and freeing its coder; against an
     /// <see cref="XzCompressor"/> and an <see cref="XzDecompressor"/> kept from record to record.
     /// </summary>
+    /// <summary>
+    /// zlib-ng, the zlib .NET ships in System.IO.Compression.Native, each stream initialized and ended in
+    /// the call as .NET 11's <c>TryCompress</c> and <c>TryDecompress</c> do, against a <see cref="ZlibCompressor"/>
+    /// and a <see cref="ZlibDecompressor"/> kept from record to record, in the zlib format. The managed
+    /// compressor writes its own bytes: its streams are checked by decoding them with zlib-ng.
+    /// </summary>
+    private static List<Candidate> Zlib(int level)
+    {
+        var compressor = new ZlibCompressor(level, ZlibFormat.Zlib);
+        var decompressor = new ZlibDecompressor(ZlibFormat.Zlib);
+        return
+        [
+            new("native", "zlib-ng (System.IO.Compression.Native)", true,
+                (s, d) => NativeZlib.CompressInto(s, d, level, ZlibFormat.Zlib),
+                (s, d) => NativeZlib.Inflate(s, d, ZlibFormat.Zlib) is { Result: NativeZlib.StreamEnd } v ? v.Written : -1),
+            new("managed", $"ManagedCompressions.Zlib ({Runtime})", false,
+                (s, d) => compressor.TryCompress(s, d, out int w) ? w : -1,
+                (s, d) => decompressor.TryDecompress(s, d, out int w) ? w : -1),
+        ];
+    }
+
     private static List<Candidate> Xz(int preset)
     {
         var compressor = new XzCompressor(preset);
