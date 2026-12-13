@@ -87,7 +87,9 @@ Not supported: lzip's `.lz` files.
 
 [`ManagedCompressions.Zlib`](../src/ManagedCompressions.Zlib/README.md)
 
-- **Formats:** raw DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952), one gzip member per stream.
+- **Formats:** raw DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). The decoders read one gzip
+  member. `ZlibCompressionStream` reads every member, as `GZipStream` does, and ends at data that does
+  not begin another.
 - **Levels:** 0 to 9, with every strategy, window and memory level. The streams are the package's own,
   not zlib's bytes; zlib, zlib-ng and .NET read them back.
 - **Dictionaries:** none. Like .NET's decoders, it refuses a zlib stream that asks for a preset

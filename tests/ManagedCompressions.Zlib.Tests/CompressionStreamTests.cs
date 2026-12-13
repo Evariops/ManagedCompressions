@@ -122,6 +122,112 @@ public sealed class CompressionStreamTests
         }
     }
 
+    public static TheoryData<string, byte[]> WhatFollowsGzip() => new()
+    {
+        { "other data", "JUNK-AFTER-END!!"u8.ToArray() },
+        { "one zero", [0] },
+        { "a tar block of zeros", new byte[512] },
+        { "the first byte of a member alone", [0x1F] },
+        { "the first byte of a member, then another byte", [0x1F, 0x00, 0x8B, 0x08] },
+        { "the second byte of a member first", [0x8B, 0x1F, 0x8B, 0x08] },
+    };
+
+    /// <summary>
+    /// What follows the last gzip member and does not begin another, zeros that pad a block of tape or
+    /// the data of another format, ends the stream: the content is that of the members, as gzip reads
+    /// it, which ignores trailing zeros and warns of other "trailing garbage", and as <c>GZipStream</c>
+    /// does. A seekable underlying stream is left just after the last member. Read every way, from an
+    /// underlying stream that gives all it has and from one that gives a byte at a time, where the
+    /// first byte of a member comes alone.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(WhatFollowsGzip))]
+    public async System.Threading.Tasks.Task What_follows_the_last_gzip_member_ends_the_stream(string name, byte[] tail)
+    {
+        byte[] first = DataKinds.Generate("text", 20_000, 1);
+        byte[] second = DataKinds.Generate("json", 30_000, 2);
+        byte[] one = WriteWithDotNet(first, ZlibFormat.Gzip, CompressionLevel.Optimal);
+        byte[] two = [.. one, .. WriteWith(CompressionLevel.Fastest, second, ZlibFormat.Gzip)];
+        var random = new Random(11);
+        foreach ((byte[] members, byte[] content) in new[] { (one, first), (two, (byte[])[.. first, .. second]) })
+        {
+            byte[] data = [.. members, .. tail];
+            Assert.True(content.AsSpan().SequenceEqual(ReadWithDotNet(data, ZlibFormat.Gzip)), $"{name}: GZipStream reads otherwise");
+            foreach ((int most, bool seekable) in new[] { (int.MaxValue, true), (1, true), (int.MaxValue, false), (1, false) })
+            {
+                for (int way = 0; way < 5; way++)
+                {
+                    string label = $"{name}, {members.Length} bytes of members, {(most == 1 ? "a byte at a time" : "all at once")}, {(seekable ? "seekable" : "not seekable")}, way {way}";
+                    var underlying = new Pieces(data, most, seekable);
+                    var read = new MemoryStream();
+                    using (var reader = new ZlibCompressionStream(underlying, CompressionMode.Decompress, ZlibFormat.Gzip, leaveOpen: true))
+                    {
+                        byte[] room = new byte[40_000];
+                        int count;
+                        switch (way)
+                        {
+                            case 0:
+                                while ((count = reader.Read(room, 0, 1 + random.Next(room.Length))) > 0)
+                                {
+                                    read.Write(room, 0, count);
+                                }
+
+                                break;
+                            case 1:
+                                while ((count = await reader.ReadAsync(room.AsMemory(0, 1 + random.Next(room.Length)), TestContext.Current.CancellationToken)) > 0)
+                                {
+                                    read.Write(room, 0, count);
+                                }
+
+                                break;
+                            case 2:
+                                reader.CopyTo(read);
+                                break;
+                            case 3:
+                                await reader.CopyToAsync(read, TestContext.Current.CancellationToken);
+                                break;
+                            default:
+                                while ((count = reader.ReadByte()) >= 0)
+                                {
+                                    read.WriteByte((byte)count);
+                                }
+
+                                break;
+                        }
+
+                        // The stream has ended, and stays so.
+                        Assert.Equal(0, reader.Read(room, 0, room.Length));
+                        Assert.Equal(-1, reader.ReadByte());
+                    }
+
+                    Assert.True(content.AsSpan().SequenceEqual(read.ToArray()), label);
+                    if (seekable)
+                    {
+                        Assert.True(members.Length == underlying.Position, $"{label}: the underlying stream is left at {underlying.Position}, the members end at {members.Length}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// What follows a gzip member and begins as one, with gzip's two bytes, is read as a member: one that
+    /// is not valid, or that the underlying stream ends inside, is refused.
+    /// </summary>
+    [Fact]
+    public void What_begins_as_a_gzip_member_is_read_as_one()
+    {
+        byte[] member = WriteWithDotNet(DataKinds.Generate("text", 20_000, 1), ZlibFormat.Gzip, CompressionLevel.Optimal);
+        foreach (byte[] tail in new byte[][] { [0x1F, 0x8B], [0x1F, 0x8B, 0xFF, 0xFF, 0xFF, 0xFF], member[..(member.Length / 2)] })
+        {
+            foreach (int most in new[] { int.MaxValue, 1 })
+            {
+                using var reader = new ZlibCompressionStream(new Pieces([.. member, .. tail], most, seekable: true), CompressionMode.Decompress, ZlibFormat.Gzip);
+                Assert.Throws<InvalidDataException>(() => reader.CopyTo(Stream.Null));
+            }
+        }
+    }
+
     [Fact]
     public void Invalid_and_truncated_data_is_refused()
     {
@@ -284,6 +390,52 @@ public sealed class CompressionStreamTests
         var content = new MemoryStream();
         reader.CopyTo(content);
         return content.ToArray();
+    }
+
+    /// <summary>A stream over bytes that gives at most so many of them a read, and seeks or does not.</summary>
+    private sealed class Pieces : Stream
+    {
+        private readonly MemoryStream _data;
+        private readonly int _most;
+        private readonly bool _seekable;
+
+        public Pieces(byte[] data, int most, bool seekable)
+        {
+            _data = new MemoryStream(data);
+            _most = most;
+            _seekable = seekable;
+        }
+
+        public override bool CanRead => true;
+
+        public override bool CanSeek => _seekable;
+
+        public override bool CanWrite => false;
+
+        public override long Length => _seekable ? _data.Length : throw new NotSupportedException();
+
+        public override long Position
+        {
+            get => _seekable ? _data.Position : throw new NotSupportedException();
+            set => Seek(value, SeekOrigin.Begin);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => _data.Read(buffer, offset, Math.Min(count, _most));
+
+        public override int Read(Span<byte> buffer) => _data.Read(buffer[..Math.Min(buffer.Length, _most)]);
+
+        public override System.Threading.Tasks.ValueTask<int> ReadAsync(Memory<byte> buffer, System.Threading.CancellationToken cancellationToken = default) =>
+            new(Read(buffer.Span));
+
+        public override long Seek(long offset, SeekOrigin origin) => _seekable ? _data.Seek(offset, origin) : throw new NotSupportedException();
+
+        public override void Flush()
+        {
+        }
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     internal static byte[] WriteWithDotNet(byte[] data, ZlibFormat format, CompressionLevel level)

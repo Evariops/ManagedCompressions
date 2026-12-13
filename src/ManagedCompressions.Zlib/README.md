@@ -177,9 +177,10 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
 - Writing, `Flush` is a sync flush, and disposing ends the stream, even when nothing was written to it.
   `CompressionLevel` maps as .NET maps it: `NoCompression` 0, `Fastest` 1, `Optimal` 6, `SmallestSize` 9.
 - Reading, a read returns as soon as it has content. A gzip stream may hold several members, read as one
-  content. Invalid data throws `InvalidDataException`, with zlib-ng's reason, and so does a stream the
-  underlying stream ends inside, where .NET's streams end quietly. Once the stream has ended, a seekable
-  underlying stream is moved back to just after it.
+  content; what follows the last member and does not begin another, zeros that pad a block or other
+  data, ends the stream, as with gzip and `GZipStream`. Invalid data throws `InvalidDataException`, with
+  zlib-ng's reason, and so does a stream the underlying stream ends inside, where .NET's streams end
+  quietly. Once the stream has ended, a seekable underlying stream is moved back to just after it.
 - A stream made without `ZlibCompressionOptions` takes its encoder or decoder from a pool the library
   keeps, and gives it back, reset, once disposed of: a stream per request reuses the tables of the
   streams before rather than allocate its own. Its buffers come from the shared array pool. A stream per

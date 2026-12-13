@@ -24,11 +24,13 @@ namespace ManagedCompressions.Zlib;
 /// <para>
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the underlying
 /// stream. A gzip stream may hold several members, read one after the other as one content, as
-/// <c>GZipStream</c> reads them. Invalid data throws <see cref="InvalidDataException"/>, with zlib-ng's
-/// reason, and so does a stream that the underlying stream ends inside: unlike .NET's streams, which end
-/// quietly there, a truncated stream is an error. An underlying stream that holds nothing at all reads as
-/// empty, as .NET's streams and the other libraries' streams read it: an empty HTTP body that says it is
-/// compressed. A zlib stream that needs a preset dictionary is refused.
+/// <c>GZipStream</c> reads them; what follows the last member and does not begin another, padding or
+/// other data, ends the stream and is left unread, as gzip and <c>GZipStream</c> leave it. Invalid data
+/// throws <see cref="InvalidDataException"/>, with zlib-ng's reason, and so does a stream that the
+/// underlying stream ends inside: unlike .NET's streams, which end quietly there, a truncated stream is
+/// an error. An underlying stream that holds nothing at all reads as empty, as .NET's streams and the
+/// other libraries' streams read it: an empty HTTP body that says it is compressed. A zlib stream that
+/// needs a preset dictionary is refused.
 /// Once the stream has ended, a seekable underlying stream is moved back to just after it.
 /// </para>
 /// <para>
@@ -53,6 +55,10 @@ public sealed class ZlibCompressionStream : Stream
     /// <summary>The content <see cref="CopyTo(Stream, int)"/> decodes at a time.</summary>
     private const int CopySize = 256 * 1024;
 
+    /// <summary>The two bytes a gzip member begins with (RFC 1952, ID1 and ID2).</summary>
+    private const byte GzipId1 = 0x1F;
+    private const byte GzipId2 = 0x8B;
+
     private readonly ZlibStreamDecoder? _decoder;
     private readonly ZlibStreamEncoder? _encoder;
 
@@ -69,8 +75,14 @@ public sealed class ZlibCompressionStream : Stream
     /// <summary>Whether the decoder has ended the stream, the underlying stream moved back if it can be.</summary>
     private bool _finished;
 
-    /// <summary>Whether a gzip member has ended with no input after it yet: the next input begins another.</summary>
+    /// <summary>Whether a gzip member has ended: the input after it begins another, or is not gzip's and ends the stream.</summary>
     private bool _memberEnded;
+
+    /// <summary>
+    /// Whether the input after a gzip member is, so far, the first of a member's two identification
+    /// bytes alone: the next read keeps it, and the byte that follows tells whether a member begins.
+    /// </summary>
+    private bool _awaitsSecondByte;
 
     /// <summary>Whether the underlying stream has given a byte yet: one that gives none reads as empty.</summary>
     private bool _inputSeen;
@@ -208,10 +220,11 @@ public sealed class ZlibCompressionStream : Stream
         {
             while (true)
             {
-                if (_inputStart == _inputEnd && !_ended && !_finished)
+                if (NeedsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
-                    Filled(stream.Read(_buffer, 0, BufferSize));
+                    int kept = KeepInput(_buffer);
+                    Filled(kept, stream.Read(_buffer, kept, BufferSize - kept));
                 }
 
                 if (Decode(decoder, stream, buffer, out int written))
@@ -249,10 +262,11 @@ public sealed class ZlibCompressionStream : Stream
 
             while (true)
             {
-                if (_inputStart == _inputEnd && !_ended && !_finished)
+                if (NeedsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
-                    Filled(await stream.ReadAsync(_buffer.AsMemory(0, BufferSize), cancellationToken).ConfigureAwait(false));
+                    int kept = KeepInput(_buffer);
+                    Filled(kept, await stream.ReadAsync(_buffer.AsMemory(kept, BufferSize - kept), cancellationToken).ConfigureAwait(false));
                     ThrowIfDisposed();
                 }
 
@@ -292,10 +306,11 @@ public sealed class ZlibCompressionStream : Stream
             content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
-                if (_inputStart == _inputEnd && !_ended && !_finished)
+                if (NeedsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
-                    Filled(stream.Read(_buffer, 0, BufferSize));
+                    int kept = KeepInput(_buffer);
+                    Filled(kept, stream.Read(_buffer, kept, BufferSize - kept));
                 }
 
                 if (Decode(decoder, stream, content.AsSpan(0, CopySize), out int written))
@@ -334,10 +349,11 @@ public sealed class ZlibCompressionStream : Stream
             content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
-                if (_inputStart == _inputEnd && !_ended && !_finished)
+                if (NeedsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
-                    Filled(await stream.ReadAsync(_buffer.AsMemory(0, BufferSize), cancellationToken).ConfigureAwait(false));
+                    int kept = KeepInput(_buffer);
+                    Filled(kept, await stream.ReadAsync(_buffer.AsMemory(kept, BufferSize - kept), cancellationToken).ConfigureAwait(false));
                     ThrowIfDisposed();
                 }
 
@@ -673,17 +689,36 @@ public sealed class ZlibCompressionStream : Stream
         _ => throw new ArgumentOutOfRangeException(nameof(level), level, "Not a compression level."),
     };
 
-    private void Filled(int read)
+    /// <summary>Whether a read needs more of the underlying stream: no input left, or one byte that the next must follow.</summary>
+    private bool NeedsInput => !_ended && !_finished && (_inputStart == _inputEnd || _awaitsSecondByte);
+
+    /// <summary>
+    /// Moves the input kept for the next read, the byte that awaits its second, to the start of
+    /// <paramref name="buffer"/>: how many bytes, after which the underlying stream is read.
+    /// </summary>
+    private int KeepInput(byte[] buffer)
+    {
+        if (!_awaitsSecondByte)
+        {
+            return 0;
+        }
+
+        buffer[0] = buffer[_inputStart];
+        return 1;
+    }
+
+    private void Filled(int kept, int read)
     {
         _inputStart = 0;
-        _inputEnd = read;
+        _inputEnd = kept + read;
         _ended = read == 0;
         _inputSeen |= read > 0;
+        _awaitsSecondByte = false;
     }
 
     /// <summary>
     /// Decodes what input there is into <paramref name="buffer"/>: whether the read is over, with what it
-    /// wrote. A gzip member that ends with more input after it is followed by the next.
+    /// wrote. A gzip member that ends is followed by the next when the input after it begins one.
     /// </summary>
     private bool Decode(ZlibStreamDecoder decoder, Stream stream, Span<byte> buffer, out int written)
     {
@@ -695,12 +730,8 @@ public sealed class ZlibCompressionStream : Stream
 
         if (_memberEnded)
         {
-            if (_inputStart < _inputEnd)
-            {
-                decoder.Reset();
-                _memberEnded = false;
-            }
-            else
+            int after = _inputEnd - _inputStart;
+            if (after == 0)
             {
                 if (_ended)
                 {
@@ -710,6 +741,24 @@ public sealed class ZlibCompressionStream : Stream
 
                 return false;
             }
+
+            // Another member begins with gzip's two identification bytes. Anything else is not gzip's,
+            // padding or another format's data: the stream has ended, as gzip and GZipStream end it.
+            byte first = _buffer![_inputStart];
+            if (first != GzipId1 || (after == 1 ? _ended : _buffer[_inputStart + 1] != GzipId2))
+            {
+                Finish(stream);
+                return true;
+            }
+
+            if (after == 1)
+            {
+                _awaitsSecondByte = true;
+                return false;
+            }
+
+            decoder.Reset();
+            _memberEnded = false;
         }
 
         OperationStatus status = decoder.Decompress(_buffer.AsSpan(_inputStart, _inputEnd - _inputStart), buffer, out int consumed, out written);
