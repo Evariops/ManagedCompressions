@@ -388,6 +388,21 @@ dictionaries, lzip's `.lz` files, one-shot inputs over 2 GiB
 (x86, 32-bit Arm, WebAssembly), where the constructors throw `PlatformNotSupportedException`: the
 codecs compare pointers that 32-bit addresses would let wrap around, and nothing tests them there.
 
+Conventions the five libraries share, where .NET's differ or say nothing:
+
+- A one-shot compressor into a span (`ZstdCompressor`, `Lz4Compressor`, `BrotliCompressor`,
+  `ZlibCompressor`) gives its bound as an `int`, as `BrotliEncoder` does, and throws
+  `ArgumentOutOfRangeException` for a source too large for one. The encoders, and the frame
+  and file compressors, whose output can run past what one span holds (`ZstdEncoder`, `Lz4Frame`,
+  `Lz4FrameCompressor`, `Lz4FrameEncoder`, `XzCompressor`), give a `long`, as .NET 11's
+  `ZstandardEncoder` and `ZLibEncoder` do.
+- A `MaxDegreeOfParallelism` of 0 or less means `Environment.ProcessorCount`, where `ParallelOptions`
+  takes -1 for no limit and refuses 0. 1 is the calling thread alone.
+- A decompressing stream over an underlying stream that holds nothing at all reads as empty, as
+  `GZipStream` and `BrotliStream` read it, though the `xz`, `gzip` and `zstd` programs refuse an empty
+  file. A stream cut short inside its data throws `InvalidDataException`, where .NET's streams end
+  quietly; so does every read after it, with the same message.
+
 ## Unsafe code, and what checks it
 
 The codecs' hot loops read and write through pointers and `Unsafe`, without the bounds checks of spans:
