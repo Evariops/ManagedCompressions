@@ -66,7 +66,7 @@ public sealed unsafe class BrotliStreamEncoder : IPooledCodec
         ArgumentOutOfRangeException.ThrowIfGreaterThan(windowLog, BrotliCompressor.MaxWindowLog);
         if (mode is not (BrotliMode.Generic or BrotliMode.Text or BrotliMode.Font))
         {
-            throw new ArgumentOutOfRangeException(nameof(mode), mode, "not a Brotli mode");
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a BrotliMode.");
         }
 
         Quality = quality;

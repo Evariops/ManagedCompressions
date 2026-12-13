@@ -112,6 +112,10 @@ using var reader = new BrotliCompressionStream(compressedFile, CompressionMode.D
 reader.CopyTo(destination);   // InvalidDataException for an invalid or truncated stream
 ```
 
+Reading ends where the Brotli stream ends, whatever follows it, as with `BrotliStream`. A seekable
+underlying stream is then moved back to just after the Brotli stream, as .NET 11's `BrotliStream` moves
+it, so what follows can be read from there.
+
 A stream takes its encoder or decoder from a pool the library keeps, and gives it back, reset, once
 disposed of: a stream per request or per file reuses the tables and buffers of the streams before it,
 some 10 MiB at the default quality, and allocates nothing but itself. Its buffer comes from the shared

@@ -99,7 +99,7 @@ public sealed class ZlibCompressor
         long length = MaxCompressedLength(sourceLength, format);
         if (length > Array.MaxLength)
         {
-            throw new ArgumentOutOfRangeException(nameof(sourceLength), sourceLength, "the bound exceeds the largest array");
+            throw new ArgumentOutOfRangeException(nameof(sourceLength), sourceLength, "The bound exceeds the largest array.");
         }
 
         return (int)length;
