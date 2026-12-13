@@ -336,7 +336,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                     StartContent();
                     if ((magic & SkippableMask) == SkippableMagic)
                     {
-                        _info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, default, false, false, false, null, null);
+                        _info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, Lz4BlockSize.None, false, false, false, null, null);
                         _hasInfo = false;
                         _headerLength = 0;
                         _smallLength = 0;
@@ -346,7 +346,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                     if (magic == LegacyMagic && _legacyFrames)
                     {
-                        _info = new Lz4FrameInfo(Lz4FrameKind.Legacy, MagicSize, default, true, false, false, null, null);
+                        _info = new Lz4FrameInfo(Lz4FrameKind.Legacy, MagicSize, Lz4BlockSize.None, true, false, false, null, null);
                         _hasInfo = true;
                         _headerLength = 0;
                         _smallLength = 0;
@@ -650,7 +650,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
                         return OperationStatus.NeedMoreData;
                     }
 
-                    _info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, default, false, false, false, size, null);
+                    _info = new Lz4FrameInfo(Lz4FrameKind.Skippable, MagicSize + 4, Lz4BlockSize.None, false, false, false, size, null);
                     _hasInfo = true;
                     _skip = size;
                     _stage = Stage.Skip;
