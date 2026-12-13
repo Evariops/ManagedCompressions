@@ -41,8 +41,19 @@ public sealed class LzmaOptions
     /// <summary>The smallest dictionary: 4 KiB.</summary>
     public const int MinDictionarySize = 4096;
 
-    /// <summary>The largest dictionary liblzma's encoder takes: 1.5 GiB.</summary>
-    public const int MaxDictionarySize = (1 << 30) + (1 << 29);
+    /// <summary>
+    /// The largest dictionary: 1 GiB, the most the decoders take (<see cref="XzDecompressionOptions.MaxDictionarySizeLimit"/>).
+    /// liblzma's encoder takes 1.5 GiB, whose window, half as much again, an array cannot hold.
+    /// </summary>
+    public const int MaxDictionarySize = 1 << 30;
+
+    /// <summary>
+    /// The largest dictionary of the binary-tree match finders (<see cref="LzmaMatchFinder.Bt2"/>,
+    /// <see cref="LzmaMatchFinder.Bt3"/>, <see cref="LzmaMatchFinder.Bt4"/>): 1 GiB less 30 bytes. Their
+    /// trees hold two entries for each position of the dictionary and one more, in an array, which
+    /// holds <see cref="Array.MaxLength"/> of them at most.
+    /// </summary>
+    public const int MaxBinaryTreeDictionarySize = (0x7FFFFFC7 / 2) - 1;
 
     private static readonly byte[] DictionaryLogs = [18, 20, 21, 22, 22, 23, 23, 24, 25, 26];
     private static readonly byte[] FastDepths = [4, 8, 24, 48];
@@ -102,7 +113,11 @@ public sealed class LzmaOptions
         return options;
     }
 
-    /// <summary>The dictionary: how far back matches reach, and what the decoder must hold. 4 KiB to 1.5 GiB.</summary>
+    /// <summary>
+    /// The dictionary: how far back matches reach, and what the decoder must hold. 4 KiB to 1 GiB; with a
+    /// binary-tree match finder, up to <see cref="MaxBinaryTreeDictionarySize"/>, which the encoders
+    /// check when they are created.
+    /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is out of range.</exception>
     public int DictionarySize
     {
@@ -178,6 +193,13 @@ public sealed class LzmaOptions
             throw new ArgumentException("lc + lp is at most 4.");
         }
 
+        // Checked here, where both are known, rather than when either is set: the trees would fail to
+        // allocate once the input reached the dictionary's size, gigabytes later.
+        if (((int)_matchFinder & 0x10) != 0 && _dictionarySize > MaxBinaryTreeDictionarySize)
+        {
+            throw new ArgumentException($"With a binary-tree match finder, the dictionary is at most {MaxBinaryTreeDictionarySize} bytes: its trees hold two entries for each position, in an array.");
+        }
+
         return new Internal.LzmaEncoderOptions
         {
             DictSize = (uint)_dictionarySize,
@@ -238,7 +260,8 @@ public sealed class XzCompressionOptions
     /// </summary>
     /// <remarks>
     /// <see cref="XzCompressor.CompressAsync"/> writes blocks of this size, or of liblzma's own when
-    /// null (<c>lzma_mt_block_size</c>: three times the dictionary, at least 1 MiB). <see cref="XzEncoder"/>
+    /// null (<c>lzma_mt_block_size</c>: three times the dictionary, at least 1 MiB, and here at most
+    /// <see cref="MaxBlockSize"/>). <see cref="XzEncoder"/>
     /// and <see cref="XzStream"/> write them when it is set or when <see cref="MaxDegreeOfParallelism"/>
     /// is above 1, the bytes of <c>lzma_stream_encoder_mt</c>, which decoders can share out among
     /// threads; otherwise one block, as <c>lzma_stream_encoder</c>.
@@ -253,8 +276,13 @@ public sealed class XzCompressionOptions
             : throw new ArgumentOutOfRangeException(nameof(value), value, $"A block is 1 to {MaxBlockSize} bytes.");
     }
 
-    /// <summary>liblzma's block size for LZMA2 (<c>lzma_lzma2_block_size</c>): three times the dictionary, at least 1 MiB.</summary>
-    internal static long DefaultBlockSize(uint dictSize) => Math.Max(3L * dictSize, 1L << 20);
+    /// <summary>
+    /// liblzma's block size for LZMA2 (<c>lzma_lzma2_block_size</c>): three times the dictionary, at least
+    /// 1 MiB; and at most <see cref="MaxBlockSize"/>, which liblzma does not cap: a block is gathered in
+    /// an array, and compressed into another. Over a dictionary of 341 MiB, the blocks are therefore
+    /// smaller than liblzma's, and the files written in blocks other than <c>xz -T</c>'s.
+    /// </summary>
+    internal static long DefaultBlockSize(uint dictSize) => Math.Min(Math.Max(3L * dictSize, 1L << 20), MaxBlockSize);
 
     /// <summary>
     /// The most blocks <see cref="XzEncoder"/> and <see cref="XzStream"/> compress at once, on the

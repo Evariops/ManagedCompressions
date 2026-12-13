@@ -66,7 +66,7 @@ int length = await decompressor.DecompressAsync(xz.AsMemory(0, xzLength), conten
 
 `CompressAsync` writes the bytes of liblzma's multithreaded encoder, `lzma_stream_encoder_mt`, which `xz`
 uses by default since 5.6: the content cut into blocks of `BlockSize`, three times the dictionary and at
-least 1 MiB unless `XzCompressionOptions.BlockSize` says otherwise, each compressed on the thread pool
+least 1 MiB (at most 1 GiB, where liblzma has no cap) unless `XzCompressionOptions.BlockSize` says otherwise, each compressed on the thread pool
 with both its sizes in its header, whatever the number of threads. Each thread takes the memory of a
 compressor. `DecompressAsync` goes through the file on the calling thread, its headers, indexes and
 footers checked as `Decompress` checks them, and leaves the blocks whose headers declare both sizes,

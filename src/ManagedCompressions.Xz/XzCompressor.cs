@@ -60,7 +60,7 @@ public sealed partial class XzCompressor
     /// <summary>
     /// The size of the blocks <see cref="CompressAsync"/> cuts the content into:
     /// <see cref="XzCompressionOptions.BlockSize"/>, or liblzma's <c>lzma_mt_block_size</c>, three
-    /// times the dictionary and at least 1 MiB.
+    /// times the dictionary and at least 1 MiB, here at most <see cref="XzCompressionOptions.MaxBlockSize"/>.
     /// </summary>
     public long BlockSize => _blockSize;
 

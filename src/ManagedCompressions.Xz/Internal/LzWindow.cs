@@ -80,7 +80,8 @@ internal sealed unsafe class LzWindow
     /// </summary>
     public bool Prepare(uint beforeSize, uint dictSize, uint afterSize, uint matchLenMax, uint niceLen, LzmaMatchFinder kind, uint depth)
     {
-        if (dictSize < 4096 || dictSize > (1u << 30) + (1u << 29) || niceLen > matchLenMax)
+        if (dictSize < 4096 || dictSize > LzmaOptions.MaxDictionarySize || niceLen > matchLenMax
+            || (((uint)kind & 0x10) != 0 && dictSize > LzmaOptions.MaxBinaryTreeDictionarySize))
         {
             return false;
         }
