@@ -8,6 +8,8 @@ namespace ManagedCompressions.Zlib.Tests.Support;
 /// which <c>DeflateStream</c>, <c>ZLibStream</c>, <c>GZipStream</c> and .NET 11's encoders and decoders
 /// call through its <c>CompressionNative_*</c> exports, on every platform. They take a
 /// <c>PAL_ZStream</c> (pal_zlib.h), zlib's <c>z_stream</c> reduced to its pointers, counts and message.
+/// The runtime installed brings it, not a source the repository pins: <see cref="OracleTests"/> checks
+/// that its streams are 2.2.5's.
 /// </summary>
 internal static unsafe class NativeZlib
 {
