@@ -326,7 +326,7 @@ The limitations are these:
 The ranges span compression levels 1 to 19. The reference here is libzstd built from source with Apple
 clang 21 at `-O3`, which decompresses some 20 % faster than the libzstd NativeCompressions and .NET ship:
 against those, decompression is 1.3–1.5× as fast on arm64. On x64 it is 1.0–1.2× as fast as
-NativeCompressions' libzstd, as the repository's [README](https://github.com/Evariops/ManagedCompressions#at-a-glance) shows.
+NativeCompressions' libzstd, as the repository's [performance page](https://github.com/Evariops/ManagedCompressions/blob/main/docs/performance.md#zstandard) shows.
 
 The measurements use the data of zstd's own benchmarks, which `bench/zstd-corpus.sh` downloads:
 

@@ -151,8 +151,9 @@ status = encoder.Compress(lastPiece, destination, out consumed, out written, isF
 `Done` once the piece is taken (and with `isFinalBlock`, the stream written to its end),
 `DestinationTooSmall` when the destination filled first, to call again with the rest of the piece.
 `Flush` writes a sync flush, as zlib's `Z_SYNC_FLUSH`: what is written up to it decodes up to it, and
-the matches after reach back across it. The encoder searches its input once a match's length of input
-lies ahead, so that its matches are the whole stream's. After `Reset`, the next stream is a new
+the matches after reach back across it. The encoder gathers its input and searches it once its buffer
+is full, at a flush or at the end, so that the stream does not depend on how the pieces cut the
+content: pieces of a byte give the stream of a single piece. After `Reset`, the next stream is a new
 encoder's. An encoder holds 450 KiB with the default level, window and memory level.
 
 ### Streams
@@ -183,9 +184,9 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
   quietly. Once the stream has ended, a seekable underlying stream is moved back to just after it.
 - A stream made without `ZlibCompressionOptions` takes its encoder or decoder from a pool the library
   keeps, and gives it back, reset, once disposed of: a stream per request reuses the tables of the
-  streams before rather than allocate its own. Its buffers come from the shared array pool. A stream per
-  payload of 1 KB writes 1.35 times as fast as `GZipStream` and reads 1.66 times as fast, allocating 400
-  bytes or so.
+  streams before rather than allocate its own, and allocates only itself, 88 bytes. Its buffers come from
+  the shared array pool. A stream per payload of 1 KB writes 1.35 times as fast as `GZipStream` and reads
+  1.66 times as fast.
 - One operation at a time, synchronous or asynchronous: another one meanwhile, on any thread, throws
   `InvalidOperationException`.
 

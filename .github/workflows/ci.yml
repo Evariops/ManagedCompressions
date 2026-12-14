@@ -264,7 +264,7 @@ jobs:
           fi
           dotnet test --solution ManagedCompressions.slnx --no-build -c "$CONFIGURATION"
 
-  # Both libraries in an application compiled with Native AOT, for each target and architecture:
+  # The five libraries in an application compiled with Native AOT, for each target and architecture:
   # trimming and ahead-of-time compilation would refuse what the JIT tolerates, and warnings are
   # errors. The application checks every frame and block against the hashes it carries, the same
   # on every machine.

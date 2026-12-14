@@ -12,8 +12,8 @@ namespace ManagedCompressions.Zlib;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The encoder takes the input into a buffer of twice its window, and searches it once a match's length
-/// of input lies ahead, so that its matches are those of the whole stream; <see cref="Flush"/> and the
+/// The encoder takes the input into a buffer of twice its window, and searches it once the buffer is
+/// full, so that the stream does not depend on how the calls cut the content; <see cref="Flush"/> and the
 /// final call search what is left. The compressed bytes are handed out as the destinations take them.
 /// </para>
 /// <para>

@@ -35,6 +35,7 @@ drops the assertions along with their arguments, so its machine code is the same
 |:--|:--|
 | The test suite, on x64 and arm64 | differences from the native libraries, on both architectures |
 | The test suite with AVX-512, AVX2 or all hardware intrinsics turned off, and without intrinsics on arm64 | bugs in the fallback paths a given processor would take |
+| The test suite with 256-bit vectors preferred (`DOTNET_PreferredVectorBitWidth=256`) | a path that takes 512-bit vectors where the processor has AVX-512 but the runtime does not accelerate them, as it leaves them on some processors |
 | The test suite in Debug | any access past the bounds an assertion states |
 | The test suite under the GC's heap verification (`DOTNET_HeapVerify`) | a write past an array that damages the heap, whether an assertion covers it or not |
 | Guard pages, in the tests and the fuzzers on Linux and macOS | a single byte read or written past either end of a source or destination, which faults |
@@ -48,6 +49,13 @@ assertions, optimized like the Release build.
 ## Running the tests
 
 See [CONTRIBUTING.md](../CONTRIBUTING.md#building-and-testing). Some tests need more memory than CI has,
-and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set: LZ4 frames of 2 GiB compressed into
-destinations below their bound (about 4 GiB), and the largest LZMA2 dictionary fed more input than it
-holds (about 12 GiB).
+and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set:
+
+| Test | Memory |
+|:--|--:|
+| LZ4 frames of 2 GiB compressed into destinations below their bound | about 4 GiB |
+| The largest LZMA2 dictionary fed more input than it holds | about 12 GiB |
+| A Zstandard dictionary of 700 MiB, larger than libzstd's chunk, loaded at a high index | about 3 GiB |
+| Zstandard's parallel compression with an overlap of 2 GiB, against libzstd with threads | about 4 GiB |
+| zlib sources of the largest array, compressed in one call at levels 1, 3, 6 and 9 | about 2 GiB |
+| zlib stored blocks of more than 2 GiB, refused without a byte written past the destination | about 4 GiB |
