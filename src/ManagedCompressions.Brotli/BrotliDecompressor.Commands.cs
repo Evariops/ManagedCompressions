@@ -135,6 +135,11 @@ public sealed unsafe partial class BrotliDecompressor
         _distContextMapSlice = _distContextMap;
         _commandTree = (uint*)_commandGroup.Trees[0];
         bool wide = _literalGroup.RootBits == WideLiteralRootBits;
+
+        // The caller's destination ends, for the wide stores, where the meta-block's content does: they
+        // leave the bytes past the content as they were, as brotli, which decodes into a ring buffer of
+        // its own, leaves them. The stream decoder's history keeps its slack.
+        dstLength = (int)Math.Min(dstLength, (long)_pos + _metaBlockRemaining);
         int result = wide ? Commands<FastMode, WideRoot>(dst, dstLength, AtCommandBegin) : Commands<FastMode, NarrowRoot>(dst, dstLength, AtCommandBegin);
         if (result == SwitchToCareful)
         {
