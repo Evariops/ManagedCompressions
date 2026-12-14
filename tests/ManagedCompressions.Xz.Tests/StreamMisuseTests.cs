@@ -88,6 +88,18 @@ public sealed class StreamMisuseTests
             s => new LzmaStream(s, CompressionMode.Decompress), LzmaDecompressorTests.Encode(content, 1, LzmaDecompressorTests.Ending.Marker));
     }
 
+    /// <summary>
+    /// A stream used in the direction it was not opened for throws what .NET's streams throw, member by
+    /// member: an invalid operation for a read or a write, not supported for a copy (see
+    /// <see cref="ManagedCompressions.Tests.WrongDirection"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task The_wrong_direction_throws_as_with_dotnets_streams()
+    {
+        await ManagedCompressions.Tests.WrongDirection.CheckAsync(s => new XzStream(s, CompressionMode.Compress), s => new XzStream(s, CompressionMode.Decompress));
+        await ManagedCompressions.Tests.WrongDirection.CheckAsync(s => new LzmaStream(s, CompressionMode.Compress), s => new LzmaStream(s, CompressionMode.Decompress));
+    }
+
     [Fact]
     public void Bytes_past_the_files_are_refused_rather_than_read_again()
     {

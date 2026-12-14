@@ -113,6 +113,15 @@ public sealed class StreamMisuseTests
         await ManagedCompressions.Tests.EmptyUnderlyingStreams.CheckAsync(s => new BrotliCompressionStream(s, CompressionMode.Decompress), Compress(new byte[1000]));
 
     /// <summary>
+    /// A stream used in the direction it was not opened for throws what .NET's streams throw, member by
+    /// member: an invalid operation for a read or a write, not supported for a copy (see
+    /// <see cref="ManagedCompressions.Tests.WrongDirection"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task The_wrong_direction_throws_as_with_dotnets_streams() =>
+        await ManagedCompressions.Tests.WrongDirection.CheckAsync(s => new BrotliCompressionStream(s, CompressionMode.Compress), s => new BrotliCompressionStream(s, CompressionMode.Decompress));
+
+    /// <summary>
     /// Disposed of on one thread while a read or a write runs on another, blocked in the underlying
     /// stream: the call keeps its codec and the decoder's pooled buffers, another call is refused, and the
     /// streams opened next get none of them (see <see cref="ManagedCompressions.Tests.DisposalDuringACall"/>).

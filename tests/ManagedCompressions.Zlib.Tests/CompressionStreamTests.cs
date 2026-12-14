@@ -314,6 +314,21 @@ public sealed class CompressionStreamTests
         }
     }
 
+    /// <summary>
+    /// A stream used in the direction it was not opened for throws what .NET's streams throw, member by
+    /// member: an invalid operation for a read or a write, not supported for a copy (see
+    /// <see cref="ManagedCompressions.Tests.WrongDirection"/>).
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task The_wrong_direction_throws_as_with_dotnets_streams()
+    {
+        foreach (ZlibFormat format in Formats)
+        {
+            await ManagedCompressions.Tests.WrongDirection.CheckAsync(
+                s => new ZlibCompressionStream(s, CompressionMode.Compress, format), s => new ZlibCompressionStream(s, CompressionMode.Decompress, format));
+        }
+    }
+
     [Fact]
     public void A_stream_disposed_of_during_a_call_on_another_thread_leaves_the_call_its_codec()
     {
@@ -332,11 +347,11 @@ public sealed class CompressionStreamTests
         Assert.Throws<ArgumentOutOfRangeException>(() => new ZlibCompressionStream(new MemoryStream(), (CompressionLevel)9));
         Assert.Throws<ArgumentException>(() => new ZlibCompressionStream(new MemoryStream([], writable: false), CompressionMode.Compress));
         using var reader = new ZlibCompressionStream(new MemoryStream(), CompressionMode.Decompress);
-        Assert.Throws<NotSupportedException>(() => reader.Write([1]));
+        Assert.Throws<InvalidOperationException>(() => reader.Write([1]));
         Assert.False(reader.CanWrite);
         Assert.True(reader.CanRead);
         using var writer = new ZlibCompressionStream(new MemoryStream(), CompressionMode.Compress);
-        Assert.Throws<NotSupportedException>(() => writer.Read(new byte[1]));
+        Assert.Throws<InvalidOperationException>(() => writer.Read(new byte[1]));
         Assert.Throws<NotSupportedException>(() => writer.Seek(0, SeekOrigin.Begin));
         writer.Dispose();
         Assert.Throws<ObjectDisposedException>(() => writer.Write([1]));
