@@ -82,6 +82,54 @@ public sealed class XzCompressorTests
     [InlineData(1_000_000_000L)]
     public void TheBoundIsLiblzmas(long length) => Assert.Equal(StreamBufferBound(length), XzCompressor.GetMaxCompressedLength(length));
 
+    /// <summary>
+    /// At the top of the range, the bound is liblzma's where liblzma has one, and refused where liblzma's
+    /// is 0, rather than wrap around to a length shorter than the content or negative.
+    /// </summary>
+    [Fact]
+    public void TheBoundAtTheTopOfTheRangeIsLiblzmasOrARefusal()
+    {
+        // The last length liblzma bounds.
+        long low = int.MaxValue;
+        long high = long.MaxValue;
+        while (low < high)
+        {
+            long middle = low + ((high - low + 1) / 2);
+            if (StreamBufferBound(middle) != 0)
+            {
+                low = middle;
+            }
+            else
+            {
+                high = middle - 1;
+            }
+        }
+
+        foreach (long length in (long[])[low - 1_000_000, low - 1, low])
+        {
+            long bound = XzCompressor.GetMaxCompressedLength(length);
+            Assert.Equal(StreamBufferBound(length), bound);
+            Assert.True(bound > length, $"{bound} for {length}");
+        }
+
+        foreach (long length in (long[])[low + 1, low + 1_000_000, long.MaxValue])
+        {
+            Assert.Equal(0, StreamBufferBound(length));
+            Assert.Throws<ArgumentOutOfRangeException>(() => XzCompressor.GetMaxCompressedLength(length));
+        }
+    }
+
+    /// <summary>In blocks, a bound past <see cref="long.MaxValue"/> is refused; a block size past the content changes nothing.</summary>
+    [Fact]
+    public void TheBoundInBlocksIsRefusedPastTheLargestLength()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => XzCompressor.GetMaxCompressedLength(1L << 62, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => XzCompressor.GetMaxCompressedLength(long.MaxValue, 1 << 20));
+        Assert.Equal(XzCompressor.GetMaxCompressedLength(100, 1 << 20), XzCompressor.GetMaxCompressedLength(100, long.MaxValue));
+        long half = XzCompressor.GetMaxCompressedLength(long.MaxValue / 2, 1 << 20);
+        Assert.True(half > long.MaxValue / 2, $"{half}");
+    }
+
     [Fact]
     public void LzmaOptionsOffThePresetsWriteLiblzmasBytes()
     {

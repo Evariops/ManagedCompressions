@@ -21,6 +21,12 @@ internal static class XzFormat
     /// <inheritdoc cref="UnpaddedSizeMin"/>
     public const ulong UnpaddedSizeMax = VliMax & ~3UL;
 
+    /// <summary>
+    /// The most a block's compressed data may take, room left for its largest header and check:
+    /// <c>COMPRESSED_SIZE_MAX</c>.
+    /// </summary>
+    public const long CompressedSizeMax = (long.MaxValue - 1024 - 64) & ~3L;
+
     /// <summary>The magic bytes that start a stream.</summary>
     public static ReadOnlySpan<byte> HeaderMagic => [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00];
 

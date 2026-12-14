@@ -35,8 +35,9 @@ namespace ManagedCompressions.Xz;
 /// stream per request or per file reuses the hash tables and buffers of the streams before it rather
 /// than allocate its own, 16 MiB of hash tables for an encoder at preset 6. A reused codec writes and
 /// reads the same bytes as a new one. The pool keeps a few codecs per setting, the window and trees of
-/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept),
-/// and lets go of those no stream took between two gen 2 collections.
+/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept)
+/// and no more of all settings together than of one, those returned longest ago let go of first, and
+/// lets go of those no stream took between two gen 2 collections.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
@@ -158,7 +159,7 @@ public sealed class LzmaStream : Stream
     /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
     private LzmaStream(Stream stream, long? maxDictionarySize, int? preset, bool leaveOpen)
         : this(
-            stream,
+            Checked(stream, read: maxDictionarySize is not null),
             maxDictionarySize is long max
                 ? CodecPool<long, LzmaDecoder>.Rent(max) ?? new LzmaDecoder(new XzDecompressionOptions { MaxDictionarySize = max })
                 : null,
@@ -188,6 +189,17 @@ public sealed class LzmaStream : Stream
         _decoder?.Reset();
         _encoder?.Reset();
         _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>
+    /// <paramref name="stream"/>, checked before a codec is rented for it, so that a refusal takes none
+    /// from the pool: one rented first would be left to the collector.
+    /// </summary>
+    private static Stream Checked(Stream stream, bool read)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        return read ? stream.CanRead ? stream : throw new ArgumentException("The stream cannot be read.", nameof(stream))
+            : stream.CanWrite ? stream : throw new ArgumentException("The stream cannot be written.", nameof(stream));
     }
 
     /// <summary>The underlying stream.</summary>
@@ -495,15 +507,16 @@ public sealed class LzmaStream : Stream
         Begin();
         try
         {
-            if (_encoder is not null && _stream is not null)
+            // Taken once, as a write takes them: a disposal meanwhile lets go of the fields, not of the call's.
+            if (_encoder is not null && _stream is { } stream)
             {
                 if (_outputLength > 0)
                 {
-                    _stream.Write(_buffer!, 0, _outputLength);
+                    stream.Write(_buffer!, 0, _outputLength);
                     _outputLength = 0;
                 }
 
-                _stream.Flush();
+                stream.Flush();
             }
         }
         finally

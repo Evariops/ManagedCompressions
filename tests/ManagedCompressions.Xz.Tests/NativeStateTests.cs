@@ -67,6 +67,28 @@ public sealed class NativeStateTests
         Assert.Equal(kept, compressor.RetainedBytes);
     }
 
+    /// <summary>
+    /// The workers of a parallel decompression keep no index from block to block: with CRC-32 checks, a
+    /// file of many blocks leaves them no SHA-256 state, call after call.
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task Parallel_decompression_workers_keep_no_index()
+    {
+        byte[] content = Shapes.Make(new Random(89), 256 * 4000, 2);
+        var compressor = new XzCompressor(new XzCompressionOptions { Preset = 0, BlockSize = 4000 });
+        byte[] file = new byte[XzCompressor.GetMaxCompressedLength(content.Length, compressor.BlockSize)];
+        // Written on several threads, each block's header declares its sizes: blocks left to the workers.
+        int written = await compressor.CompressAsync(content, file, 2, TestContext.Current.CancellationToken);
+        var decompressor = new XzDecompressor();
+        byte[] back = new byte[content.Length];
+        for (int call = 0; call < 2; call++)
+        {
+            Assert.Equal(content.Length, await decompressor.DecompressAsync(file.AsMemory(0, written), back, 4, TestContext.Current.CancellationToken));
+            Assert.True(content.AsSpan().SequenceEqual(back), "the content reads back");
+            Assert.False(decompressor.WorkersHoldNativeState, $"a worker holds a SHA-256 state after call {call + 1}");
+        }
+    }
+
     /// <summary>The index of a stream of many blocks, written, is not kept for the next stream.</summary>
     [Fact]
     public void An_encoder_lets_go_of_a_large_index_once_written()

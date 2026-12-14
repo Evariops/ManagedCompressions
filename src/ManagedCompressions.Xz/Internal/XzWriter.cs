@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Numerics;
 using System.IO.Hashing;
 
 namespace ManagedCompressions.Xz.Internal;
@@ -17,13 +18,47 @@ internal static class XzWriter
     public const int BlockHeadersBound = (1 + 1 + (2 * XzFormat.VliBytesMax) + 3 + 4 + 64 + 3) & ~3;
 
     /// <summary>LZMA2's most for <paramref name="length"/> bytes, all stored: <c>lzma2_bound</c>.</summary>
-    public static long Lzma2Bound(long length) => length + (((length + LzmaSymbolEncoder.ChunkMax - 1) / LzmaSymbolEncoder.ChunkMax) * 3) + 1;
+    public static long Lzma2Bound(long length) => Lzma2Bound<long>(length);
+
+    /// <inheritdoc cref="Lzma2Bound(long)"/>
+    /// <remarks>For a bound that may not fit in a <see langword="long"/>.</remarks>
+    public static Int128 Lzma2Bound(Int128 length) => Lzma2Bound<Int128>(length);
 
     /// <summary>A block's most for <paramref name="length"/> bytes: <c>lzma_block_buffer_bound64</c>.</summary>
-    public static long BlockBound(long length) => BlockHeadersBound + ((Lzma2Bound(length) + 3) & ~3L);
+    public static long BlockBound(long length) => BlockBound<long>(length);
+
+    /// <inheritdoc cref="BlockBound(long)"/>
+    /// <remarks>For a bound that may not fit in a <see langword="long"/>.</remarks>
+    public static Int128 BlockBound(Int128 length) => BlockBound<Int128>(length);
 
     /// <summary>The most an index of <paramref name="records"/> records takes, each size at its longest.</summary>
-    public static long IndexBound(long records) => (1 + XzFormat.VliBytesMax + (records * 2 * XzFormat.VliBytesMax) + 4 + 3) & ~3L;
+    public static long IndexBound(long records) => IndexBound<long>(records);
+
+    /// <inheritdoc cref="IndexBound(long)"/>
+    /// <remarks>For a bound that may not fit in a <see langword="long"/>.</remarks>
+    public static Int128 IndexBound(Int128 records) => IndexBound<Int128>(records);
+
+    // The formulas, once for both: generic, they are not offered to an int, which would overflow.
+    private static T Lzma2Bound<T>(T length)
+        where T : IBinaryInteger<T>
+    {
+        T chunk = T.CreateTruncating(LzmaSymbolEncoder.ChunkMax);
+        return length + ((length + chunk - T.One) / chunk * T.CreateTruncating(3)) + T.One;
+    }
+
+    private static T BlockBound<T>(T length)
+        where T : IBinaryInteger<T>
+    {
+        T three = T.CreateTruncating(3);
+        return T.CreateTruncating(BlockHeadersBound) + ((Lzma2Bound(length) + three) & ~three);
+    }
+
+    private static T IndexBound<T>(T records)
+        where T : IBinaryInteger<T>
+    {
+        T three = T.CreateTruncating(3);
+        return (T.CreateTruncating(1 + XzFormat.VliBytesMax + 4) + (records * T.CreateTruncating(2 * XzFormat.VliBytesMax)) + three) & ~three;
+    }
 
     /// <summary>The stream header: magic, flags with <paramref name="check"/>, their CRC32.</summary>
     public static void WriteStreamHeader(Span<byte> header, int check)
@@ -97,7 +132,7 @@ internal static class XzWriter
 
     /// <summary>
     /// The content in stored chunks, the first resetting the dictionary, then the end marker:
-    /// <c>block_encode_uncompressed</c>. Its size, <see cref="Lzma2Bound"/> of the content's.
+    /// <c>block_encode_uncompressed</c>. Its size, <see cref="Lzma2Bound(long)"/> of the content's.
     /// </summary>
     public static int WriteStored(ReadOnlySpan<byte> source, Span<byte> data)
     {

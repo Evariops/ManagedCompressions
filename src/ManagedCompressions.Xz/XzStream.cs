@@ -44,8 +44,9 @@ namespace ManagedCompressions.Xz;
 /// stream per request or per file reuses the hash tables and buffers of the streams before it rather
 /// than allocate its own, 16 MiB of hash tables for an encoder at preset 6. A reused codec writes and
 /// reads the same bytes as a new one. The pool keeps a few codecs per setting, the window and trees of
-/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept),
-/// and lets go of those no stream took between two gen 2 collections.
+/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept)
+/// and no more of all settings together than of one, those returned longest ago let go of first, and
+/// lets go of those no stream took between two gen 2 collections.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
@@ -164,7 +165,7 @@ public sealed class XzStream : Stream
     /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
     private XzStream(Stream stream, DecoderKey? decoderKey, int? preset, bool leaveOpen)
         : this(
-            stream,
+            Checked(stream, read: decoderKey is not null),
             decoderKey is { } key ? CodecPool<DecoderKey, XzDecoder>.Rent(key) ?? new XzDecoder(key.Options()) : null,
             preset is int p ? CodecPool<int, XzEncoder>.Rent(p) ?? new XzEncoder(p) : null,
             leaveOpen)
@@ -192,6 +193,17 @@ public sealed class XzStream : Stream
         _decoder?.Reset();
         _encoder?.Reset();
         _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>
+    /// <paramref name="stream"/>, checked before a codec is rented for it, so that a refusal takes none
+    /// from the pool: one rented first would be left to the collector.
+    /// </summary>
+    private static Stream Checked(Stream stream, bool read)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        return read ? stream.CanRead ? stream : throw new ArgumentException("The stream cannot be read.", nameof(stream))
+            : stream.CanWrite ? stream : throw new ArgumentException("The stream cannot be written.", nameof(stream));
     }
 
     /// <summary>The underlying stream.</summary>
@@ -427,6 +439,7 @@ public sealed class XzStream : Stream
         try
         {
             _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            FinishFlush(stream, encoder);
             while (!buffer.IsEmpty)
             {
                 encoder.Compress(buffer, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
@@ -460,6 +473,7 @@ public sealed class XzStream : Stream
         try
         {
             _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            await FinishFlushAsync(stream, encoder, cancellationToken).ConfigureAwait(false);
             while (!buffer.IsEmpty)
             {
                 encoder.Compress(buffer.Span, _buffer.AsSpan(0, OutputSize), out int consumed, out int written, isFinalBlock: false);
@@ -482,7 +496,9 @@ public sealed class XzStream : Stream
     {
         ThrowIfDisposed();
         EnsureNoOperation();
-        if (_encoder is null || _stream is null)
+
+        // Taken once, as a write takes them: a disposal meanwhile lets go of the fields, not of the call's.
+        if (_encoder is not { } encoder || _stream is not { } stream)
         {
             return;
         }
@@ -490,19 +506,19 @@ public sealed class XzStream : Stream
         Begin();
         try
         {
-            _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            byte[] buffer = _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
             OperationStatus status;
             do
             {
-                status = _encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
+                status = encoder.Flush(buffer.AsSpan(0, OutputSize), out int written);
                 if (written > 0)
                 {
-                    _stream.Write(_buffer, 0, written);
+                    stream.Write(buffer, 0, written);
                 }
             }
             while (status == OperationStatus.DestinationTooSmall);
 
-            _stream.Flush();
+            stream.Flush();
         }
         finally
         {
@@ -564,6 +580,7 @@ public sealed class XzStream : Stream
                 // The stream's end: its last block, index and footer. Not after a write that threw while
                 // compressing, which lost content: the stream is left cut short, which readers refuse.
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                FinishFlush(stream, _encoder);
                 OperationStatus status;
                 do
                 {
@@ -599,6 +616,50 @@ public sealed class XzStream : Stream
         }
     }
 
+    /// <summary>
+    /// The rest of a flush that the underlying stream interrupted, by an exception or a cancellation:
+    /// the encoder takes no other call until it is done, so the next write, flush or end finishes it
+    /// first, as the other streams go on after such a flush. Nothing when no flush is in progress.
+    /// </summary>
+    private void FinishFlush(Stream stream, XzEncoder encoder)
+    {
+        if (!encoder.ActionInProgress)
+        {
+            return;
+        }
+
+        OperationStatus status;
+        do
+        {
+            status = encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
+            if (written > 0)
+            {
+                stream.Write(_buffer!, 0, written);
+            }
+        }
+        while (status == OperationStatus.DestinationTooSmall);
+    }
+
+    /// <inheritdoc cref="FinishFlush"/>
+    private async ValueTask FinishFlushAsync(Stream stream, XzEncoder encoder, CancellationToken cancellationToken)
+    {
+        if (!encoder.ActionInProgress)
+        {
+            return;
+        }
+
+        OperationStatus status;
+        do
+        {
+            status = encoder.Flush(_buffer.AsSpan(0, OutputSize), out int written);
+            if (written > 0)
+            {
+                await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+            }
+        }
+        while (status == OperationStatus.DestinationTooSmall);
+    }
+
     /// <inheritdoc cref="Dispose(bool)"/>
     public override async ValueTask DisposeAsync()
     {
@@ -609,6 +670,7 @@ public sealed class XzStream : Stream
             if (holds && _stream is { } stream && _encoder is { Failed: false })
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                await FinishFlushAsync(stream, _encoder, default).ConfigureAwait(false);
                 OperationStatus status;
                 do
                 {

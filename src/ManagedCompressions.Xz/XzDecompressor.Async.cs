@@ -184,6 +184,10 @@ public sealed partial class XzDecompressor
     /// </summary>
     private XzError DecodeJob(in BlockJob job, ReadOnlySpan<byte> source, Span<byte> destination)
     {
+        // The pass through the file has checked the index; the block's record here would only grow a
+        // worker's own index from call to call, and hash it with SHA-256 past sixteen records, as
+        // DecodeLoneBlock's does not.
+        _index.Reset();
         int pos = job.Position;
         int outPos = job.OutPosition;
         return DecodeBlock(source, ref pos, destination, ref outPos, job.Check);
@@ -243,6 +247,31 @@ public sealed partial class XzDecompressor
             XzError.Truncated => new InvalidDataException("The .xz source ends inside a stream."),
             _ => new InvalidDataException($"The data is not a valid .xz file: {error}."),
         };
+    }
+
+    /// <summary>For the tests: whether an idle worker holds a native hash state.</summary>
+    internal bool WorkersHoldNativeState
+    {
+        get
+        {
+            if (_idleWorkers is null)
+            {
+                return false;
+            }
+
+            lock (_idleWorkers)
+            {
+                foreach (XzDecompressor worker in _idleWorkers)
+                {
+                    if (worker.HoldsNativeState)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
     }
 
     private XzDecompressor TakeWorker()

@@ -30,21 +30,35 @@ public sealed partial class XzCompressor
     /// (<c>lzma_block_buffer_bound64</c>), past which it is stored; the last, shorter, a little more
     /// than the bound of its own content, LZMA2 at its worst.
     /// </remarks>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="length"/> is negative, or <paramref name="blockSize"/> is not positive.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="length"/> is negative, or <paramref name="blockSize"/> is not positive, or the
+    /// content too large for a bound, as for <see cref="GetMaxCompressedLength(long)"/>: a block's LZMA2
+    /// bound past <c>COMPRESSED_SIZE_MAX</c>, or the file's past <see cref="long.MaxValue"/>.
+    /// </exception>
     public static long GetMaxCompressedLength(long length, long blockSize)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(blockSize);
         long blocks = length == 0 ? 0 : ((length - 1) / blockSize) + 1;
-        long total = (2 * XzFormat.StreamHeaderSize) + XzWriter.IndexBound(blocks);
+        Int128 total = (2 * XzFormat.StreamHeaderSize) + XzWriter.IndexBound((Int128)blocks);
         if (blocks > 0)
         {
             long last = length - ((blocks - 1) * blockSize);
-            total += ((blocks - 1) * XzWriter.BlockBound(blockSize)) + BlockCapacity(last, blockSize);
+            total += ((blocks - 1) * XzWriter.BlockBound((Int128)blockSize)) + BlockCapacity((Int128)last, blockSize);
         }
 
-        return total;
+        return Bounded(total, Math.Min(length, blockSize), length);
     }
+
+    /// <summary>
+    /// <paramref name="bound"/>, a file's, or the refusal of <paramref name="length"/> when it exceeds
+    /// <see cref="long.MaxValue"/> or its largest block, of <paramref name="largestBlock"/> bytes, takes
+    /// more than a block may: liblzma's 0 (<c>lzma2_bound</c>, <c>lzma_stream_buffer_bound</c>).
+    /// </summary>
+    private static long Bounded(Int128 bound, long largestBlock, long length) =>
+        bound <= long.MaxValue && XzWriter.Lzma2Bound((Int128)largestBlock) <= XzFormat.CompressedSizeMax
+            ? (long)bound
+            : throw new ArgumentOutOfRangeException(nameof(length), length, "The content is too large for a bound.");
 
     /// <summary>
     /// The most a block of <paramref name="length"/> bytes takes in a file of blocks of
@@ -55,6 +69,11 @@ public sealed partial class XzCompressor
     /// </summary>
     internal static long BlockCapacity(long length, long blockSize) =>
         Math.Min(XzWriter.BlockBound(blockSize), XzWriter.BlockBound(length) + (length >> 10) + 64);
+
+    /// <inheritdoc cref="BlockCapacity(long, long)"/>
+    /// <remarks>For a bound that may not fit in a <see langword="long"/>.</remarks>
+    private static Int128 BlockCapacity(Int128 length, long blockSize) =>
+        Int128.Min(XzWriter.BlockBound((Int128)blockSize), XzWriter.BlockBound(length) + (length >> 10) + 64);
 
     /// <summary>
     /// Compresses <paramref name="source"/> into a whole <c>.xz</c> file at the start of
@@ -363,6 +382,42 @@ public sealed partial class XzCompressor
             lock (idle)
             {
                 return idle.Count;
+            }
+        }
+    }
+
+    /// <summary>What the compressors kept idle hold, roughly; 0 before any block compressed on another thread.</summary>
+    internal long IdleWorkerBytes
+    {
+        get
+        {
+            Stack<XzCompressor>? idle = _idleWorkers;
+            if (idle is null)
+            {
+                return 0;
+            }
+
+            lock (idle)
+            {
+                long bytes = 0;
+                foreach (XzCompressor worker in idle)
+                {
+                    bytes += worker.RetainedBytes;
+                }
+
+                return bytes;
+            }
+        }
+    }
+
+    /// <summary>Lets go of every compressor kept idle.</summary>
+    internal void ClearIdleWorkers()
+    {
+        if (_idleWorkers is { } idle)
+        {
+            lock (idle)
+            {
+                idle.Clear();
             }
         }
     }
