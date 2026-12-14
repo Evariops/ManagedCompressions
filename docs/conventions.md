@@ -76,6 +76,24 @@ The six streams throw what .NET's streams throw, member by member, on .NET 10 an
 `CanRead` and `CanWrite` are false once the stream is disposed of. .NET 10's streams return `null` from
 `BaseStream` there; .NET 11's throw.
 
+## When the underlying stream throws
+
+A compressing stream lets the exception of its underlying stream through, from `Write`, `Flush` or
+`Dispose`. Nothing is retried, and the compressed bytes that failing write was given are lost. A flush
+the exception interrupts is finished by the next `Write`, `Flush` or `Dispose`, so the stream goes on
+when the failure has passed:
+
+| After the exception | Throws |
+|:--|:--|
+| `Write`, `Flush`, `Dispose`, the failure passed | nothing |
+| `Write`, `Flush`, `Dispose`, the failure lasting | the underlying stream's exception again, when they write to it |
+| `Dispose` a second time | nothing |
+
+A stream written on after a lost write lacks some of its bytes. `ZstdStream`, `ZlibCompressionStream`,
+`BrotliCompressionStream` and `XzStream` refuse it when they read it back. `Lz4Stream` without a content
+checksum, and `LzmaStream`, can read it without an error and give wrong content: dispose of the stream
+after such a failure rather than write on, or turn the LZ4 content checksum on.
+
 ## What a stream allocates
 
 A stream that makes its own encoder or decoder takes it from a pool that all streams of the process
