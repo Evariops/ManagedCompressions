@@ -102,7 +102,7 @@ On small records, where each call's fixed cost dominates, the gap widens: Zstand
 
 .NET 10 or .NET 11, in a 64-bit process on a little-endian processor: x64 or arm64. Elsewhere (x86,
 32-bit Arm, WebAssembly, IBM Z) the constructors throw `PlatformNotSupportedException`. The packages have
-no dependency.
+no dependency, but for the Xz package's on System.IO.Hashing, for CRC32.
 
 ## Documentation
 

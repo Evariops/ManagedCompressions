@@ -113,6 +113,9 @@ out/ManagedCompressions.Fuzz seed zstd-decompress corpus/zstd-decompress
 dotnet tool restore
 dotnet sharpfuzz out/ManagedCompressions.Zstd.dll
 dotnet sharpfuzz out/ManagedCompressions.Lz4.dll
+dotnet sharpfuzz out/ManagedCompressions.Brotli.dll
+dotnet sharpfuzz out/ManagedCompressions.Xz.dll
+dotnet sharpfuzz out/ManagedCompressions.Zlib.dll
 ./libfuzzer-dotnet --target_path=out/ManagedCompressions.Fuzz --target_arg=zstd-decompress -max_len=65536 corpus/zstd-decompress
 ```
 

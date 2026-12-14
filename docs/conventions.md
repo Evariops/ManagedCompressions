@@ -131,7 +131,9 @@ Once the pool holds its codec, a new stream allocates only itself, whatever the 
 Each library's tests hold its number. Each stream's remarks say which constructors take from the pool
 and what the pool keeps: a codec that holds more than its library's limit is left to the garbage
 collector, and the next stream allocates its own. An `XzStream` at the highest presets is one, and a
-`ZstdStream` at the highest levels.
+`ZstdStream` at the highest levels. The pool keeps a few codecs per setting, and no more of all settings
+together than one setting may hold: past that, the codecs returned longest ago are let go of first. It
+lets go of those no stream took between two gen 2 collections.
 
 ## Maximum compressed length: `int` or `long`
 

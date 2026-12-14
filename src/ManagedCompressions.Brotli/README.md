@@ -81,8 +81,9 @@ call again.
 | `InvalidData` | The source is not a valid stream. |
 
 After a status other than `Done`, nothing has been consumed nor written, so call again with the whole
-stream or a larger destination. The bytes of the destination past the content may be overwritten:
-the decoder copies 16 and 32 bytes at a time where there is room.
+stream or a larger destination; the destination may then hold content decoded until then. After `Done`,
+the bytes of the destination past the content are as they were, as `BrotliDecoder` leaves them: the
+decoder's copies of 16 and 32 bytes at a time stop at the end of the content.
 
 The status says what to do next; `decompressor.LastError` says why, naming the check that refused the
 stream as brotli's decoder names it (`BrotliError.HuffmanSpace` for `BROTLI_DECODER_ERROR_FORMAT_HUFFMAN_SPACE`,
@@ -112,6 +113,11 @@ using var reader = new BrotliCompressionStream(compressedFile, CompressionMode.D
 reader.CopyTo(destination);   // InvalidDataException for an invalid or truncated stream
 ```
 
+Writing gives the bytes `BrotliStream` writes for the same writes and flushes, but at qualities 0 and 1,
+where brotli makes a meta-block of each write and writes of a few bytes take several times their size:
+there, writes under 64 KiB are gathered first, up to 64 KiB, a flush or the end. A flush, and disposing,
+write what was gathered.
+
 Reading ends where the Brotli stream ends, whatever follows it, as with `BrotliStream`. A seekable
 underlying stream is then moved back to just after the Brotli stream, as .NET 11's `BrotliStream` moves
 it, so what follows can be read from there.
@@ -119,9 +125,10 @@ it, so what follows can be read from there.
 A stream takes its encoder or decoder from a pool the library keeps, and gives it back, reset, once
 disposed of: a stream per request or per file reuses the tables and buffers of the streams before it,
 some 10 MiB at the default quality, and allocates nothing but itself. Its buffer comes from the shared
-array pool. The pool keeps at most 24 MiB of an encoder: one that holds more, after a few megabytes of
-content at the default quality or from the start at quality 9, lets go of its tables, which its next
-stream builds again.
+array pool. The pool keeps a few codecs per quality, window and mode, and no more of all of them together
+than of one, those returned longest ago let go of first. It keeps at most 24 MiB of an encoder: one that
+holds more, after a few megabytes of content at the default quality or from the start at quality 9, lets
+go of its tables, which its next stream builds again.
 
 Underneath, `BrotliStreamEncoder` and `BrotliStreamDecoder` work piece by piece, as `System.IO.Compression`'s
 `BrotliEncoder` and `BrotliDecoder` do:

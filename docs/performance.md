@@ -26,7 +26,8 @@ are shared.
 
 [NativeCompressions](https://github.com/Cysharp/NativeCompressions) is Cysharp's binding of the native
 libraries. The managed compressors write libzstd 1.6.0's bytes; the speed comparison is against 1.5.7,
-the version NativeCompressions ships.
+the version NativeCompressions shipped when these figures were measured. NativeCompressions.Zstandard
+1.3.4, which the repository now references, ships 1.6.0: a new run measures against that one.
 
 ### The machines
 

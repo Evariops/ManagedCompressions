@@ -3,11 +3,11 @@
 What each package reads and writes, what it lets you tune, and what it does not do. For usage, see each
 package's README.
 
-All five packages target .NET 10 and .NET 11 and have no dependency. They run in 64-bit processes on
-little-endian processors, which in practice means x64 and arm64. On 32-bit processes (x86, 32-bit Arm,
-WebAssembly) and big-endian processors (IBM Z) their constructors throw
-`PlatformNotSupportedException`: the codecs compare pointers that 32-bit addresses could wrap around,
-and nothing tests them there.
+All five packages target .NET 10 and .NET 11. They have no dependency, but for the Xz package's on
+System.IO.Hashing, for CRC32. They run in 64-bit processes on little-endian processors, which in
+practice means x64 and arm64. On 32-bit processes (x86, 32-bit Arm, WebAssembly) and big-endian
+processors (IBM Z) their constructors throw `PlatformNotSupportedException`: the codecs compare pointers
+that 32-bit addresses could wrap around, and nothing tests them there.
 
 ## Zstandard
 
@@ -103,7 +103,7 @@ Not supported: lzip's `.lz` files.
 ## Everywhere
 
 One-shot calls take inputs of up to 2 GiB, the most a span holds. For more, use the streaming encoders:
-`ZstdEncoder`, `BrotliStreamEncoder` and `XzEncoder` take inputs of any size.
+`ZstdEncoder`, `BrotliStreamEncoder`, `XzEncoder` and `ZlibStreamEncoder` take inputs of any size.
 
 For the places where these packages behave differently from `System.IO.Compression`, see
 [conventions](conventions.md).
