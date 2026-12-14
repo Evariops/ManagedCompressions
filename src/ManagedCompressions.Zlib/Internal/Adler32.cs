@@ -39,7 +39,9 @@ internal static class Adler32
         uint s2 = adler >> 16;
         if (data.Length >= 64)
         {
-            if (Avx512BW.IsSupported)
+            // 512 bits where the runtime has them accelerated: not on the processors it keeps at 256 bits,
+            // which slow down for them, though they support them.
+            if (Vector512.IsHardwareAccelerated && Avx512BW.IsSupported)
             {
                 data = data[Blocks512(ref s1, ref s2, data)..];
             }

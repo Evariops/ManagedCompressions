@@ -336,6 +336,8 @@ public sealed class CompressionStreamTests
         byte[] noise = DataKinds.Generate("incompressible", 1 << 20, 8);
         ManagedCompressions.Tests.DisposalDuringACall.Read(s => new ZlibCompressionStream(s, CompressionMode.Decompress, ZlibFormat.Gzip), "_decoder", content, WriteWithDotNet(content, ZlibFormat.Gzip, CompressionLevel.Optimal));
         ManagedCompressions.Tests.DisposalDuringACall.Write(s => new ZlibCompressionStream(s, CompressionLevel.Fastest, ZlibFormat.Gzip), "_encoder", noise, stream => ReadWithDotNet(stream, ZlibFormat.Gzip));
+        ManagedCompressions.Tests.DisposalDuringACall.Flush(s => new ZlibCompressionStream(s, CompressionLevel.Fastest, ZlibFormat.Gzip), "_encoder", noise, stream => ReadWithDotNet(stream, ZlibFormat.Gzip));
+        ManagedCompressions.Tests.DisposalDuringACall.Flush(s => new ZlibCompressionStream(s, CompressionLevel.Fastest, ZlibFormat.Gzip, leaveOpen: true), "_encoder", noise, stream => ReadWithDotNet(stream, ZlibFormat.Gzip));
     }
 
     [Fact]

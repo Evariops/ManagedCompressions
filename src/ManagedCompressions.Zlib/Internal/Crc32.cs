@@ -62,7 +62,9 @@ internal static class Crc32
         if (Pclmulqdq.IsSupported && Sse41.IsSupported && data.Length >= 64)
         {
             int folded = data.Length & ~15;
-            if (Pclmulqdq.V512.IsSupported && Avx512F.IsSupported && folded >= 512)
+            // 512 bits where the runtime has them accelerated: not on the processors it keeps at 256 bits,
+            // which slow down for them, though they support them.
+            if (Vector512.IsHardwareAccelerated && Pclmulqdq.V512.IsSupported && Avx512F.IsSupported && folded >= 512)
             {
                 folded = data.Length & ~63;
                 register = Fold512(register, data[..folded]);

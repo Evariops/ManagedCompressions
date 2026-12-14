@@ -105,6 +105,12 @@ internal sealed unsafe partial class CompressEngine
     private int FirstBase => (1 << WindowLog) + 1;
 
     /// <summary>
+    /// The bound of the positions in the tables during a one-shot compression: what the stream after adds
+    /// to <see cref="_base"/>, the window and a byte, then still fits in an <see cref="int"/>.
+    /// </summary>
+    private int PositionLimit => int.MaxValue - (2 << WindowLog);
+
+    /// <summary>
     /// Compresses <paramref name="source"/> into one whole stream at the start of
     /// <paramref name="destination"/>: its size, or -1 when it does not fit.
     /// </summary>
@@ -156,7 +162,21 @@ internal sealed unsafe partial class CompressEngine
             {
                 int start = position;
                 ClearBlock();
-                position = Gather(src, position, length, length);
+                int stop;
+                do
+                {
+                    // A source near int.MaxValue bytes long takes the positions past PositionLimit: they
+                    // are brought down on the way, and the block goes on where the search stopped.
+                    if (position > PositionLimit - _base)
+                    {
+                        Rebase(position + _base);
+                    }
+
+                    stop = (int)Math.Min(length, (long)PositionLimit - _base);
+                    position = Gather(src, position, stop, length);
+                }
+                while (position >= stop && stop < length);
+
                 bool final = position == length;
                 if (!WriteBlock(ref o, src + start, position - start, final))
                 {
@@ -176,8 +196,12 @@ internal sealed unsafe partial class CompressEngine
         return WriteTrailer(ref o, check, (uint)length);
     }
 
-    /// <summary>The symbols of the block from <paramref name="position"/>, as the strategy and the level find them: where they stopped.</summary>
-    private int Gather(byte* src, int position, int stop, int end) => Strategy switch
+    /// <summary>
+    /// The symbols of the block from <paramref name="position"/>, as the strategy and the level find them:
+    /// where they stopped. At level 0, none: the bytes up to <paramref name="stop"/> are the block, which
+    /// <see cref="EmitBlock"/> stores, as zlib's level 0 does.
+    /// </summary>
+    private int Gather(byte* src, int position, int stop, int end) => Level == 0 ? stop : Strategy switch
     {
         ZlibStrategy.HuffmanOnly => Literals(src, position, stop, end),
         ZlibStrategy.RunLengthEncoding => Runs(src, position, stop, end),

@@ -37,9 +37,9 @@ namespace ManagedCompressions.Zlib;
 /// A stream created without compression options takes its encoder or decoder from a pool the library
 /// keeps, and puts it back, reset, once disposed of cleanly: a stream per request or per file reuses the
 /// tables and buffers of the streams before it rather than allocate its own. A reused codec writes and
-/// reads the same bytes as a new one. The pool keeps a few codecs per setting, and lets go of those no
-/// stream took between two gen 2 collections. The input and output buffers are rented from the shared
-/// array pool.
+/// reads the same bytes as a new one. The pool keeps a few codecs per setting, no more of all settings
+/// together than of one, those returned longest ago let go of first, and lets go of those no stream took
+/// between two gen 2 collections. The input and output buffers are rented from the shared array pool.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another one
@@ -134,7 +134,7 @@ public sealed class ZlibCompressionStream : Stream
     /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
     private ZlibCompressionStream(Stream stream, ZlibFormat format, int? level, bool leaveOpen)
         : this(
-            stream,
+            Checked(stream, read: level is null),
             level is null ? RentDecoder(format) : null,
             level is int l ? RentEncoder(new EncoderKey(l, format)) : null,
             leaveOpen)
@@ -162,6 +162,17 @@ public sealed class ZlibCompressionStream : Stream
         _decoder?.Reset();
         _encoder?.Reset();
         _leaveOpen = leaveOpen;
+    }
+
+    /// <summary>
+    /// <paramref name="stream"/>, checked before a codec is rented for it, so that a refusal takes none
+    /// from the pool: one rented first would be left to the collector.
+    /// </summary>
+    private static Stream Checked(Stream stream, bool read)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+        return read ? stream.CanRead ? stream : throw new ArgumentException("The stream cannot be read.", nameof(stream))
+            : stream.CanWrite ? stream : throw new ArgumentException("The stream cannot be written.", nameof(stream));
     }
 
     /// <summary>The underlying stream.</summary>
@@ -459,7 +470,9 @@ public sealed class ZlibCompressionStream : Stream
     {
         ThrowIfDisposed();
         EnsureNoOperation();
-        if (_encoder is null || _stream is null)
+
+        // Taken once, as a write takes them: a disposal meanwhile lets go of the fields, not of the call's.
+        if (_encoder is not { } encoder || _stream is not { } stream)
         {
             return;
         }
@@ -467,19 +480,19 @@ public sealed class ZlibCompressionStream : Stream
         Begin();
         try
         {
-            _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+            byte[] buffer = _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
             OperationStatus status;
             do
             {
-                status = _encoder.Flush(_buffer.AsSpan(0, BufferSize), out int written);
+                status = encoder.Flush(buffer.AsSpan(0, BufferSize), out int written);
                 if (written > 0)
                 {
-                    _stream.Write(_buffer, 0, written);
+                    stream.Write(buffer, 0, written);
                 }
             }
             while (status == OperationStatus.DestinationTooSmall);
 
-            _stream.Flush();
+            stream.Flush();
         }
         finally
         {
