@@ -11,7 +11,9 @@ namespace ManagedCompressions.Brotli.Tests;
 
 /// <summary>
 /// <see cref="BrotliCompressionStream"/> writes the bytes .NET's <see cref="BrotliStream"/> writes for the
-/// same writes and flushes, and reads back what it wrote, in pieces of any size.
+/// same writes and flushes (at qualities 0 and 1, for writes of 64 KiB or more: it gathers smaller ones,
+/// which <see cref="BrotliStream"/> makes a meta-block each), and reads back what it wrote, in pieces of any
+/// size.
 /// </summary>
 public sealed class CompressionStreamTests
 {
@@ -35,7 +37,9 @@ public sealed class CompressionStreamTests
             int position = 0;
             while (position < data.Length)
             {
-                int piece = Math.Min(data.Length - position, random.Next(4) == 0 ? random.Next(0, 200_000) : random.Next(0, 3000));
+                int piece = Math.Min(data.Length - position, quality <= 1
+                    ? (random.Next(4) == 0 ? 0 : random.Next(65520, 200_000))
+                    : random.Next(4) == 0 ? random.Next(0, 200_000) : random.Next(0, 3000));
                 native.Write(data, position, piece);
                 managed.Write(data, position, piece);
                 position += piece;
@@ -49,6 +53,83 @@ public sealed class CompressionStreamTests
 
         Assert.Equal(expected.ToArray(), actual.ToArray());
         Assert.Equal(data, ReadAll(new BrotliCompressionStream(new MemoryStream(actual.ToArray()), CompressionMode.Decompress), random));
+    }
+
+    /// <summary>
+    /// At qualities 0 and 1, small writes are gathered into pieces of 64 KiB: the stream writes what
+    /// <see cref="BrotliStream"/> writes for writes of 64 KiB, where it makes meta-blocks of each small write,
+    /// nearly three times the size for writes of 16 bytes.
+    /// </summary>
+    [Theory]
+    [InlineData(0, 16, false)]
+    [InlineData(1, 16, false)]
+    [InlineData(1, 1, true)]
+    [InlineData(1, 1000, false)]
+    [InlineData(0, 30_000, true)]
+    public async Task SmallWritesAreGatheredAtTheFastQualities(int quality, int piece, bool asynchronous)
+    {
+        byte[] data = DataKinds.Generate("text", 1_000_000);
+        var whole = new MemoryStream();
+        using (var native = new BrotliStream(whole, new BrotliCompressionOptions { Quality = quality }, leaveOpen: true))
+        {
+            for (int position = 0; position < data.Length; position += 65520)
+            {
+                native.Write(data, position, Math.Min(65520, data.Length - position));
+            }
+        }
+
+        var actual = new MemoryStream();
+        var managed = new BrotliCompressionStream(actual, quality, leaveOpen: true);
+        for (int position = 0; position < data.Length; position += piece)
+        {
+            int length = Math.Min(piece, data.Length - position);
+            if (asynchronous)
+            {
+                await managed.WriteAsync(data.AsMemory(position, length), TestContext.Current.CancellationToken);
+            }
+            else
+            {
+                managed.Write(data, position, length);
+            }
+        }
+
+        if (asynchronous)
+        {
+            await managed.DisposeAsync();
+        }
+        else
+        {
+            managed.Dispose();
+        }
+
+        Assert.Equal(whole.ToArray(), actual.ToArray());
+        Assert.Equal(data, ReadAll(new BrotliCompressionStream(new MemoryStream(actual.ToArray()), CompressionMode.Decompress), new Random(1)));
+    }
+
+    /// <summary>A flush writes what was gathered: everything written before it decodes from what it wrote.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void A_flush_writes_what_was_gathered(int quality)
+    {
+        byte[] data = DataKinds.Generate("text", 5000);
+        var compressed = new MemoryStream();
+        using var managed = new BrotliCompressionStream(compressed, quality, leaveOpen: true);
+        managed.Write(data, 0, 100);
+        managed.Write(data, 100, 4900);
+        managed.Flush();
+        var decoded = new MemoryStream();
+        using (var reader = new BrotliStream(new MemoryStream(compressed.ToArray()), CompressionMode.Decompress))
+        {
+            byte[] buffer = new byte[8192];
+            int read;
+            while (decoded.Length < data.Length && (read = reader.Read(buffer)) > 0)
+            {
+                decoded.Write(buffer, 0, read);
+            }
+        }
+
+        Assert.Equal(data, decoded.ToArray());
     }
 
     [Fact]

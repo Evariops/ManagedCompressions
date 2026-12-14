@@ -300,6 +300,8 @@ public sealed class StreamMisuseTests
         byte[] noise = new byte[3_000_000];
         new Random(78).NextBytes(noise);
         ManagedCompressions.Tests.DisposalDuringACall.Write(s => new BrotliCompressionStream(s, CompressionLevel.Fastest), "_encoder", noise, Decompress);
+        ManagedCompressions.Tests.DisposalDuringACall.Flush(s => new BrotliCompressionStream(s, CompressionLevel.Fastest), "_encoder", noise, Decompress);
+        ManagedCompressions.Tests.DisposalDuringACall.Flush(s => new BrotliCompressionStream(s, CompressionLevel.Fastest, leaveOpen: true), "_encoder", noise, Decompress);
     }
 
     private static byte[] Decompress(byte[] stream)
