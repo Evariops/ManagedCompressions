@@ -69,7 +69,7 @@ public sealed unsafe partial class BrotliCompressor
         ArgumentOutOfRangeException.ThrowIfGreaterThan(windowLog, MaxWindowLog);
         if (mode is not (BrotliMode.Generic or BrotliMode.Text or BrotliMode.Font))
         {
-            throw new ArgumentOutOfRangeException(nameof(mode), mode, "not a Brotli mode");
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a BrotliMode.");
         }
 
         Quality = quality;
@@ -97,7 +97,7 @@ public sealed unsafe partial class BrotliCompressor
         long length = BitStream.MaxCompressedSize(sourceLength);
         if (length > Array.MaxLength)
         {
-            throw new ArgumentOutOfRangeException(nameof(sourceLength), sourceLength, "the bound exceeds the largest array");
+            throw new ArgumentOutOfRangeException(nameof(sourceLength), sourceLength, "The bound exceeds the largest array.");
         }
 
         return (int)length;

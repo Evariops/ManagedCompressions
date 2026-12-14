@@ -244,7 +244,7 @@ internal sealed unsafe partial class EncoderState
         if (_isLastBlockEmitted)
         {
             // brotli returns false; BrotliStreamEncoder never asks once the last block is out.
-            throw new UnreachableException("a block after the last");
+            throw new UnreachableException("A block after the last.");
         }
 
         if (isLast)
