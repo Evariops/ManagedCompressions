@@ -152,7 +152,10 @@ jobs:
   # sets turned off, down to the scalar code that runs where no vector instruction does. Each path the
   # library has runs on some machine; the test job above covers whatever its runner has. The knobs are
   # .NET 10's names: DOTNET_EnableAVX512F no longer does anything, and InstructionSetTests fails a leg
-  # whose knob did not take.
+  # whose knob did not take. With 256-bit vectors preferred, AVX-512 is there but Vector512 is not
+  # accelerated, as .NET leaves it on some processors: a path that took 512-bit vectors on
+  # Avx512*.IsSupported alone would take them where the runtime does not want them. That leg means
+  # something only on a runner that has AVX-512, which InstructionSetTests writes to the log.
   instruction-sets:
     name: Test (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
@@ -166,16 +169,19 @@ jobs:
             knob: ''
           - name: arm64, no intrinsics
             runner: ubuntu-24.04-arm
-            knob: DOTNET_EnableHWIntrinsic
+            knob: DOTNET_EnableHWIntrinsic=0
           - name: x64, no AVX-512
             runner: ubuntu-24.04
-            knob: DOTNET_EnableAVX512
+            knob: DOTNET_EnableAVX512=0
           - name: x64, no AVX2
             runner: ubuntu-24.04
-            knob: DOTNET_EnableAVX2
+            knob: DOTNET_EnableAVX2=0
           - name: x64, no intrinsics
             runner: ubuntu-24.04
-            knob: DOTNET_EnableHWIntrinsic
+            knob: DOTNET_EnableHWIntrinsic=0
+          - name: x64, 256-bit vectors
+            runner: ubuntu-24.04
+            knob: DOTNET_PreferredVectorBitWidth=256
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,7 +207,7 @@ jobs:
           KNOB: ${{ matrix.knob }}
         run: |
           if [ -n "$KNOB" ]; then
-            export "$KNOB=0"
+            export "$KNOB"
           fi
           dotnet test --solution ManagedCompressions.slnx --no-build -c Release
 

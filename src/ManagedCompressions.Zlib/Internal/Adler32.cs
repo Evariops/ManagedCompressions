@@ -32,6 +32,12 @@ internal static class Adler32
     /// <summary>The checksum of no data: <c>s1 = 1</c>, <c>s2 = 0</c>.</summary>
     public const uint Initial = 1;
 
+    /// <summary>
+    /// Whether the checksum goes 512 bits at a time: where the runtime has them accelerated, not on the
+    /// processors it keeps at 256 bits, which slow down for them, though they support them.
+    /// </summary>
+    internal static bool Takes512Bits => Vector512.IsHardwareAccelerated && Avx512BW.IsSupported;
+
     /// <summary>Returns the checksum <paramref name="adler"/> continued over <paramref name="data"/>.</summary>
     public static uint Update(uint adler, ReadOnlySpan<byte> data)
     {
@@ -39,9 +45,7 @@ internal static class Adler32
         uint s2 = adler >> 16;
         if (data.Length >= 64)
         {
-            // 512 bits where the runtime has them accelerated: not on the processors it keeps at 256 bits,
-            // which slow down for them, though they support them.
-            if (Vector512.IsHardwareAccelerated && Avx512BW.IsSupported)
+            if (Takes512Bits)
             {
                 data = data[Blocks512(ref s1, ref s2, data)..];
             }

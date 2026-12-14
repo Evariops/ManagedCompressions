@@ -8,6 +8,21 @@ namespace ManagedCompressions.Zlib.Tests;
 /// <summary>Adler-32 and CRC-32 against references, at every length around the vector paths' steps.</summary>
 public sealed class ChecksumTests
 {
+    /// <summary>
+    /// The checksums go 512 bits at a time only where the runtime accelerates 512-bit vectors: with
+    /// <c>DOTNET_PreferredVectorBitWidth=256</c>, as on the processors that slow down for them, AVX-512
+    /// is there and they keep to 256 bits (a CI leg).
+    /// </summary>
+    [Fact]
+    public void The_checksums_take_512_bits_only_where_the_runtime_accelerates_them()
+    {
+        if (!System.Runtime.Intrinsics.Vector512.IsHardwareAccelerated)
+        {
+            Assert.False(Adler32.Takes512Bits);
+            Assert.False(Crc32.Folds512Bits);
+        }
+    }
+
     /// <summary>The definition of RFC 1950, one byte at a time and reduced every time.</summary>
     private static uint ReferenceAdler32(uint adler, ReadOnlySpan<byte> data)
     {
