@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using ManagedCompressions.Internal;
 using Xunit;
@@ -31,6 +32,27 @@ public sealed class CodecPoolBudgetTests
 
     /// <inheritdoc cref="Key"/>
     private readonly record struct SmallKey(int Setting);
+
+    /// <inheritdoc cref="Key"/>
+    private readonly record struct EphemeralKey(int Setting);
+
+    /// <summary>
+    /// Collections of gen 0 and gen 1 release nothing, though the trimming callback, which starts in gen 0,
+    /// runs at them: only gen 2 collections count, two of them for a codec no stream took.
+    /// </summary>
+    [Fact]
+    public void Ephemeral_collections_release_nothing()
+    {
+        var codec = new Stub(1000);
+        CodecPool<EphemeralKey, Stub>.Return(new EphemeralKey(0), codec);
+        for (int i = 0; i < 4; i++)
+        {
+            GC.Collect(i % 2);
+            GC.WaitForPendingFinalizers();
+        }
+
+        Assert.Same(codec, CodecPool<EphemeralKey, Stub>.Rent(new EphemeralKey(0)));
+    }
 
     [Fact]
     public void The_settings_together_keep_no_more_than_one_setting_may()

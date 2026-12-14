@@ -275,6 +275,12 @@ internal static class CodecPool
     /// </summary>
     private sealed class Gen2Callback
     {
+        /// <summary>
+        /// The gen 2 collections counted at the last trim: the object starts in gen 0, and its finalizer
+        /// runs at the gen 0 and gen 1 collections before it gets to gen 2, which trim nothing.
+        /// </summary>
+        private int _gen2Collections = GC.CollectionCount(2);
+
         ~Gen2Callback()
         {
             if (Environment.HasShutdownStarted)
@@ -282,7 +288,13 @@ internal static class CodecPool
                 return;
             }
 
-            Trim();
+            int collections = GC.CollectionCount(2);
+            if (collections != _gen2Collections)
+            {
+                _gen2Collections = collections;
+                Trim();
+            }
+
             GC.ReRegisterForFinalize(this);
         }
     }
