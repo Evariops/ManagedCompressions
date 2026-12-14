@@ -42,11 +42,12 @@ public sealed unsafe class Lz4FrameCompressor
         ArgumentNullException.ThrowIfNull(options);
         Platform.Require();
         _options = options.Clone();
-        _dictionary = options.Dictionary.ToArray();
+        _dictionary = Lz4FrameWriter.DictionaryTail(options.Dictionary);
         _options.Dictionary = default;
     }
 
     /// <summary>The largest frame a content of <paramref name="length"/> bytes makes: <c>LZ4F_compressFrameBound</c>.</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="length"/> is negative, or its bound exceeds <see cref="long.MaxValue"/>.</exception>
     public long GetMaxCompressedLength(long length) => Lz4Frame.GetMaxCompressedLength(length, _options);
 
     /// <summary>Compresses <paramref name="source"/> into a frame at the start of <paramref name="destination"/>; the frame's length.</summary>
@@ -77,7 +78,7 @@ public sealed unsafe class Lz4FrameCompressor
             _buffer = GC.AllocateUninitializedArray<byte>(pieceBound);
         }
 
-        int written;
+        int written = -1;
         fixed (byte* src = source)
         fixed (byte* dst = destination)
         fixed (byte* buffer = _buffer)
@@ -94,10 +95,12 @@ public sealed unsafe class Lz4FrameCompressor
             finally
             {
                 // A piece that did not fit, or an exception, before the frame's end: the helper, if it
-                // started (not when the header did not fit), is done with the source before it is unpinned.
+                // started (not when the header did not fit), is done with the source before it is
+                // unpinned, and stops there rather than hash for a frame that will not end the content
+                // published whole at its start.
                 if (_parallelHash is { Active: true })
                 {
-                    _parallelHash.Complete();
+                    _parallelHash.Abandon();
                 }
             }
         }

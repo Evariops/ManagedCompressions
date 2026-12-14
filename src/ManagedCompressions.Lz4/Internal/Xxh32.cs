@@ -97,6 +97,9 @@ internal sealed class Xxh32
     /// </summary>
     public bool AtStripe => _length % StripeSize == 0;
 
+    /// <summary>The bytes appended since <see cref="Reset"/>.</summary>
+    public ulong Length => _length;
+
     /// <summary>The four accumulators, a lane each.</summary>
     public Vector128<uint> Accumulators => Vector128.Create(_acc1, _acc2, _acc3, _acc4);
 
