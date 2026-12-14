@@ -102,13 +102,13 @@ public sealed class Lz4Stream : Stream
         _stream = Open(stream, mode == CompressionMode.Compress);
         if (mode == CompressionMode.Compress)
         {
-            _pooledEncoder = EncoderKey.Of(new Lz4FrameCompressionOptions());
-            _encoder = Rent(_pooledEncoder!.Value);
+            _pooledEncoder = EncoderKey.Default;
+            _encoder = Rent(EncoderKey.Default);
         }
         else
         {
-            _pooledDecoder = DecoderKey.Of(new Lz4FrameDecompressionOptions());
-            _decoder = Rent(_pooledDecoder!.Value);
+            _pooledDecoder = DecoderKey.Default;
+            _decoder = Rent(DecoderKey.Default);
         }
 
         _leaveOpen = leaveOpen;
@@ -127,8 +127,9 @@ public sealed class Lz4Stream : Stream
     {
         int lz4Level = Level(level);
         _stream = Open(stream, compress: true);
-        _pooledEncoder = EncoderKey.Of(new Lz4FrameCompressionOptions { Level = lz4Level });
-        _encoder = Rent(_pooledEncoder!.Value);
+        EncoderKey key = EncoderKey.Default with { Level = lz4Level };
+        _pooledEncoder = key;
+        _encoder = Rent(key);
         _leaveOpen = leaveOpen;
     }
 
@@ -890,6 +891,9 @@ public sealed class Lz4Stream : Stream
         int Level, Lz4BlockSize BlockSize, bool IndependentBlocks, bool ContentChecksum, bool BlockChecksum, bool WriteContentSize, uint DictionaryId,
         bool AutoFlush, bool FavorDecompressionSpeed)
     {
+        /// <summary>The key of lz4frame's default preferences, which a stream created without options takes without an options object of its own.</summary>
+        public static readonly EncoderKey Default = Of(new Lz4FrameCompressionOptions())!.Value;
+
         public static EncoderKey? Of(Lz4FrameCompressionOptions options) => options.Dictionary.IsEmpty
             ? new EncoderKey(options.Level, options.BlockSize, options.IndependentBlocks, options.ContentChecksum, options.BlockChecksum, options.WriteContentSize,
                 options.DictionaryId, options.AutoFlush, options.FavorDecompressionSpeed)
@@ -915,6 +919,9 @@ public sealed class Lz4Stream : Stream
     /// </summary>
     private readonly record struct DecoderKey(bool VerifyBlockChecksums, bool VerifyContentChecksum, bool LegacyFrames, int Degree)
     {
+        /// <summary>The key of the default options, which a stream created without options takes without an options object of its own.</summary>
+        public static readonly DecoderKey Default = Of(new Lz4FrameDecompressionOptions())!.Value;
+
         public static DecoderKey? Of(Lz4FrameDecompressionOptions options) => options.Dictionary.IsEmpty
             ? new DecoderKey(
                 options.VerifyBlockChecksums,

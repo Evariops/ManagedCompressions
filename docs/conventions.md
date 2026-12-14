@@ -26,6 +26,27 @@ An LZ4 block is the exception to watch. It records neither its length nor an end
 `LZ4_decompress_safe` does. Store the block's length beside it and slice the source to that length, or
 write an LZ4 frame, which marks its own end.
 
+A decompressing stream reads its underlying stream to the end, so what matters is what it accepts
+after the data:
+
+| Stream | Reads | What follows |
+|:--|:--|:--|
+| `ZstdStream` | every frame, one after the other | refused, as the `zstd` program refuses it |
+| `Lz4Stream` | every frame, one after the other | refused, as the `lz4` program refuses it |
+| `XzStream` | every stream of an `.xz` file, and the padding between and after them | refused, as the `xz` program refuses it |
+| `LzmaStream` | one `.lzma` file | refused, as the `xz` program refuses it |
+| `ZlibCompressionStream`, gzip | every member, one after the other | ends the content, unless it begins another member |
+| `ZlibCompressionStream`, zlib and raw deflate | one stream | ends the content |
+| `BrotliCompressionStream` | one stream | ends the content |
+
+A stream that refuses throws `InvalidDataException`. .NET 11's `ZstandardStream` ends the content
+quietly where `ZstdStream` refuses.
+
+The last three rows end as .NET's `GZipStream`, `ZLibStream`, `DeflateStream` and `BrotliStream` end.
+These streams then move a seekable underlying stream back to just after the data, so what follows can
+be read from there. .NET 11's streams do the same; .NET 10's leave the underlying stream wherever
+their last read ended.
+
 ## Truncated and empty streams
 
 A decompressing stream (`ZstdStream`, `Lz4Stream`, `BrotliCompressionStream`, `XzStream`, `LzmaStream`,
@@ -36,6 +57,44 @@ complete one.
 
 An underlying stream with no bytes at all reads as empty, as it does with `GZipStream` and
 `BrotliStream`. The `xz`, `gzip` and `zstd` programs refuse an empty file.
+
+## A stream used the wrong way
+
+The six streams throw what .NET's streams throw, member by member, on .NET 10 and .NET 11.
+
+| Call | Throws |
+|:--|:--|
+| `Read`, `ReadByte`, `ReadAsync` on a stream that compresses | `InvalidOperationException` |
+| `Write`, `WriteByte`, `WriteAsync` on a stream that decompresses | `InvalidOperationException` |
+| `CopyTo`, `CopyToAsync` on a stream that compresses | `NotSupportedException` |
+| `Flush`, `FlushAsync` on a stream that decompresses | nothing |
+| a second operation while one runs, on any thread | `InvalidOperationException` |
+| any of these once the stream is disposed of | `ObjectDisposedException` |
+| `BaseStream` once the stream is disposed of | `ObjectDisposedException` |
+| `Dispose` a second time | nothing |
+
+`CanRead` and `CanWrite` are false once the stream is disposed of. .NET 10's streams return `null` from
+`BaseStream` there; .NET 11's throw.
+
+## What a stream allocates
+
+A stream that makes its own encoder or decoder takes it from a pool that all streams of the process
+share, and gives it back, reset, when it is disposed of. Its buffers come from the shared array pool.
+Once the pool holds its codec, a new stream allocates only itself, whatever the size of the content:
+
+| Stream | Bytes allocated per stream |
+|:--|--:|
+| `ZstdStream` | 144 |
+| `Lz4Stream` | 120 |
+| `XzStream` | 112 |
+| `LzmaStream` | 104 |
+| `ZlibCompressionStream` | 88 |
+| `BrotliCompressionStream` | 72 |
+
+Each library's tests hold its number. Each stream's remarks say which constructors take from the pool
+and what the pool keeps: a codec that holds more than its library's limit is left to the garbage
+collector, and the next stream allocates its own. An `XzStream` at the highest presets is one, and a
+`ZstdStream` at the highest levels.
 
 ## Maximum compressed length: `int` or `long`
 

@@ -3,17 +3,10 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using ManagedCompressions.Brotli.Tests.Support;
+using ManagedCompressions.Tests;
 using Xunit;
 
 namespace ManagedCompressions.Brotli.Tests;
-
-/// <summary>
-/// The tests that measure what a stream allocates beside the pool its codecs come from, which the whole
-/// process shares: run alone, after the others, so that no other test takes a codec from it or empties
-/// it by causing gen 2 collections meanwhile.
-/// </summary>
-[CollectionDefinition(nameof(PoolCollection), DisableParallelization = true)]
-public sealed class PoolCollection;
 
 /// <summary>
 /// A ratchet: a new <see cref="BrotliCompressionStream"/> allocates nothing but itself once the pool holds
@@ -60,7 +53,7 @@ public sealed class StreamAllocationTests
         Compress();
         Compress();
         Assert.Equal(data, NativeBrotli.Decompress(compressed.ToArray(), size + 1).Output);
-        long perStream = LeastPerStream(Compress, quality >= 10 ? 2 : 10);
+        long perStream = StreamAllocations.LeastPerStream(Compress, quality >= 10 ? 2 : 10);
         Assert.True(perStream <= MaxBytesPerStream, $"{kind} q{quality}: {perStream} bytes allocated per stream");
     }
 
@@ -89,29 +82,7 @@ public sealed class StreamAllocationTests
         Decompress();
         Assert.Equal(size, total);
         Assert.True(data.AsSpan().SequenceEqual(output.AsSpan(0, size)));
-        long perStream = LeastPerStream(Decompress, 20);
+        long perStream = StreamAllocations.LeastPerStream(Decompress, 20);
         Assert.True(perStream <= MaxBytesPerStream, $"{kind} q{quality}: {perStream} bytes allocated per stream");
-    }
-
-    /// <summary>
-    /// The least, over several rounds, of what <paramref name="stream"/> allocates per call: an allocation
-    /// of the stream's shows in every round, while the runtime's own (tiering, the test framework on a
-    /// shared thread) come and go.
-    /// </summary>
-    private static long LeastPerStream(Action stream, int streams)
-    {
-        long perStream = long.MaxValue;
-        for (int round = 0; round < 5; round++)
-        {
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < streams; i++)
-            {
-                stream();
-            }
-
-            perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / streams);
-        }
-
-        return perStream;
     }
 }
