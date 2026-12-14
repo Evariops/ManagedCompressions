@@ -188,7 +188,8 @@ A `ZstdStream` created without an encoder or a decoder of yours takes one from a
 keeps, by its settings, and puts it back when disposed of: a stream per request or per file reuses the
 tables and buffers of the streams before it instead of allocating some megabytes of its own. The pool
 keeps a few codecs per setting (a `ZstdDictionary` among them, but not a dictionary's bytes), none
-holding more than 16 MiB, and releases those left unused between two gen 2 collections.
+holding more than 16 MiB and no more of all settings together than of one, the oldest released first,
+and releases those left unused between two gen 2 collections.
 
 ### Dictionaries
 

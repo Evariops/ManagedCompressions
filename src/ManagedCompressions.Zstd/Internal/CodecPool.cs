@@ -12,8 +12,12 @@ namespace ManagedCompressions.Zstd.Internal;
 /// what it reads); one that holds more than <see cref="MaxRetainedBytes"/> is left to the collector.
 /// </summary>
 /// <remarks>
-/// Each setting keeps up to <see cref="PerSetting"/> codecs. A codec not taken again between two gen 2
-/// collections is released at the second: an application that stops streaming gets its memory back.
+/// Each setting keeps up to <see cref="PerSetting"/> codecs, and all the settings together, encoders
+/// and decoders, no more than <see cref="Budget"/>, what one setting may hold: past it, a codec returned
+/// takes the place of those returned longest ago, whatever their settings, so that an application that
+/// varies its levels or prepares dictionaries as it goes does not keep a full setting's worth of each. A
+/// codec not taken again between two gen 2 collections is released at the second: an application that
+/// stops streaming gets its memory back.
 /// </remarks>
 internal static class CodecPool
 {
@@ -21,6 +25,10 @@ internal static class CodecPool
     public const long MaxRetainedBytes = 16L << 20;
 
     private static readonly int PerSetting = Math.Clamp(Environment.ProcessorCount, 2, 16);
+
+    /// <summary>The most the codecs kept hold together, of all settings: what one setting may hold.</summary>
+    internal static readonly long Budget = PerSetting * MaxRetainedBytes;
+
     private static readonly Lock Gate = new();
     private static readonly Dictionary<EncoderKey, List<Entry<ZstdEncoder>>> Encoders = [];
     private static readonly Dictionary<DecoderKey, List<Entry<ZstdDecoder>>> Decoders = [];
@@ -28,6 +36,24 @@ internal static class CodecPool
     /// <summary>The gen 2 collections seen, counted by the trimming callback.</summary>
     private static int s_epoch;
     private static bool s_trimming;
+
+    /// <summary>What the codecs kept hold, as each held it when returned.</summary>
+    private static long s_keptBytes;
+
+    /// <summary>The codecs returned so far: the order in which they were kept.</summary>
+    private static long s_returned;
+
+    /// <summary>For the tests: what the codecs kept hold together.</summary>
+    internal static long KeptBytes
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return s_keptBytes;
+            }
+        }
+    }
 
     /// <summary>
     /// The settings of an encoder: what <see cref="ZstdCompressionOptions"/> holds, a prepared dictionary
@@ -57,7 +83,7 @@ internal static class CodecPool
             options.Dictionary.IsEmpty ? new(options.MaxWindowLog, options.PreparedDictionary) : null;
     }
 
-    private readonly record struct Entry<T>(T Codec, int Epoch);
+    private readonly record struct Entry<T>(T Codec, int Epoch, long Bytes, long Order);
 
     /// <summary>An encoder of these settings: a kept one, or a new one, of <paramref name="options"/> when given.</summary>
     public static ZstdEncoder RentEncoder(EncoderKey key, ZstdCompressionOptions? options)
@@ -66,9 +92,10 @@ internal static class CodecPool
         {
             if (Encoders.TryGetValue(key, out List<Entry<ZstdEncoder>>? kept) && kept.Count > 0)
             {
-                ZstdEncoder encoder = kept[^1].Codec;
+                Entry<ZstdEncoder> entry = kept[^1];
                 kept.RemoveAt(kept.Count - 1);
-                return encoder;
+                s_keptBytes -= entry.Bytes;
+                return entry.Codec;
             }
         }
 
@@ -84,6 +111,7 @@ internal static class CodecPool
         }
 
         encoder.Reset();
+        long bytes = encoder.RetainedBytes;
         lock (Gate)
         {
             if (!Encoders.TryGetValue(key, out List<Entry<ZstdEncoder>>? kept))
@@ -91,7 +119,7 @@ internal static class CodecPool
                 Encoders[key] = kept = [];
             }
 
-            Keep(kept, encoder);
+            Keep(kept, encoder, bytes);
         }
     }
 
@@ -102,9 +130,10 @@ internal static class CodecPool
         {
             if (Decoders.TryGetValue(key, out List<Entry<ZstdDecoder>>? kept) && kept.Count > 0)
             {
-                ZstdDecoder decoder = kept[^1].Codec;
+                Entry<ZstdDecoder> entry = kept[^1];
                 kept.RemoveAt(kept.Count - 1);
-                return decoder;
+                s_keptBytes -= entry.Bytes;
+                return entry.Codec;
             }
         }
 
@@ -120,6 +149,7 @@ internal static class CodecPool
         }
 
         decoder.Reset();
+        long bytes = decoder.RetainedBytes;
         lock (Gate)
         {
             if (!Decoders.TryGetValue(key, out List<Entry<ZstdDecoder>>? kept))
@@ -127,16 +157,21 @@ internal static class CodecPool
                 Decoders[key] = kept = [];
             }
 
-            Keep(kept, decoder);
+            Keep(kept, decoder, bytes);
         }
     }
 
     /// <summary>Called under the lock.</summary>
-    private static void Keep<T>(List<Entry<T>> kept, T codec)
+    private static void Keep<T>(List<Entry<T>> kept, T codec, long bytes)
     {
         if (kept.Count < PerSetting)
         {
-            kept.Add(new Entry<T>(codec, s_epoch));
+            while (s_keptBytes + bytes > Budget && DropOldest())
+            {
+            }
+
+            kept.Add(new Entry<T>(codec, s_epoch, bytes, s_returned++));
+            s_keptBytes += bytes;
         }
 
         if (!s_trimming)
@@ -144,6 +179,61 @@ internal static class CodecPool
             s_trimming = true;
             _ = new Gen2Callback();
         }
+    }
+
+    /// <summary>
+    /// Called under the lock: the codec returned longest ago, encoder or decoder of any setting, let go
+    /// of; false when none is kept. The oldest of each setting is at the bottom of its list, which is
+    /// taken from the top. Its setting, left empty, stays until the next trim, as after a rent.
+    /// </summary>
+    private static bool DropOldest()
+    {
+        List<Entry<ZstdEncoder>>? encoders = Oldest(Encoders.Values);
+        List<Entry<ZstdDecoder>>? decoders = Oldest(Decoders.Values);
+        if (encoders is not null && (decoders is null || encoders[0].Order < decoders[0].Order))
+        {
+            s_keptBytes -= encoders[0].Bytes;
+            encoders.RemoveAt(0);
+            return true;
+        }
+
+        if (decoders is not null)
+        {
+            s_keptBytes -= decoders[0].Bytes;
+            decoders.RemoveAt(0);
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>The list whose bottom codec was returned longest ago; null when all are empty.</summary>
+    private static List<Entry<T>>? Oldest<T>(IEnumerable<List<Entry<T>>> lists)
+    {
+        List<Entry<T>>? oldest = null;
+        foreach (List<Entry<T>> kept in lists)
+        {
+            if (kept.Count > 0 && (oldest is null || kept[0].Order < oldest[0].Order))
+            {
+                oldest = kept;
+            }
+        }
+
+        return oldest;
+    }
+
+    /// <summary>Called under the lock: the entries kept since before <see cref="s_epoch"/>, let go of.</summary>
+    private static void DropStale<T>(List<Entry<T>> kept)
+    {
+        foreach (Entry<T> entry in kept)
+        {
+            if (entry.Epoch < s_epoch)
+            {
+                s_keptBytes -= entry.Bytes;
+            }
+        }
+
+        kept.RemoveAll(entry => entry.Epoch < s_epoch);
     }
 
     /// <summary>
@@ -159,7 +249,7 @@ internal static class CodecPool
             // Removing an entry does not invalidate the enumeration of a dictionary.
             foreach ((EncoderKey key, List<Entry<ZstdEncoder>> kept) in Encoders)
             {
-                kept.RemoveAll(entry => entry.Epoch < s_epoch);
+                DropStale(kept);
                 if (kept.Count == 0)
                 {
                     Encoders.Remove(key);
@@ -168,7 +258,7 @@ internal static class CodecPool
 
             foreach ((DecoderKey key, List<Entry<ZstdDecoder>> kept) in Decoders)
             {
-                kept.RemoveAll(entry => entry.Epoch < s_epoch);
+                DropStale(kept);
                 if (kept.Count == 0)
                 {
                     Decoders.Remove(key);
