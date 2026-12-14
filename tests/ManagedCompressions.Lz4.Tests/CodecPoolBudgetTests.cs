@@ -38,20 +38,32 @@ public sealed class CodecPoolBudgetTests
 
     /// <summary>
     /// Collections of gen 0 and gen 1 release nothing, though the trimming callback, which starts in gen 0,
-    /// runs at them: only gen 2 collections count, two of them for a codec no stream took.
+    /// runs at them: only gen 2 collections count, two of them for a codec no stream took. The tests of
+    /// the assembly run in parallel, and some collect gen 2: an attempt that one ran into is made again.
     /// </summary>
     [Fact]
     public void Ephemeral_collections_release_nothing()
     {
-        var codec = new Stub(1000);
-        CodecPool<EphemeralKey, Stub>.Return(new EphemeralKey(0), codec);
-        for (int i = 0; i < 4; i++)
+        for (int attempt = 0; attempt < 20; attempt++)
         {
-            GC.Collect(i % 2);
-            GC.WaitForPendingFinalizers();
+            var codec = new Stub(1000);
+            int gen2 = GC.CollectionCount(2);
+            CodecPool<EphemeralKey, Stub>.Return(new EphemeralKey(0), codec);
+            for (int i = 0; i < 4; i++)
+            {
+                GC.Collect(i % 2);
+                GC.WaitForPendingFinalizers();
+            }
+
+            Stub? rented = CodecPool<EphemeralKey, Stub>.Rent(new EphemeralKey(0));
+            if (GC.CollectionCount(2) == gen2)
+            {
+                Assert.Same(codec, rented);
+                return;
+            }
         }
 
-        Assert.Same(codec, CodecPool<EphemeralKey, Stub>.Rent(new EphemeralKey(0)));
+        Assert.Skip("A gen 2 collection of another test ran into each of 20 attempts.");
     }
 
     [Fact]

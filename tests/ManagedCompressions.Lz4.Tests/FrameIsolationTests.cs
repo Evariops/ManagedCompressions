@@ -471,14 +471,16 @@ public sealed class FrameIsolationTests
     /// A frame that does not fit, with the content checksum on another thread: the call returns false
     /// without the whole content hashed for a checksum it will not write, what the helper hashed while
     /// the blocks that fit compressed only, and the next frame is written whole, the same as on one
-    /// thread. Blocks of 64 KiB, which fail within microseconds, where the helper hashes 10 MB a
-    /// millisecond.
+    /// thread. Blocks of 64 KiB of noise, which lz4 stores: a room of 200,000 bytes fails at the fourth
+    /// block, within microseconds, where compressible content would compress megabytes first, while
+    /// the helper hashes on at a speed that depends on the machine.
     /// </summary>
     [Fact]
     public void A_frame_that_does_not_fit_stops_the_parallel_checksum()
     {
         var random = new Random(39_300);
-        byte[] data = Content(random, 64 << 20);
+        byte[] data = new byte[64 << 20];
+        random.NextBytes(data);
         var serial = new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max64KB, ContentChecksum = true, MaxDegreeOfParallelism = 1 };
         var options = new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max64KB, ContentChecksum = true, MaxDegreeOfParallelism = 4 };
         byte[] expected = Compress(new Lz4FrameCompressor(serial), data);
