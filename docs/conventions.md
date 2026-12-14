@@ -76,6 +76,24 @@ The six streams throw what .NET's streams throw, member by member, on .NET 10 an
 `CanRead` and `CanWrite` are false once the stream is disposed of. .NET 10's streams return `null` from
 `BaseStream` there; .NET 11's throw.
 
+## Reading live
+
+A stream that decompresses gives what the writer flushed as soon as the bytes of that flush have come,
+without asking the underlying stream for more, as zlib, liblz4, libzstd, brotli and liblzma give it. A
+request and its reply can then go through compressed streams over a connection.
+
+| Stream | Reading on several threads |
+|:--|:--|
+| `ZlibCompressionStream`, `BrotliCompressionStream`, `ZstdStream` | not offered: they read live |
+| `Lz4Stream` | live: the blocks decode on the reading thread, only the content checksum of a read of 4 MiB and more goes to the pool |
+| `XzStream` | live, but for the blocks that declare their sizes |
+
+That is the one exception: `XzStream` on several threads (`XzDecompressionOptions.MaxDegreeOfParallelism`
+above 1) sends a block that declares its sizes, those of a `BlockSize` or of `xz -T`, to the thread pool
+and reads on before it gives the block's content. Over a connection, that read waits for the writer's
+next bytes, as liblzma's `lzma_stream_decoder_mt` does under the usual loop. Read such a connection on one
+thread. `LzmaStream` has nothing to read live: the `.lzma` format has no flush.
+
 ## When the underlying stream throws
 
 A compressing stream lets the exception of its underlying stream through, from `Write`, `Flush` or

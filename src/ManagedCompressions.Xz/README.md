@@ -148,6 +148,10 @@ the next ones arrive, as liblzma's `lzma_stream_decoder_mt` does; the content co
 and a block without sizes decodes on the calling thread. The blocks in flight hold at most
 `MaxParallelMemory` (512 MiB by default) of compressed bytes and content; a larger block decodes on the
 calling thread. The verdicts are those of one thread: a block that fails is decoded again there.
+`XzStream` reads on before it gives the content of a block sent to the pool, so on several threads such
+a block is not read live: over a connection, it waits for the writer's next bytes, as
+`lzma_stream_decoder_mt` does under the usual loop. Read a connection whose writer has a `BlockSize` on
+one thread (`docs/conventions.md`, "Reading live").
 
 ### `.lzma` files
 

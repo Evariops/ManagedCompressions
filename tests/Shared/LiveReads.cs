@@ -24,8 +24,10 @@ internal static class LiveReads
     /// <param name="openWriter">A compressing stream over the underlying stream, which it leaves open.</param>
     /// <param name="openReader">A decompressing stream over the live source.</param>
     /// <param name="what">The case, for the messages of the assertions.</param>
-    public static void Check(Func<Stream, Stream> openWriter, Func<Stream, Stream> openReader, string what)
+    /// <param name="sizes">The sizes of the messages, in their order; a mix from 1 byte to 1 MiB by default.</param>
+    public static void Check(Func<Stream, Stream> openWriter, Func<Stream, Stream> openReader, string what, int[]? sizes = null)
     {
+        sizes ??= Sizes;
         foreach (bool text in new[] { true, false })
         {
             var random = new Random(text ? 1 : 2);
@@ -33,9 +35,9 @@ internal static class LiveReads
             var live = new LiveSource();
             using Stream writer = openWriter(written);
             using Stream reader = openReader(live);
-            byte[] buffer = new byte[Sizes.Max()];
+            byte[] buffer = new byte[sizes.Max()];
             int sent = 0;
-            foreach (int size in Sizes)
+            foreach (int size in sizes)
             {
                 byte[] message = Message(random, size, text);
                 writer.Write(message);

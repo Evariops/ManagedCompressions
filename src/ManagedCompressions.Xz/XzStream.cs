@@ -36,7 +36,10 @@ namespace ManagedCompressions.Xz;
 /// underlying stream that holds nothing at all reads as empty, as .NET's streams and the other
 /// libraries' read it, where the <c>xz</c> program refuses it. With a
 /// <see cref="XzDecompressionOptions.MaxDegreeOfParallelism"/> above 1, the blocks of <c>xz -T</c>
-/// decode on the thread pool while the next ones are read (<see cref="XzDecoder"/>).
+/// decode on the thread pool while the next ones are read (<see cref="XzDecoder"/>). Such a block is
+/// not read live: the stream reads on before it gives the block's content, which over a connection
+/// waits for the writer's next bytes, as liblzma's <c>lzma_stream_decoder_mt</c> does. Read a
+/// connection whose writer has a <see cref="XzCompressionOptions.BlockSize"/> on one thread.
 /// </para>
 /// <para>
 /// A stream created without an encoder or a decoder of the caller's, nor compression options, takes one
