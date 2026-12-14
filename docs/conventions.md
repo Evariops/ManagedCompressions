@@ -89,9 +89,10 @@ request and its reply can then go through compressed streams over a connection.
 | `XzStream` | live, but for the blocks that declare their sizes |
 
 That is the one exception: `XzStream` on several threads (`XzDecompressionOptions.MaxDegreeOfParallelism`
-above 1) sends a block that declares its sizes, those of a `BlockSize` or of `xz -T`, to the thread pool
-and reads on before it gives the block's content. Over a connection, that read waits for the writer's
-next bytes, as liblzma's `lzma_stream_decoder_mt` does under the usual loop. Read such a connection on one
+above 1) sends a block that declares its sizes, those of a `BlockSize` or of `xz -T`, to the thread pool.
+It gives the block's content at once if the block is decoded by the time it looks, and otherwise reads on
+first. Over a connection, that read waits for the writer's next bytes, as liblzma's `lzma_stream_decoder_mt`
+does under the usual loop; which of the two happens depends on the threads. Read such a connection on one
 thread. `LzmaStream` has nothing to read live: the `.lzma` format has no flush.
 
 ## When the underlying stream throws

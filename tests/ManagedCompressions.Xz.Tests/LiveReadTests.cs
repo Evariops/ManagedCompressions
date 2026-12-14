@@ -28,14 +28,16 @@ public sealed class LiveReadTests
 
     /// <summary>
     /// The exception, pinned: in blocks that declare their sizes, a reader on several threads sends a
-    /// flushed block to the thread pool and asks the underlying stream for more before it gives the
-    /// block's content, which on a live connection waits for the writer; on one thread, it gives the
-    /// content as soon as the block's own bytes have come.
+    /// flushed block to the thread pool, and gives its content at once only if the block is decoded by
+    /// the time the reader looks; otherwise it asks the underlying stream for more first, which on a
+    /// live connection waits for the writer. Which of the two happens depends on the threads, so on
+    /// several threads only the content is checked, and that no read takes more than the stream holds.
+    /// On one thread, the content comes as soon as the block's own bytes have.
     /// </summary>
     [Theory]
     [InlineData(1)]
     [InlineData(4)]
-    public void A_flushed_block_reads_on_several_threads_once_the_reader_has_asked_for_more(int readerThreads)
+    public void A_flushed_block_reads_live_on_one_thread_and_maybe_not_on_several(int readerThreads)
     {
         var random = new Random(3);
         int[] sizes = [1000, 5000, 300];
@@ -69,9 +71,9 @@ public sealed class LiveReadTests
             {
                 Assert.Equal(i + 1, source.Taken);
             }
-            else if (i == 0)
+            else
             {
-                Assert.True(source.Taken > 1, $"the first message read on {readerThreads} threads with {source.Taken} piece taken");
+                Assert.InRange(source.Taken, i + 1, pieces.Count);
             }
         }
 
