@@ -90,6 +90,9 @@ public sealed unsafe class BrotliStreamEncoder : IPooledCodec
     /// <summary>What the input is.</summary>
     public BrotliMode Mode { get; }
 
+    /// <summary>Whether a flush has output not written yet: until it is, the encoder refuses more input, as brotli does.</summary>
+    internal bool FlushInProgress => _initialized && _streamState == StreamState.FlushRequested;
+
     /// <summary>Whether the stream is ended: a call with <c>isFinalBlock</c> has written all of it.</summary>
     public bool IsFinished => _initialized && _streamState == StreamState.Finished && _availableOut == 0;
 

@@ -34,7 +34,8 @@ namespace ManagedCompressions.Lz4;
 /// settings from a pool the library keeps, and puts it back once disposed of cleanly, as a new one: a
 /// stream per request or per file reuses the buffers of the streams before it rather than allocate its
 /// own, a block and 128 KiB for an encoder. A reused codec writes and reads the same bytes as a new one.
-/// The pool keeps a few codecs per setting, none holding more than 16 MiB, and lets go of those no stream
+/// The pool keeps a few codecs per setting, none holding more than 16 MiB and no more of all settings
+/// together than of one, those returned longest ago let go of first, and lets go of those no stream
 /// took between two gen 2 collections.
 /// </para>
 /// <para>

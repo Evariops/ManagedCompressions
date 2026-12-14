@@ -31,6 +31,12 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 {
     private const int CompactThreshold = 1 << 16;
 
+    /// <summary>
+    /// The most of the source taken at a time, when the decoder needs input: a call whose destination
+    /// fills copies that much at most of a source it hands back, however long the source.
+    /// </summary>
+    private const int SourcePiece = 1 << 16;
+
     private readonly BrotliDecompressor _decoder = new();
     private byte[] _input = [];
     private long _inputLength;
@@ -52,6 +58,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 
     /// <summary>The input the decoder keeps between calls, for the tests.</summary>
     internal long BufferedInput => _inputLength;
+
+    /// <summary>For the tests: the bytes of source copied into the input buffer since the decoder was made.</summary>
+    internal long CopiedInput { get; private set; }
 
     /// <summary>The bytes the decoder holds: its tables, and the buffers it rented.</summary>
     internal long RetainedBytes => (long)_input.Length + _history.Length + _decoder.RetainedBytes;
@@ -130,13 +139,10 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
             return OperationStatus.InvalidData;
         }
 
+        // The source is taken a piece at a time, as the decoder needs it: content decoded and not written
+        // yet goes out first, so a caller that hands the whole rest of its source with each destination
+        // has it copied once, not at each call.
         int appended = 0;
-        if (!_finished)
-        {
-            Append(source);
-            appended = source.Length;
-        }
-
         OperationStatus status;
         while (true)
         {
@@ -190,6 +196,14 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
                 _failed = true;
                 status = OperationStatus.InvalidData;
                 break;
+            }
+
+            if (appended < source.Length)
+            {
+                int piece = Math.Min(SourcePiece, source.Length - appended);
+                Append(source.Slice(appended, piece));
+                appended += piece;
+                continue;
             }
 
             // The content this step decoded, before asking for more input.
@@ -246,6 +260,7 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 
         source.CopyTo(_input.AsSpan((int)_inputLength));
         _inputLength = needed;
+        CopiedInput += source.Length;
     }
 
     /// <summary>The input the state no longer reads dropped, once it is enough to be worth a copy.</summary>

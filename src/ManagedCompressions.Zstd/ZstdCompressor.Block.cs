@@ -95,9 +95,16 @@ public sealed unsafe partial class ZstdCompressor
     /// <param name="stream">
     /// Whether the frame is streamed, its size unknown and <paramref name="source"/> its first chunk:
     /// the indices then restart only when the last frame ended past the limit, as libzstd's
-    /// <c>ZSTD_indexTooCloseToMax</c> decides, and the stream keeps <see cref="_nextIndex"/> at the
-    /// window's end as its chunks arrive.
+    /// <c>ZSTD_indexTooCloseToMax</c> decides, or when the dictionary loaded would take them past it;
+    /// and the stream keeps <see cref="_nextIndex"/> at the window's end as its chunks arrive.
     /// </param>
+    /// <remarks>
+    /// A dictionary loaded from a high index would end past the limit: past 4 GiB for one larger than
+    /// libzstd's <c>ZSTD_CHUNKSIZE_MAX</c>, which wrapped its end and read its tables' positions outside
+    /// it, and else past the overflow correction, which dropped it once it came. libzstd restarts for the
+    /// first (<c>ZSTD_dictTooBig</c>) and drops the dictionary in the second
+    /// (<c>ZSTD_overflowCorrectIfNeeded</c>); a frame started low writes what a new encoder writes in both.
+    /// </remarks>
     private void BeginFrame(
         CompressionParameters parameters, byte* source, int sourceSize, bool longDistance, uint minimumStart = WindowStartIndex, ulong loadedIndices = 0, bool stream = false)
     {
@@ -107,7 +114,7 @@ public sealed unsafe partial class ZstdCompressor
         // reach a block's indices further than its size.
         uint shift = parameters.Strategy == Strategy.BinaryTreeUltra2 ? (uint)FrameFormat.MaxBlockSize : 0;
         bool restart = stream
-            ? Math.Max(_nextIndex, minimumStart) > IndexLimit
+            ? (ulong)Math.Max(_nextIndex, minimumStart) + loadedIndices > IndexLimit
             : (ulong)Math.Max(_nextIndex, minimumStart) + loadedIndices + (ulong)sourceSize + shift > IndexLimit;
         bool rows = parameters.UsesRowMatchFinder;
         int hashSize = 1 << parameters.HashLog;

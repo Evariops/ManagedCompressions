@@ -502,4 +502,84 @@ public sealed class Lz4FrameEncoderTests
             Assert.True(expected.AsSpan().SequenceEqual(actual), $"round {round}: {length} bytes, {actual.Length} against lz4's {expected.Length}");
         }
     }
+
+    /// <summary>
+    /// The bounds near the top of the range: at least the length wherever there is one, and refused
+    /// where it would exceed <see cref="long.MaxValue"/>, rather than wrap around to a negative length.
+    /// </summary>
+    [Theory]
+    [InlineData(Lz4BlockSize.Max64KB, false, false)]
+    [InlineData(Lz4BlockSize.Max4MB, true, true)]
+    public void The_bounds_at_the_top_of_the_range_are_lengths_or_refusals(Lz4BlockSize blockSize, bool checksums, bool autoFlush)
+    {
+        var options = new Lz4FrameCompressionOptions { BlockSize = blockSize, BlockChecksum = checksums, ContentChecksum = checksums, AutoFlush = autoFlush };
+        var encoder = new Lz4FrameEncoder(options);
+        foreach (long length in (long[])[0, 1L << 40, 1L << 62, long.MaxValue / 2])
+        {
+            Assert.True(Lz4Frame.GetMaxCompressedLength(length, options) > length, $"frame of {length}");
+            Assert.True(encoder.GetMaxCompressedLength(length) > length, $"encoder call of {length}");
+        }
+
+        foreach (long length in (long[])[long.MaxValue - 1000, long.MaxValue])
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => Lz4Frame.GetMaxCompressedLength(length, options));
+            Assert.Throws<ArgumentOutOfRangeException>(() => encoder.GetMaxCompressedLength(length));
+        }
+    }
+
+    /// <summary>
+    /// A dictionary larger than 64 KiB writes the frames its last 64 KiB write, as liblz4 loads only
+    /// those, and an encoder or a compressor keeps only those: one made with a dictionary of 4 MiB
+    /// allocates far less.
+    /// </summary>
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(9, true)]
+    [InlineData(9, false)]
+    public void Only_the_last_64_KiB_of_a_dictionary_are_kept(int level, bool independent)
+    {
+        var random = new Random(level * 2 + (independent ? 1 : 0));
+        byte[] dictionary = Record(random, 4 << 20);
+        byte[] data = Record(random, 300_000);
+        Lz4FrameCompressionOptions Options(ReadOnlyMemory<byte> d) => new() { Level = level, IndependentBlocks = independent, Dictionary = d, BlockSize = Lz4BlockSize.Max64KB };
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var encoder = new Lz4FrameEncoder(Options(dictionary));
+        var compressor = new Lz4FrameCompressor(Options(dictionary));
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.True(allocated < 1 << 20, $"{allocated} bytes allocated for an encoder and a compressor");
+
+        ReadOnlyMemory<byte> tail = dictionary.AsMemory(dictionary.Length - (64 << 10));
+        byte[] expected = Encode(new Lz4FrameEncoder(Options(tail)), data, [(FrameStep.Update, data.Length)], false, 1 << 23);
+        Assert.True(expected.AsSpan().SequenceEqual(Encode(encoder, data, [(FrameStep.Update, data.Length)], false, 1 << 23)), "the encoder's frame");
+        byte[] frame = new byte[compressor.GetMaxCompressedLength(data.Length)];
+        int written = compressor.Compress(data, frame);
+        byte[] fromTail = new byte[frame.Length];
+        int tailWritten = new Lz4FrameCompressor(Options(tail)).Compress(data, fromTail);
+        Assert.True(fromTail.AsSpan(0, tailWritten).SequenceEqual(frame.AsSpan(0, written)), "the compressor's frame");
+    }
+
+    /// <summary>
+    /// A frame ended into a destination too small, its end handed out by <see cref="Lz4FrameEncoder.Flush"/>,
+    /// then a final call without content: an empty frame, as a new encoder writes. The encoder took the
+    /// call for the one that collects the end it had already handed out, and wrote nothing.
+    /// </summary>
+    [Fact]
+    public void An_empty_frame_after_an_end_that_flush_handed_out_is_written()
+    {
+        byte[] data = new byte[100_000];
+        new Random(1).NextBytes(data);
+        var encoder = new Lz4FrameEncoder();
+        Assert.Equal(OperationStatus.DestinationTooSmall, encoder.Compress(data, new byte[1024], out _, out _, isFinalBlock: true));
+        byte[] room = new byte[1 << 20];
+        while (encoder.Flush(room, out _) != OperationStatus.Done)
+        {
+        }
+
+        Assert.Equal(OperationStatus.Done, encoder.Compress([], room, out _, out int written, isFinalBlock: true));
+        Assert.Equal(OperationStatus.Done, new Lz4FrameEncoder().Compress([], room.AsSpan(written), out _, out int expected, isFinalBlock: true));
+        Assert.Equal(expected, written);
+        Assert.True(room.AsSpan(0, written).SequenceEqual(room.AsSpan(written, expected)));
+    }
 }

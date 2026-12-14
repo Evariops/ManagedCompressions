@@ -77,11 +77,14 @@ public sealed partial class XzCompressor
     /// The largest file <see cref="Compress"/> writes for an input of <paramref name="length"/> bytes:
     /// <c>lzma_stream_buffer_bound</c>.
     /// </summary>
-    /// <exception cref="ArgumentOutOfRangeException"><paramref name="length"/> is negative.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// <paramref name="length"/> is negative, or too large for a bound, where liblzma's is 0: LZMA2's
+    /// bound past <c>COMPRESSED_SIZE_MAX</c>, or the file's past <see cref="long.MaxValue"/>.
+    /// </exception>
     public static long GetMaxCompressedLength(long length)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return XzWriter.BlockBound(length) + (2 * XzFormat.StreamHeaderSize) + IndexBound;
+        return Bounded(XzWriter.BlockBound((Int128)length) + (2 * XzFormat.StreamHeaderSize) + IndexBound, length, length);
     }
 
     /// <summary>The most a one-record index takes: stream_buffer_encoder's <c>INDEX_BOUND</c>.</summary>

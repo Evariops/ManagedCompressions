@@ -67,7 +67,12 @@ internal sealed unsafe class Lz4FrameWriter
     private Lz4HighEncoder? _cdictHigh;
     private int _cdictHighLevel = -1;
 
-    /// <summary>The dictionary and level the digested dictionary is of: the frames of both reuse it.</summary>
+    /// <summary>
+    /// The dictionary and level the digested dictionary is of: the frames of both reuse it. Told apart by
+    /// reference, as are <see cref="_tmpDictionary"/> and <see cref="_loadedDictionary"/>: each caller
+    /// passes its own copy (<see cref="DictionaryTail"/>), which nothing changes after, so that the same
+    /// array is the same content. An array a user could change must not be passed here.
+    /// </summary>
     private byte[]? _cdictSource;
     private int _cdictLevel = int.MinValue;
 
@@ -96,6 +101,13 @@ internal sealed unsafe class Lz4FrameWriter
 
     private ulong _contentSize;
     private ulong _totalIn;
+
+    /// <summary>
+    /// The part of a dictionary the frames use, its last 64 KiB, as <c>LZ4_loadDict</c> and
+    /// <c>LZ4_loadDictHC</c> load it: copied once, rather than the whole of a larger one.
+    /// </summary>
+    public static byte[] DictionaryTail(ReadOnlyMemory<byte> dictionary) =>
+        dictionary.Span[Math.Max(0, dictionary.Length - Kb64)..].ToArray();
 
     /// <summary>The largest header: magic number, FLG, BD, content size, dictionary identifier, HC.</summary>
     public const int MaxHeader = MaxHeaderSize;
@@ -599,7 +611,8 @@ internal sealed unsafe class Lz4FrameWriter
     }
 
     /// <summary><c>LZ4F_compressFrameBound</c>: the largest frame of <paramref name="srcSize"/> bytes, one-shot.</summary>
-    public static long FrameBound(long srcSize, Lz4BlockSize blockSize, bool blockChecksum, bool contentChecksum)
+    /// <remarks>In <see cref="Int128"/>: past <see cref="long.MaxValue"/>, the caller refuses the length.</remarks>
+    public static Int128 FrameBound(long srcSize, Lz4BlockSize blockSize, bool blockChecksum, bool contentChecksum)
     {
         long size = BlockSize((int)blockSize);
         long nbFullBlocks = srcSize / size;
@@ -607,8 +620,13 @@ internal sealed unsafe class Lz4FrameWriter
         long nbBlocks = nbFullBlocks + (lastBlockSize > 0 ? 1 : 0);
         long blockCrc = blockChecksum ? ChecksumSize : 0;
         long frameEnd = BlockHeaderSize + (contentChecksum ? ChecksumSize : 0);
-        return MaxHeaderSize + ((BlockHeaderSize + blockCrc) * nbBlocks) + (size * nbFullBlocks) + lastBlockSize + frameEnd;
+        return MaxHeaderSize + ((BlockHeaderSize + blockCrc) * (Int128)nbBlocks) + (size * (Int128)nbFullBlocks) + lastBlockSize + frameEnd;
     }
+
+    /// <summary><paramref name="bound"/>, or the refusal of the length <paramref name="name"/> when it exceeds <see cref="long.MaxValue"/>.</summary>
+    public static long Bounded(Int128 bound, long length, string name) => bound <= long.MaxValue
+        ? (long)bound
+        : throw new ArgumentOutOfRangeException(name, length, "The bound exceeds the largest length.");
 
     /// <summary>The memory the writer holds on to, roughly: its input buffer, its compressors' tables, its dictionary.</summary>
     public long RetainedBytes =>

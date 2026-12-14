@@ -121,6 +121,32 @@ public sealed class JobCompressionTests
     private static readonly int[] Degrees = [1, 3, 8];
 
     /// <summary>
+    /// An overlap of 2 GiB (window 31 at overlapLog 9, a content over 1 GiB): libzstd's
+    /// <c>ZSTDMT_computeOverlapSize</c> gives <c>(size_t)1 &lt;&lt; 31</c>, which takes every job into one;
+    /// as an int it wrapped to a negative size, taken for none: jobs without overlap, another frame.
+    /// </summary>
+    [Fact]
+    public void An_overlap_of_2_GiB_is_libzstds()
+    {
+        Assert.SkipUnless(Environment.GetEnvironmentVariable("MANAGEDCOMPRESSIONS_LARGE_TESTS") == "1", "MANAGEDCOMPRESSIONS_LARGE_TESTS=1 runs it: some 4 GiB of memory");
+        LibzstdMt? libzstd = LibzstdMt.Instance;
+        Assert.SkipWhen(libzstd is null, "libzstd with threads is not built: tools/native-ref/build.sh mt");
+        byte[] piece = DataKinds.Generate("mixed", 1 << 20);
+        byte[] data = GC.AllocateUninitializedArray<byte>((1 << 30) + (100 << 20));
+        for (int at = 0; at < data.Length; at += piece.Length)
+        {
+            piece.AsSpan(0, Math.Min(piece.Length, data.Length - at)).CopyTo(data.AsSpan(at));
+            piece[at / piece.Length % piece.Length] ^= 0x5A;
+        }
+
+        byte[] expected = libzstd!.Compress(data, 1, workers: 2, jobSize: 512 << 10, overlapLog: 9, windowLog: 31);
+        var compressor = new ZstdCompressor(new ZstdCompressionOptions { Level = 1, WindowLog = 31 }) { JobSizeOverride = 512 << 10, OverlapLogOverride = 9 };
+        byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(data.Length)];
+        Assert.Equal(OperationStatus.Done, compressor.CompressInJobs(data, output, out int written));
+        Corpus.AssertSameBytes(expected, output.AsSpan(0, written), "window 31, overlapLog 9");
+    }
+
+    /// <summary>
     /// Frames of libzstd with threads, recorded by their size and SHA-256: the jobs stay checked where
     /// that library is not built.
     /// </summary>

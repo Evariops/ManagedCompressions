@@ -299,6 +299,10 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         _linked = false;
         _legacy = false;
         _checkSize = false;
+
+        // A legacy frame has neither: one after a frame that had them hashes nothing for them.
+        _blockChecksum = false;
+        _contentChecksum = false;
     }
 
     private OperationStatus Fail(Lz4Error error)

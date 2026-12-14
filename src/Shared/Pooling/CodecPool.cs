@@ -26,9 +26,12 @@ internal interface IPooledCodec
 /// <see cref="PoolLimits.MaxRetainedBytes"/> is left to the collector. The limits are each library's.
 /// </summary>
 /// <remarks>
-/// Each setting keeps up to <see cref="PerSetting"/> codecs. A codec not taken again between two gen 2
-/// collections is released at the second: an application that stops streaming gets its memory back.
-/// Compiled into the libraries that pool their streams' codecs (src/Directory.Build.props).
+/// Each setting keeps up to <see cref="PerSetting"/> codecs, and all the settings together no more than
+/// <see cref="Budget"/>, what one setting may hold: past it, a codec returned takes the place of those
+/// returned longest ago, whatever their settings, so that an application that varies its settings does
+/// not keep a full setting's worth of each. A codec not taken again between two gen 2 collections is
+/// released at the second: an application that stops streaming gets its memory back. Compiled into the
+/// libraries that pool their streams' codecs (src/Directory.Build.props).
 /// </remarks>
 internal static class CodecPool<TKey, TCodec>
     where TKey : notnull
@@ -38,6 +41,10 @@ internal static class CodecPool<TKey, TCodec>
     public const long MaxRetainedBytes = PoolLimits.MaxRetainedBytes;
 
     private static readonly int PerSetting = Math.Clamp(Environment.ProcessorCount, 2, 16);
+
+    /// <summary>The most the codecs kept hold together, of all settings: what one setting may hold.</summary>
+    internal static readonly long Budget = PerSetting * MaxRetainedBytes;
+
     private static readonly Lock Gate = new();
     private static readonly Dictionary<TKey, List<Entry>> Kept = [];
 
@@ -45,7 +52,25 @@ internal static class CodecPool<TKey, TCodec>
     private static int s_epoch;
     private static bool s_trimming;
 
-    private readonly record struct Entry(TCodec Codec, int Epoch);
+    /// <summary>What the codecs kept hold, as each held it when returned.</summary>
+    private static long s_keptBytes;
+
+    /// <summary>The codecs returned so far: the order in which they were kept.</summary>
+    private static long s_returned;
+
+    private readonly record struct Entry(TCodec Codec, int Epoch, long Bytes, long Order);
+
+    /// <summary>For the tests: what the codecs kept hold together.</summary>
+    internal static long KeptBytes
+    {
+        get
+        {
+            lock (Gate)
+            {
+                return s_keptBytes;
+            }
+        }
+    }
 
     /// <summary>A kept codec of these settings, or null.</summary>
     public static TCodec? Rent(TKey key)
@@ -54,9 +79,10 @@ internal static class CodecPool<TKey, TCodec>
         {
             if (Kept.TryGetValue(key, out List<Entry>? kept) && kept.Count > 0)
             {
-                TCodec codec = kept[^1].Codec;
+                Entry entry = kept[^1];
                 kept.RemoveAt(kept.Count - 1);
-                return codec;
+                s_keptBytes -= entry.Bytes;
+                return entry.Codec;
             }
         }
 
@@ -73,6 +99,7 @@ internal static class CodecPool<TKey, TCodec>
         }
 
         codec.Reset();
+        long bytes = codec.RetainedBytes;
         lock (Gate)
         {
             if (!Kept.TryGetValue(key, out List<Entry>? kept))
@@ -82,7 +109,12 @@ internal static class CodecPool<TKey, TCodec>
 
             if (kept.Count < PerSetting)
             {
-                kept.Add(new Entry(codec, s_epoch));
+                while (s_keptBytes + bytes > Budget && DropOldest())
+                {
+                }
+
+                kept.Add(new Entry(codec, s_epoch, bytes, s_returned++));
+                s_keptBytes += bytes;
             }
 
             if (!s_trimming)
@@ -91,6 +123,31 @@ internal static class CodecPool<TKey, TCodec>
                 _ = new Gen2Callback();
             }
         }
+    }
+
+    /// <summary>
+    /// Called under the lock: the codec returned longest ago, of any setting, let go of; false when none
+    /// is kept. The oldest of each setting is at the bottom of its list, which is taken from the top.
+    /// </summary>
+    private static bool DropOldest()
+    {
+        List<Entry>? oldest = null;
+        foreach (List<Entry> kept in Kept.Values)
+        {
+            if (kept.Count > 0 && (oldest is null || kept[0].Order < oldest[0].Order))
+            {
+                oldest = kept;
+            }
+        }
+
+        if (oldest is null)
+        {
+            return false;
+        }
+
+        s_keptBytes -= oldest[0].Bytes;
+        oldest.RemoveAt(0);
+        return true;
     }
 
     /// <summary>
@@ -104,6 +161,14 @@ internal static class CodecPool<TKey, TCodec>
             // Removing an entry does not invalidate the enumeration of a dictionary.
             foreach ((TKey key, List<Entry> kept) in Kept)
             {
+                foreach (Entry entry in kept)
+                {
+                    if (entry.Epoch < s_epoch)
+                    {
+                        s_keptBytes -= entry.Bytes;
+                    }
+                }
+
                 kept.RemoveAll(entry => entry.Epoch < s_epoch);
                 if (kept.Count == 0)
                 {
@@ -121,6 +186,12 @@ internal static class CodecPool<TKey, TCodec>
     /// </summary>
     private sealed class Gen2Callback
     {
+        /// <summary>
+        /// The gen 2 collections counted at the last trim: the object starts in gen 0, and its finalizer
+        /// runs at the gen 0 and gen 1 collections before it gets to gen 2, which trim nothing.
+        /// </summary>
+        private int _gen2Collections = GC.CollectionCount(2);
+
         ~Gen2Callback()
         {
             if (Environment.HasShutdownStarted)
@@ -128,7 +199,13 @@ internal static class CodecPool<TKey, TCodec>
                 return;
             }
 
-            Trim();
+            int collections = GC.CollectionCount(2);
+            if (collections != _gen2Collections)
+            {
+                _gen2Collections = collections;
+                Trim();
+            }
+
             GC.ReRegisterForFinalize(this);
         }
     }

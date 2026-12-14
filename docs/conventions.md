@@ -76,6 +76,43 @@ The six streams throw what .NET's streams throw, member by member, on .NET 10 an
 `CanRead` and `CanWrite` are false once the stream is disposed of. .NET 10's streams return `null` from
 `BaseStream` there; .NET 11's throw.
 
+## Reading live
+
+A stream that decompresses gives what the writer flushed as soon as the bytes of that flush have come,
+without asking the underlying stream for more, as zlib, liblz4, libzstd, brotli and liblzma give it. A
+request and its reply can then go through compressed streams over a connection.
+
+| Stream | Reading on several threads |
+|:--|:--|
+| `ZlibCompressionStream`, `BrotliCompressionStream`, `ZstdStream` | not offered: they read live |
+| `Lz4Stream` | live: the blocks decode on the reading thread, only the content checksum of a read of 4 MiB and more goes to the pool |
+| `XzStream` | live, but for the blocks that declare their sizes |
+
+That is the one exception: `XzStream` on several threads (`XzDecompressionOptions.MaxDegreeOfParallelism`
+above 1) sends a block that declares its sizes, those of a `BlockSize` or of `xz -T`, to the thread pool.
+It gives the block's content at once if the block is decoded by the time it looks, and otherwise reads on
+first. Over a connection, that read waits for the writer's next bytes, as liblzma's `lzma_stream_decoder_mt`
+does under the usual loop; which of the two happens depends on the threads. Read such a connection on one
+thread. `LzmaStream` has nothing to read live: the `.lzma` format has no flush.
+
+## When the underlying stream throws
+
+A compressing stream lets the exception of its underlying stream through, from `Write`, `Flush` or
+`Dispose`. Nothing is retried, and the compressed bytes that failing write was given are lost. A flush
+the exception interrupts is finished by the next `Write`, `Flush` or `Dispose`, so the stream goes on
+when the failure has passed:
+
+| After the exception | Throws |
+|:--|:--|
+| `Write`, `Flush`, `Dispose`, the failure passed | nothing |
+| `Write`, `Flush`, `Dispose`, the failure lasting | the underlying stream's exception again, when they write to it |
+| `Dispose` a second time | nothing |
+
+A stream written on after a lost write lacks some of its bytes. `ZstdStream`, `ZlibCompressionStream`,
+`BrotliCompressionStream` and `XzStream` refuse it when they read it back. `Lz4Stream` without a content
+checksum, and `LzmaStream`, can read it without an error and give wrong content: dispose of the stream
+after such a failure rather than write on, or turn the LZ4 content checksum on.
+
 ## What a stream allocates
 
 A stream that makes its own encoder or decoder takes it from a pool that all streams of the process

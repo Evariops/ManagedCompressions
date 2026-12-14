@@ -189,4 +189,71 @@ public sealed class StreamEncoderTests
             Assert.True(status == OperationStatus.DestinationTooSmall && written == room.Length, $"{what}: flush {status} with room left");
         }
     }
+
+    /// <summary>
+    /// Level 0 in pieces stores the content, as it does in one call and as .NET's
+    /// <c>CompressionLevel.NoCompression</c> does: it searched for matches as level 1 does, at level 1's
+    /// speed, for a caller that asked for none.
+    /// </summary>
+    [Theory]
+    [InlineData(ZlibFormat.Deflate)]
+    [InlineData(ZlibFormat.Gzip)]
+    public void Level_0_stores_the_content(ZlibFormat format)
+    {
+        byte[] data = DataKinds.Generate("text", 1 << 20);
+        foreach (int piece in new[] { 1 << 20, 10_000, 1 })
+        {
+            var encoder = new ZlibStreamEncoder(level: 0, format: format);
+            byte[] stream = new byte[data.Length + (1 << 16)];
+            int written = 0;
+            for (int at = 0; at < data.Length; at += piece)
+            {
+                Assert.Equal(OperationStatus.Done, encoder.Compress(data.AsSpan(at, Math.Min(piece, data.Length - at)), stream.AsSpan(written), out _, out int count, isFinalBlock: false));
+                written += count;
+            }
+
+            Assert.Equal(OperationStatus.Done, encoder.Compress([], stream.AsSpan(written), out _, out int last, isFinalBlock: true));
+            written += last;
+
+            // Stored blocks: the content and 5 bytes per block of 32 KiB at least, besides the wrapper.
+            Assert.InRange(written, data.Length, data.Length + (5 * ((data.Length >> 15) + 1)) + 18);
+            using var inflate = new System.IO.Compression.DeflateStream(new MemoryStream(stream, format == ZlibFormat.Gzip ? 10 : 0, written - (format == ZlibFormat.Gzip ? 18 : 0)), System.IO.Compression.CompressionMode.Decompress);
+            var content = new MemoryStream();
+            inflate.CopyTo(content);
+            Assert.True(content.ToArray().AsSpan().SequenceEqual(data), $"pieces of {piece}");
+        }
+    }
+
+    /// <summary>
+    /// The same content written in pieces of any size gives the same stream: the search ran at each call
+    /// up to what had arrived, where the lazy levels took the match they held without looking at the byte
+    /// after, and one-byte writes made the stream 9.5 % larger.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(6)]
+    [InlineData(9)]
+    public void The_stream_does_not_depend_on_the_size_of_the_writes(int level)
+    {
+        byte[] data = DataKinds.Generate("text", 1 << 20, level);
+        byte[]? expected = null;
+        foreach (int piece in new[] { 1 << 20, 4096, 100, 16, 1 })
+        {
+            var encoder = new ZlibStreamEncoder(level: level, format: ZlibFormat.Zlib);
+            byte[] stream = new byte[data.Length + (1 << 16)];
+            int written = 0;
+            for (int at = 0; at < data.Length; at += piece)
+            {
+                Assert.Equal(OperationStatus.Done, encoder.Compress(data.AsSpan(at, Math.Min(piece, data.Length - at)), stream.AsSpan(written), out _, out int count, isFinalBlock: false));
+                written += count;
+            }
+
+            Assert.Equal(OperationStatus.Done, encoder.Compress([], stream.AsSpan(written), out _, out int last, isFinalBlock: true));
+            byte[] actual = stream[..(written + last)];
+            expected ??= actual;
+            Assert.True(expected.AsSpan().SequenceEqual(actual), $"writes of {piece}: {actual.Length} bytes, {expected.Length} in one write");
+        }
+    }
 }

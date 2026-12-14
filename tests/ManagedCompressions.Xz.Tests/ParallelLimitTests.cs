@@ -39,6 +39,44 @@ public sealed class ParallelLimitTests
         Assert.Equal(content, Decode(file.ToArray()));
     }
 
+    /// <summary>
+    /// The compressors of the workers are counted in what the encoder holds, and the large ones let go of
+    /// when a stream is abandoned, as when it ends, or when the pool trims the encoder.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_encoder_lets_go_of_its_large_workers_at_a_reset_or_a_trim(bool trim)
+    {
+        byte[] content = Content(3 << 20);
+        var encoder = new XzEncoder(new XzCompressionOptions { Preset = 6, BlockSize = 256 << 10, MaxDegreeOfParallelism = 3 });
+        long before = encoder.RetainedBytes;
+        var file = new MemoryStream();
+        Write(encoder, content, file);
+        Flush(encoder, file);
+        Assert.InRange(encoder.IdleWorkerCount, 1, 3);
+        Assert.True(encoder.RetainedBytes > before + (encoder.IdleWorkerCount * (8L << 20)), $"{encoder.RetainedBytes} bytes counted with {encoder.IdleWorkerCount} workers");
+
+        if (trim)
+        {
+            ((ManagedCompressions.Internal.IPooledCodec)encoder).Trim(0);
+        }
+        else
+        {
+            encoder.Reset();
+        }
+
+        Assert.Equal(0, encoder.IdleWorkerCount);
+        Assert.True(encoder.RetainedBytes < before + (8L << 20), $"{encoder.RetainedBytes} bytes counted after, {before} before");
+
+        // The encoder goes on: a stream after reads back.
+        encoder.Reset();
+        file.SetLength(0);
+        Write(encoder, content, file);
+        Finish(encoder, file);
+        Assert.Equal(content, Decode(file.ToArray()));
+    }
+
     [Theory]
     [InlineData(2)]
     [InlineData(3)]

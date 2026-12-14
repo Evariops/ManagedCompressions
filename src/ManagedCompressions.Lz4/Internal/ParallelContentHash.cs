@@ -37,6 +37,7 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
     private long _hashed;
     private int _state;
     private bool _final;
+    private bool _abandoned;
 
     /// <summary>Whether the helper is between <see cref="Start"/> and <see cref="Complete"/>: the hash is its.</summary>
     public bool Active { get; private set; }
@@ -53,6 +54,7 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
         _published = 0;
         _hashed = 0;
         _final = false;
+        _abandoned = false;
         _progress.Reset();
         _done.Reset();
         Volatile.Write(ref _state, Pending);
@@ -88,6 +90,23 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
         Active = false;
     }
 
+    /// <summary>
+    /// The content left unhashed, for a frame that will not end: the helper stops at its next piece, and
+    /// what no thread took up is not hashed here. The hash is the caller's again, and worth nothing.
+    /// </summary>
+    public void Abandon()
+    {
+        Volatile.Write(ref _abandoned, true);
+        Volatile.Write(ref _final, true);
+        _progress.Set();
+        if (Interlocked.CompareExchange(ref _state, Reclaimed, Pending) == Running)
+        {
+            _done.Wait();
+        }
+
+        Active = false;
+    }
+
     void IThreadPoolWorkItem.Execute()
     {
         if (Interlocked.CompareExchange(ref _state, Running, Pending) != Pending)
@@ -101,11 +120,19 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
             {
                 // The flag first: once it is set, the last end published is visible.
                 bool final = Volatile.Read(ref _final);
+                if (Volatile.Read(ref _abandoned))
+                {
+                    break;
+                }
+
                 long available = Volatile.Read(ref _published) - _hashed;
                 if (available >= Chunk || (final && available > 0))
                 {
-                    _hash!.Append(new ReadOnlySpan<byte>(_content + _hashed, (int)available));
-                    Volatile.Write(ref _hashed, _hashed + available);
+                    // A piece at a time, so that an abandon stops it within one, the whole content of a
+                    // compressor being published at once.
+                    int piece = (int)Math.Min(available, Chunk);
+                    _hash!.Append(new ReadOnlySpan<byte>(_content + _hashed, piece));
+                    Volatile.Write(ref _hashed, _hashed + piece);
                     continue;
                 }
 

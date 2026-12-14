@@ -14,6 +14,38 @@ namespace ManagedCompressions.Brotli.Tests;
 /// </summary>
 public sealed class TightDestinationTests
 {
+    /// <summary>
+    /// The decompressor leaves the destination past the content as it was, as .NET's
+    /// <see cref="System.IO.Compression.BrotliDecoder"/> (brotli, which decodes into a ring buffer of its
+    /// own) leaves it: its wide stores, 32 bytes past a copy and 64 past a dictionary word, stay within
+    /// the content. Text of dictionary words at every quality, into destinations with room to spare.
+    /// </summary>
+    [Fact]
+    public void The_decompressor_leaves_the_destination_past_the_content_as_it_was()
+    {
+        var random = new Random(9500);
+        string[] words = ["the ", "of ", "and ", "time ", "people ", "world ", "Hello", " which ", "ABC", "http://"];
+        var decompressor = new BrotliDecompressor();
+        for (int trial = 0; trial < 600; trial++)
+        {
+            var text = new System.Text.StringBuilder();
+            for (int i = random.Next(1, 400); i > 0; i--)
+            {
+                text.Append(random.Next(5) == 0 ? ((char)('a' + random.Next(26))).ToString() : words[random.Next(words.Length)]);
+            }
+
+            byte[] content = System.Text.Encoding.ASCII.GetBytes(text.ToString());
+            int quality = trial % 12;
+            byte[] compressed = new byte[BrotliCompressor.GetMaxCompressedLength(content.Length)];
+            Assert.True(new BrotliCompressor(quality, 22).TryCompress(content, compressed, out int length));
+            byte[] destination = new byte[content.Length + 100];
+            destination.AsSpan().Fill(0xCC);
+            Assert.Equal(OperationStatus.Done, decompressor.Decompress(compressed.AsSpan(0, length), destination, out _, out int written));
+            Assert.True(content.AsSpan().SequenceEqual(destination.AsSpan(0, written)), $"trial {trial}: the content");
+            Assert.True(destination.AsSpan(written).IndexOfAnyExcept((byte)0xCC) < 0, $"trial {trial}, quality {quality}: a byte past the content written");
+        }
+    }
+
     [Theory]
     [InlineData(0, 10)]
     [InlineData(1, 16)]

@@ -467,6 +467,35 @@ public sealed class FrameIsolationTests
         }
     }
 
+    /// <summary>
+    /// A frame that does not fit, with the content checksum on another thread: the call returns false
+    /// without the whole content hashed for a checksum it will not write, what the helper hashed while
+    /// the blocks that fit compressed only, and the next frame is written whole, the same as on one
+    /// thread. Blocks of 64 KiB of noise, which lz4 stores: a room of 200,000 bytes fails at the fourth
+    /// block, within microseconds, where compressible content would compress megabytes first, while
+    /// the helper hashes on at a speed that depends on the machine.
+    /// </summary>
+    [Fact]
+    public void A_frame_that_does_not_fit_stops_the_parallel_checksum()
+    {
+        var random = new Random(39_300);
+        byte[] data = new byte[64 << 20];
+        random.NextBytes(data);
+        var serial = new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max64KB, ContentChecksum = true, MaxDegreeOfParallelism = 1 };
+        var options = new Lz4FrameCompressionOptions { Level = 1, BlockSize = Lz4BlockSize.Max64KB, ContentChecksum = true, MaxDegreeOfParallelism = 4 };
+        byte[] expected = Compress(new Lz4FrameCompressor(serial), data);
+        var compressor = new Lz4FrameCompressor(options);
+        foreach (int room in (int[])[100, 200_000])
+        {
+            Assert.False(compressor.TryCompress(data, new byte[room], out _));
+            object writer = typeof(Lz4FrameCompressor).GetField("_writer", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(compressor)!;
+            object hash = writer.GetType().GetProperty("ContentHash", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(writer)!;
+            ulong hashed = (ulong)hash.GetType().GetProperty("Length")!.GetValue(hash)!;
+            Assert.True(hashed <= 32 << 20, $"{hashed} bytes of {data.Length} hashed for a frame that did not fit in {room}");
+            AssertSame(expected, Compress(compressor, data), $"after a room of {room}");
+        }
+    }
+
     /// <summary>A few sets of options of the level: block sizes, linked and independent, checksums, a dictionary.</summary>
     private static IEnumerable<Lz4FrameCompressionOptions> OptionSets(Random random, int level)
     {
@@ -501,6 +530,35 @@ public sealed class FrameIsolationTests
 
         frames.Add(Legacy(Content(random, 200_000)));
         return frames;
+    }
+
+    /// <summary>
+    /// A legacy frame after a frame with block and content checksums, in the same decoder: read without
+    /// either, which a legacy frame does not have, rather than its content hashed for a checksum no one
+    /// checks.
+    /// </summary>
+    [Fact]
+    public void A_legacy_frame_after_a_checksummed_frame_hashes_nothing()
+    {
+        var random = new Random(41);
+        byte[] first = Content(random, 300_000);
+        byte[] second = Content(random, 300_000);
+        var compressor = new Lz4FrameCompressor(new Lz4FrameCompressionOptions { ContentChecksum = true, BlockChecksum = true });
+        byte[] frame = new byte[Lz4Frame.GetMaxCompressedLength(first.Length, new Lz4FrameCompressionOptions { ContentChecksum = true, BlockChecksum = true })];
+        int length = compressor.Compress(first, frame);
+        byte[] file = [.. frame.AsSpan(0, length), .. Legacy(second)];
+
+        var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { LegacyFrames = true });
+        byte[] output = new byte[first.Length + second.Length];
+        Assert.Equal(OperationStatus.Done, decoder.Decompress(file.AsSpan(0, length), output, out _, out int written));
+        Assert.Equal(first.Length, written);
+        Assert.Equal(OperationStatus.NeedMoreData, decoder.Decompress(file.AsSpan(length), output.AsSpan(written), out int consumed, out int legacyWritten));
+        Assert.Equal(file.Length - length, consumed);
+        Assert.True(second.AsSpan().SequenceEqual(output.AsSpan(written, legacyWritten)), "the legacy frame's content");
+        Assert.False(Flag("_contentChecksum"), "the legacy frame's content hashed");
+        Assert.False(Flag("_blockChecksum"), "the legacy frame read with block checksums");
+
+        bool Flag(string name) => (bool)typeof(Lz4FrameDecoder).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(decoder)!;
     }
 
     /// <summary>A legacy frame: its magic number, then blocks of 8 MiB at most, each its compressed size first.</summary>

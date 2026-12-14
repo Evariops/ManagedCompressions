@@ -12,8 +12,10 @@ namespace ManagedCompressions.Zlib.Internal;
 /// <remarks>
 /// <para>
 /// The buffer holds the last <c>2^windowLog</c> bytes searched, which the matches reach into, and the
-/// input not searched yet. A search stops <see cref="Lookahead"/> bytes short of the input, so that a
-/// match there keeps its length, unless the stream is flushed or ended. When the buffer is full, the bytes
+/// input not searched yet. A search runs once the buffer is full, or for a flush or the end, so that the
+/// stream does not depend on how the writes cut the content; it stops <see cref="Lookahead"/> bytes short
+/// of the input, so that a match there keeps its length, unless the stream is flushed or ended. When the
+/// buffer is full, the bytes
 /// past the window move to its start, after the block being gathered is written if its bytes would go
 /// with them: a block is stored from the buffer when that is its shortest form.
 /// </para>
@@ -95,6 +97,19 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>For the tests: the most the pending buffer held, since the engine was made.</summary>
     internal int MostPending { get; private set; }
 
+    /// <summary>
+    /// For the tests: the shift of the positions in the tables, which a stream reaches after gigabytes,
+    /// set directly to bring the next <see cref="Rebase"/> near.
+    /// </summary>
+    internal int PositionShift
+    {
+        get => _base;
+        set => _base = value;
+    }
+
+    /// <summary>For the tests: the shift past which a slide brings the positions down.</summary>
+    internal int RebaseThreshold => int.MaxValue - (4 * InputCapacity);
+
     /// <summary>For the tests: what the pending buffer can hold.</summary>
     internal int PendingCapacity => InputCapacity + 64;
 
@@ -114,7 +129,7 @@ internal sealed unsafe partial class CompressEngine
     public void ResetStream()
     {
         _base += _filled + (1 << WindowLog) + 1;
-        if (_base > int.MaxValue - (4 * InputCapacity))
+        if (_base > RebaseThreshold)
         {
             Array.Clear(_head);
             if (_three is not null)
@@ -207,9 +222,11 @@ internal sealed unsafe partial class CompressEngine
                 _flushed = false;
             }
 
+            // The search runs once the buffer is full, or for a flush or the end: wherever the writes
+            // cut the content, it stops at the same places, and the stream is the same bytes.
             bool taken = consumed == source.Length;
             int stop = action != Action.Run && taken ? _filled : _filled - Lookahead;
-            if (_position < stop)
+            if (_position < stop && (action != Action.Run || _filled == _input.Length))
             {
                 fixed (byte* input = _input)
                 {
@@ -240,7 +257,7 @@ internal sealed unsafe partial class CompressEngine
                         return OperationStatus.Done;
                     }
 
-                    if (_symbols != 0)
+                    if (_symbols != 0 || _position != _blockStart)
                     {
                         EmitBlock(final: false);
                     }
@@ -282,13 +299,18 @@ internal sealed unsafe partial class CompressEngine
         MostPending = Math.Max(MostPending, _pendingEnd);
     }
 
-    /// <summary>Writes the block gathered, from <see cref="_blockStart"/> to <see cref="_position"/>, and starts the next.</summary>
+    /// <summary>
+    /// Writes the block gathered, from <see cref="_blockStart"/> to <see cref="_position"/>, and starts the
+    /// next: stored at level 0, else in its shortest form.
+    /// </summary>
     private void EmitBlock(bool final)
     {
         fixed (byte* input = _input)
         {
             BitOutput o = OpenPending();
-            Invariant.Require(WriteBlock(ref o, input + _blockStart, _position - _blockStart, final));
+            byte* block = input + _blockStart;
+            int length = _position - _blockStart;
+            Invariant.Require(Level == 0 ? WriteStored(ref o, block, length, final) : WriteBlock(ref o, block, length, final));
             ClosePending(ref o);
         }
 
@@ -314,26 +336,31 @@ internal sealed unsafe partial class CompressEngine
         _position -= shift;
         _blockStart -= shift;
         _base += shift;
-        if (_base > int.MaxValue - (4 * InputCapacity))
+        if (_base > RebaseThreshold)
         {
-            Rebase();
+            Rebase(_base);
         }
     }
 
     /// <summary>
-    /// Brings the positions of the tables down before they overflow: those within the window keep their
-    /// place, the others become too far back. The chains hold distances, which do not change.
+    /// Brings the positions of the tables down before they overflow, so that <paramref name="at"/> becomes
+    /// at most twice the window: those within the window keep their place, the others become too far back.
     /// </summary>
-    private void Rebase()
+    /// <remarks>
+    /// The shift is a multiple of the window. The chains hold distances, which do not change, at the slot
+    /// of their position modulo the window, which must not change either: shifted by anything else, a
+    /// position would be looked for in another's slot, and the stream would differ from a new engine's.
+    /// </remarks>
+    private void Rebase(int at)
     {
-        int delta = _base - FirstBase;
+        int delta = (at - FirstBase) & ~_windowMask;
         Lower(_head, delta);
         if (_three is not null)
         {
             Lower(_three, delta);
         }
 
-        _base = FirstBase;
+        _base -= delta;
     }
 
     private static void Lower(Span<int> positions, int delta)

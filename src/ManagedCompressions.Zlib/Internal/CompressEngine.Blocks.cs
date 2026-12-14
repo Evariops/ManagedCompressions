@@ -289,7 +289,8 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>The bits stored blocks of <paramref name="length"/> bytes take, after <paramref name="count"/> bits of a byte begun.</summary>
     private static long StoredBits(int count, int length)
     {
-        int chunks = Math.Max(1, (length + MaxStored - 1) / MaxStored);
+        // In a long: a length near int.MaxValue would overflow the sum, and count one block for 32,768.
+        long chunks = Math.Max(1, (length + (long)MaxStored - 1) / MaxStored);
 
         // The first block's header, then the bits to the byte boundary; then LEN, NLEN and the bytes;
         // each block after starts at a boundary: its header and its padding take a byte.

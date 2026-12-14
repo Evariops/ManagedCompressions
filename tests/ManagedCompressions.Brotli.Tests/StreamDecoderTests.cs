@@ -308,4 +308,39 @@ public sealed class StreamDecoderTests
 
         Assert.True(refused > 1000, $"only {refused} streams refused");
     }
+
+    /// <summary>
+    /// The usual loop of an <see cref="OperationStatus"/> API, the whole rest of the source and a small
+    /// destination each call: the decoder copied all of the source into its buffer at every call, and
+    /// handed back what the full destination left; quadratic, 150 times slower on 128 MiB. Each byte is
+    /// now copied about once, whatever the qualities and the destination.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 4096)]
+    [InlineData(5, 4096)]
+    [InlineData(11, 4096)]
+    [InlineData(1, 65_536)]
+    [InlineData(1, 1)]
+    public void The_whole_rest_of_the_source_at_each_call_is_copied_once(int quality, int room)
+    {
+        byte[] data = DataKinds.Generate("text", quality >= 10 ? 400_000 : 4 << 20);
+        byte[] stream = NativeBrotli.Compress(data, quality, 22);
+        var decoder = new BrotliStreamDecoder();
+        byte[] content = new byte[data.Length];
+        int read = 0;
+        int written = 0;
+        OperationStatus status;
+        do
+        {
+            status = decoder.Decompress(stream.AsSpan(read), content.AsSpan(written, Math.Min(room, content.Length - written)), out int consumed, out int count);
+            read += consumed;
+            written += count;
+        }
+        while (status == OperationStatus.DestinationTooSmall);
+
+        Assert.Equal(OperationStatus.Done, status);
+        Assert.Equal(stream.Length, read);
+        Assert.True(data.AsSpan().SequenceEqual(content));
+        Assert.True(decoder.CopiedInput <= (2L * stream.Length) + (1 << 17), $"{decoder.CopiedInput} bytes copied for a stream of {stream.Length}");
+    }
 }

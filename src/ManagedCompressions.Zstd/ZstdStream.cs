@@ -34,7 +34,8 @@ namespace ManagedCompressions.Zstd;
 /// per file reuses the tables and buffers of the streams before it rather than allocate its own, some
 /// megabytes for an encoder. A reused codec writes and reads the same bytes as a new one. The pool keeps
 /// a few codecs per setting, a <see cref="ZstdDictionary"/> among them but not a dictionary's bytes,
-/// none holding more than 16 MiB, and lets go of those no stream took between two gen 2 collections.
+/// none holding more than 16 MiB and no more of all settings together than of one, those returned
+/// longest ago let go of first, and lets go of those no stream took between two gen 2 collections.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another

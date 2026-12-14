@@ -42,6 +42,17 @@ public sealed class InstructionSetTests
             Assert.False(Avx512F.IsSupported);
             Assert.False(Vector512.IsHardwareAccelerated);
         }
+
+        if (Environment.GetEnvironmentVariable("DOTNET_PreferredVectorBitWidth") == "256")
+        {
+            Assert.False(Vector512.IsHardwareAccelerated);
+        }
+
+        // 512-bit vectors only where the runtime accelerates them, AVX-512 there or not.
+        if (!Vector512.IsHardwareAccelerated)
+        {
+            Assert.False(ManagedCompressions.Zstd.Internal.SequenceStore.VectorizesCodes);
+        }
     }
 
     /// <summary>Whether <paramref name="name"/> is set to 0, which turns its instruction sets off.</summary>

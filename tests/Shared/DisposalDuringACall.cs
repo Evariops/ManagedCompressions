@@ -73,9 +73,19 @@ internal static class DisposalDuringACall
     }
 
     /// <summary>A write blocked in the underlying stream once it has received a first piece of compressed data.</summary>
-    public static void Write(Func<Stream, Stream> open, string codecField, byte[] content, Func<byte[], byte[]> decompress)
+    public static void Write(Func<Stream, Stream> open, string codecField, byte[] content, Func<byte[], byte[]> decompress) =>
+        Call(open, codecField, content, decompress, flush: false);
+
+    /// <summary>
+    /// A flush blocked in the underlying stream, at its first write or at the underlying flush: the content
+    /// written before it, a few hundred bytes, which the stream holds, goes out then.
+    /// </summary>
+    public static void Flush(Func<Stream, Stream> open, string codecField, byte[] content, Func<byte[], byte[]> decompress) =>
+        Call(open, codecField, content, decompress, flush: true);
+
+    private static void Call(Func<Stream, Stream> open, string codecField, byte[] content, Func<byte[], byte[]> decompress, bool flush)
     {
-        var gate = new GatedStream(1);
+        var gate = new GatedStream(flush ? long.MaxValue : 1);
         Stream first = open(gate);
         object? held = Field(first, codecField);
         Exception? ended = null;
@@ -83,7 +93,16 @@ internal static class DisposalDuringACall
         {
             try
             {
-                first.Write(content);
+                if (flush)
+                {
+                    first.Write(content.AsSpan(0, 300));
+                    gate.GateAt = 0;
+                    first.Flush();
+                }
+                else
+                {
+                    first.Write(content);
+                }
             }
             catch (Exception e)
             {
@@ -182,13 +201,15 @@ internal static class DisposalDuringACall
     /// <summary>A memory stream whose reads, past a position, or writes, past a length, wait until <see cref="Open"/>.</summary>
     private sealed class GatedStream : MemoryStream
     {
-        private readonly long _gateAt;
         private readonly ManualResetEventSlim _open = new();
 
         public GatedStream(byte[] data, long gateAt)
-            : base(data) => _gateAt = gateAt;
+            : base(data) => GateAt = gateAt;
 
-        public GatedStream(long gateAt) => _gateAt = gateAt;
+        public GatedStream(long gateAt) => GateAt = gateAt;
+
+        /// <summary>Where a call stops, until <see cref="Open"/>: the position of a read, the length at a write.</summary>
+        public long GateAt { get; set; }
 
         /// <summary>Set once a call waits at the gate.</summary>
         public ManualResetEventSlim Waiting { get; } = new();
@@ -219,9 +240,15 @@ internal static class DisposalDuringACall
             base.Write(buffer);
         }
 
+        public override void Flush()
+        {
+            Gate(Length);
+            base.Flush();
+        }
+
         private void Gate(long at)
         {
-            if (at >= _gateAt && !_open.IsSet)
+            if (at >= GateAt && !_open.IsSet)
             {
                 Waiting.Set();
                 _open.Wait();

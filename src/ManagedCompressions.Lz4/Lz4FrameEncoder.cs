@@ -60,7 +60,7 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
         ArgumentNullException.ThrowIfNull(options);
         Platform.Require();
         _options = options.Clone();
-        _dictionary = options.Dictionary.ToArray();
+        _dictionary = Lz4FrameWriter.DictionaryTail(options.Dictionary);
         _options.Dictionary = default;
     }
 
@@ -93,14 +93,16 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     /// it may hold, so that a destination of this size for a call's source holds that call's output
     /// whichever calls came before: one size, from the largest source, does for all of them.
     /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="inputLength"/> is negative, or its bound exceeds <see cref="long.MaxValue"/>.</exception>
     public long GetMaxCompressedLength(long inputLength)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(inputLength);
         long blockSize = 1L << (8 + (2 * (int)_options.BlockSize));
         long blockCrc = _options.BlockChecksum ? 4 : 0;
         long held = _options.AutoFlush ? 0 : blockSize - 1;
-        long blocks = ((held + inputLength) / blockSize) + 1;
-        return Lz4FrameWriter.MaxHeader + (blocks * (blockSize + 4 + blockCrc)) + 8 + (_outEnd - _outStart);
+        Int128 blocks = (((Int128)held + inputLength) / blockSize) + 1;
+        Int128 bound = Lz4FrameWriter.MaxHeader + (blocks * (blockSize + 4 + blockCrc)) + 8 + (_outEnd - _outStart);
+        return Lz4FrameWriter.Bounded(bound, inputLength, nameof(inputLength));
     }
 
     /// <summary>The memory the encoder holds on to, roughly.</summary>
@@ -275,6 +277,8 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
             return OperationStatus.DestinationTooSmall;
         }
 
+        // The end of the last frame, if it waited, is handed out: a final call after begins a new frame.
+        _endWaits = false;
         if (!_begun)
         {
             return OperationStatus.Done;

@@ -235,9 +235,12 @@ internal sealed unsafe class SequenceStore
 
     /// <summary>
     /// Whether <see cref="ComputeCodes"/> takes eight records a step in 512-bit vectors: with AVX-512's
-    /// foundation, its 16-bit permutes (BW) and its leading-zero counts (CD), all of x86-64-v4.
+    /// foundation, its 16-bit permutes (BW) and its leading-zero counts (CD), all of x86-64-v4, where the
+    /// runtime has 512 bits accelerated: not on the processors it keeps at 256 bits, which slow down for
+    /// them, though they support them.
     /// </summary>
-    internal static bool VectorizesCodes => Avx512F.IsSupported && Avx512BW.IsSupported && Avx512CD.IsSupported;
+    internal static bool VectorizesCodes =>
+        Vector512.IsHardwareAccelerated && Avx512F.IsSupported && Avx512BW.IsSupported && Avx512CD.IsSupported;
 
     /// <summary>The fewest records for which the vector loop is worth its setup.</summary>
     private const int VectorCodesMinimum = 64;

@@ -55,6 +55,12 @@ internal static class Crc32
 
     private static readonly uint[] Table = CreateTable();
 
+    /// <summary>
+    /// Whether the CRC folds 512 bits at a time: where the runtime has them accelerated, not on the
+    /// processors it keeps at 256 bits, which slow down for them, though they support them.
+    /// </summary>
+    internal static bool Folds512Bits => Vector512.IsHardwareAccelerated && Pclmulqdq.V512.IsSupported && Avx512F.IsSupported;
+
     /// <summary>Returns the CRC-32 <paramref name="crc"/> continued over <paramref name="data"/>.</summary>
     public static uint Update(uint crc, ReadOnlySpan<byte> data)
     {
@@ -62,7 +68,7 @@ internal static class Crc32
         if (Pclmulqdq.IsSupported && Sse41.IsSupported && data.Length >= 64)
         {
             int folded = data.Length & ~15;
-            if (Pclmulqdq.V512.IsSupported && Avx512F.IsSupported && folded >= 512)
+            if (Folds512Bits && folded >= 512)
             {
                 folded = data.Length & ~63;
                 register = Fold512(register, data[..folded]);

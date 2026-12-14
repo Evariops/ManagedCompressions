@@ -23,6 +23,12 @@ public sealed class Lz4FrameDecompressionOptions
     /// frame ends at the end of its stream, before another frame's magic number, or at a block size of
     /// zero. Off by default.
     /// </summary>
+    /// <remarks>
+    /// A legacy frame is read wherever it is, after another frame too, as the program reads it frame by
+    /// frame when built on one thread. Its multithreaded build, the usual one, hands what follows a frame
+    /// to <c>LZ4F_decompress</c> by pieces of its input, and refuses a legacy frame there with
+    /// <c>ERROR_frameType_unknown</c> (1.10.0, 1.11.1).
+    /// </remarks>
     public bool LegacyFrames { get; set; }
 
     /// <summary>

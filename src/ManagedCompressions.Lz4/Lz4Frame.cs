@@ -12,11 +12,12 @@ public static class Lz4Frame
     /// The largest frame <see cref="Lz4FrameCompressor"/> makes of <paramref name="length"/> bytes with
     /// <paramref name="options"/> (lz4frame's defaults when null): <c>LZ4F_compressFrameBound</c>.
     /// </summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="length"/> is negative, or its bound exceeds <see cref="long.MaxValue"/>.</exception>
     public static long GetMaxCompressedLength(long length, Lz4FrameCompressionOptions? options = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
         options ??= new Lz4FrameCompressionOptions();
-        return Lz4FrameWriter.FrameBound(length, options.BlockSize, options.BlockChecksum, options.ContentChecksum);
+        return Lz4FrameWriter.Bounded(Lz4FrameWriter.FrameBound(length, options.BlockSize, options.BlockChecksum, options.ContentChecksum), length, nameof(length));
     }
 
     /// <summary>

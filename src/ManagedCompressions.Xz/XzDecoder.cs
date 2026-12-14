@@ -168,6 +168,12 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// <summary>What the LZMA chunk may read: its compressed size, and a byte more within the block.</summary>
     private int _chunkInput;
 
+    /// <summary>
+    /// Whether the LZMA chunk, decoded without the byte after it, which had not come, read to its end
+    /// and wanted more: the byte after it, when it comes, refuses the block, as liblzma refuses it.
+    /// </summary>
+    private bool _chunkOverran;
+
     /// <summary>The window: the block's content since its last dictionary reset, up to the dictionary's size behind the last chunk.</summary>
     private byte[] _window = [];
 
@@ -757,6 +763,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
         _blockConsumed = 0;
         _blockProduced = 0;
         _outputStopped = false;
+        _chunkOverran = false;
         _lzma2.Reset();
         _lzma2Stage = Lzma2Stage.Control;
         _dictionarySize = Lzma2Decoder.RoundDictionarySize(_block.DictionarySize);
@@ -1359,6 +1366,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
                 EnsureRoom((int)Math.Min((ulong)_contentSize, uncompressedLeft));
                 _chunkGathered = 0;
+                _chunkOverran = false;
                 _chunkStart = _blockConsumed;
                 _chunkInput = (int)Math.Min((ulong)_compressedSize + 1, _block.CompressedSize == ulong.MaxValue ? ulong.MaxValue : _block.CompressedSize - _blockConsumed);
                 _lzma2Stage = Lzma2Stage.Lzma;
@@ -1421,10 +1429,18 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
     /// <summary>
     /// An LZMA chunk, decoded whole into the window: read in place when the source holds it and the
-    /// byte after it, else gathered first.
+    /// byte after it, else gathered first. Gathered, and the source ending with it, it is decoded
+    /// without the byte after it, as liblzma decodes what it has: what a writer flushed is read before
+    /// it writes on.
     /// </summary>
     private OperationStatus? StepLzmaChunk(ReadOnlySpan<byte> source, ref int inPos)
     {
+        if (_chunkOverran)
+        {
+            // liblzma reads the byte after the chunk, more than its compressed size: the data is corrupt.
+            return inPos < source.Length ? Fail(XzError.CorruptData) : OperationStatus.NeedMoreData;
+        }
+
         // The chunk's own bytes, and the byte after them when the chunk may read it.
         int bytes = Math.Min(_compressedSize, _chunkInput);
         LzmaStatus status;
@@ -1454,19 +1470,24 @@ public sealed unsafe class XzDecoder : IPooledCodec
                 return OperationStatus.NeedMoreData;
             }
 
-            if (_chunkInput > bytes)
+            // The byte after the chunk, when the source has it; else the chunk alone.
+            int input = bytes;
+            if (_chunkInput > bytes && inPos < source.Length)
             {
-                if (inPos == source.Length)
-                {
-                    return OperationStatus.NeedMoreData;
-                }
-
                 _chunk[bytes] = source[inPos];
+                input = _chunkInput;
             }
 
-            status = DecodeLzmaChunk(_chunk.AsSpan(0, _chunkInput), out consumed, out _);
+            status = DecodeLzmaChunk(_chunk.AsSpan(0, input), out consumed, out _);
             gathered = true;
             _chunkGathered = 0;
+            if (status == LzmaStatus.InputEnd && input < _chunkInput)
+            {
+                // It reads past its compressed size, which only the byte after it can show.
+                _blockConsumed = _chunkStart + (ulong)consumed;
+                _chunkOverran = true;
+                return OperationStatus.NeedMoreData;
+            }
         }
 
         if (consumed > _compressedSize || status == LzmaStatus.Corrupt)

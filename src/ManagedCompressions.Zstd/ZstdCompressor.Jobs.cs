@@ -327,7 +327,10 @@ public sealed unsafe partial class ZstdCompressor
         int log = longDistance
             ? Math.Min(parameters.WindowLog, JobLog(parameters, longDistance) - 2) - reductionLog
             : reductionLog >= 8 ? 0 : parameters.WindowLog - reductionLog;
-        return log == 0 ? 0 : 1 << log;
+
+        // libzstd's 1 << 31 (window 31 at overlapLog 9), past an int: int.MaxValue, as large as any
+        // source, so as large for the job size and the prefixes it bounds.
+        return log == 0 ? 0 : log >= 31 ? int.MaxValue : 1 << log;
     }
 
     /// <summary>
