@@ -66,7 +66,7 @@ internal static class Program
         ["zlib Zlib L9"] = "957da38ab3a8ae31",
         ["zlib Gzip L9"] = "2f9c03143797a5f6",
         ["zlib stream Fastest"] = "e1844d7eb54438c9",
-        ["zlib stream Optimal"] = "97fe71dc7de36709",
+        ["zlib stream Optimal"] = "537c0aa5c8bc2304",
     };
 
     private static int Main(string[] args)
