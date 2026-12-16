@@ -186,6 +186,42 @@ internal static unsafe class NativeLzma
         private int _reservedEnum2;
     }
 
+    /// <summary><c>lzma_block</c>, version 1.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Block
+    {
+        public uint Version;
+        public uint HeaderSize;
+        public Check Check;
+        public ulong CompressedSize;
+        public ulong UncompressedSize;
+        public Filter* Filters;
+        public fixed byte RawCheck[64];
+        private nint _reservedPtr1;
+        private nint _reservedPtr2;
+        private nint _reservedPtr3;
+        private uint _reservedInt1;
+        private uint _reservedInt2;
+        private ulong _reservedInt3;
+        private ulong _reservedInt4;
+        private ulong _reservedInt5;
+        private ulong _reservedInt6;
+        private ulong _reservedInt7;
+        private ulong _reservedInt8;
+        private int _reservedEnum1;
+        private int _reservedEnum2;
+        private int _reservedEnum3;
+        private int _reservedEnum4;
+        public byte IgnoreCheck;
+        private byte _reservedBool2;
+        private byte _reservedBool3;
+        private byte _reservedBool4;
+        private byte _reservedBool5;
+        private byte _reservedBool6;
+        private byte _reservedBool7;
+        private byte _reservedBool8;
+    }
+
     /// <summary>The library loaded.</summary>
     public static readonly string Name;
 
@@ -213,6 +249,9 @@ internal static unsafe class NativeLzma
     private static readonly delegate* unmanaged<Stream*, Mt*, Ret> StreamEncoderMtFn = (delegate* unmanaged<Stream*, Mt*, Ret>)Export("lzma_stream_encoder_mt");
     private static readonly delegate* unmanaged<Stream*, OptionsLzma*, Ret> AloneEncoderFn = (delegate* unmanaged<Stream*, OptionsLzma*, Ret>)Export("lzma_alone_encoder");
     private static readonly delegate* unmanaged<Stream*, ulong, Ret> AloneDecoderFn = (delegate* unmanaged<Stream*, ulong, Ret>)Export("lzma_alone_decoder");
+    private static readonly delegate* unmanaged<Block*, nint, byte*, Ret> BlockHeaderDecodeFn = (delegate* unmanaged<Block*, nint, byte*, Ret>)Export("lzma_block_header_decode");
+    private static readonly delegate* unmanaged<Stream*, Block*, Ret> BlockDecoderFn = (delegate* unmanaged<Stream*, Block*, Ret>)Export("lzma_block_decoder");
+    private static readonly delegate* unmanaged<Filter*, nint, void> FiltersFreeFn = (delegate* unmanaged<Filter*, nint, void>)Export("lzma_filters_free");
     private static readonly delegate* unmanaged<Stream*, Action, Ret> CodeFn = (delegate* unmanaged<Stream*, Action, Ret>)Export("lzma_code");
     private static readonly delegate* unmanaged<Stream*, void> EndFn = (delegate* unmanaged<Stream*, void>)Export("lzma_end");
 
@@ -642,6 +681,97 @@ internal static unsafe class NativeLzma
         }
     }
 
+
+    /// <summary>
+    /// The block at the start of <paramref name="input"/>, in a stream of check <paramref name="check"/>,
+    /// through <c>lzma_block_decoder</c> without the branch filters its header names, given the rest of
+    /// <paramref name="input"/> with <see cref="Action.Finish"/>: its verdict, where a branch filter's
+    /// buffer cannot hide how far the data goes. The check is not verified: without the filters, the
+    /// content is not the one it covers. Null when the header does not decode or names no branch filter.
+    /// </summary>
+    public static Ret? BlockDecodeWithoutBranchFilters(ReadOnlySpan<byte> input, int check)
+    {
+        if (input.IsEmpty || input.Length < (input[0] + 1) * 4)
+        {
+            return null;
+        }
+
+        Filter* filters = stackalloc Filter[5];
+        Block block = new() { Version = 1, HeaderSize = (uint)((input[0] + 1) * 4), Check = (Check)check, Filters = filters };
+        Ret ret;
+        fixed (byte* src = input)
+        {
+            ret = BlockHeaderDecodeFn(&block, 0, src);
+        }
+
+        if (ret != Ret.Ok)
+        {
+            return null;
+        }
+
+        try
+        {
+            int kept = 0;
+            bool dropped = false;
+            Filter* chain = stackalloc Filter[5];
+            for (int i = 0; filters[i].Id != FilterId.End; i++)
+            {
+                if (filters[i].Id is >= FilterId.X86 and <= FilterId.RiscV)
+                {
+                    dropped = true;
+                }
+                else
+                {
+                    chain[kept++] = filters[i];
+                }
+            }
+
+            if (!dropped)
+            {
+                return null;
+            }
+
+            chain[kept] = new Filter { Id = FilterId.End };
+            block.Filters = chain;
+
+            // Set after lzma_block_header_decode, which clears it.
+            block.IgnoreCheck = 1;
+            Stream stream = default;
+            ret = BlockDecoderFn(&stream, &block);
+            if (ret != Ret.Ok)
+            {
+                return ret;
+            }
+
+            try
+            {
+                byte[] buffer = new byte[1 << 16];
+                fixed (byte* src = input)
+                fixed (byte* dst = buffer)
+                {
+                    stream.NextIn = src + block.HeaderSize;
+                    stream.AvailIn = (nuint)(input.Length - (int)block.HeaderSize);
+                    do
+                    {
+                        stream.NextOut = dst;
+                        stream.AvailOut = (nuint)buffer.Length;
+                        ret = CodeFn(&stream, Action.Finish);
+                    }
+                    while (ret == Ret.Ok);
+                }
+
+                return ret;
+            }
+            finally
+            {
+                EndFn(&stream);
+            }
+        }
+        finally
+        {
+            FiltersFreeFn(filters, 0);
+        }
+    }
 
     /// <summary>
     /// Raw LZMA1 (<c>LZMA_FILTER_LZMA1EXT</c>, the end of payload marker when <paramref name="endMarker"/>)
