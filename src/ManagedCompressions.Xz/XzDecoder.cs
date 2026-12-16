@@ -257,6 +257,18 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// <summary>For the tests: the most the buffers of the blocks in flight held at once.</summary>
     internal long MostInFlight { get; private set; }
 
+    /// <summary>
+    /// For the tests: where the last block whose header the decoder reached starts in the input since
+    /// <see cref="Reset"/>, and the check of its stream, to hand liblzma's block decoder that block.
+    /// </summary>
+    internal long LastBlockStart { get; private set; }
+
+    /// <inheritdoc cref="LastBlockStart"/>
+    internal int LastBlockCheck { get; private set; }
+
+    /// <summary>The input the calls took since <see cref="Reset"/>.</summary>
+    private long _taken;
+
     /// <summary>Whether blocks are in flight, or going out.</summary>
     private bool HasJobs => _jobs.Count > 0 || _handing is not null || _replay is not null || _gathering is not null;
 
@@ -339,6 +351,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
         int inPos = 0;
         int outPos = 0;
         OperationStatus status = Run(source, ref inPos, destination, ref outPos);
+        _taken += inPos;
         bytesConsumed = inPos;
         bytesWritten = outPos;
         return status;
@@ -354,6 +367,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
         _stage = Stage.StreamHeader;
         _first = true;
         _gathered = 0;
+        _taken = 0;
         LastError = XzError.None;
         if (_rawDictionary is uint dictionarySize)
         {
@@ -607,6 +621,8 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
                     _need = (source[inPos] + 1) * 4;
                     _gathered = 0;
+                    LastBlockStart = _taken + inPos;
+                    LastBlockCheck = _check;
                     _stage = Stage.BlockHeader;
                     break;
 

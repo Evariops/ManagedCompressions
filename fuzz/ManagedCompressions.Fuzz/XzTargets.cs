@@ -33,7 +33,8 @@ internal static class XzTargets
     /// whole file, with its content; into less room, the verdict of <c>lzma_stream_buffer_decode</c>
     /// given as much. Out of room in a block with a branch filter, liblzma decodes on into the filter's
     /// buffer, up to 32 bytes, and may find the data invalid there, where the decompressor, which stops
-    /// at the destination's end, finds no room.
+    /// at the destination's end, finds no room. At the block's declared size too: see
+    /// <see cref="BranchFilterHidesOverrun"/>.
     /// </remarks>
     public static void Decompress(ReadOnlySpan<byte> input)
     {
@@ -81,7 +82,8 @@ internal static class XzTargets
 
         if (room >= content.Length + 64)
         {
-            if (XzVerdict.Kind(error) != oracle)
+            if (XzVerdict.Kind(error) != oracle
+                && !BranchFilterHidesOverrun(oracle, error, file, decompressor.LastBlockStart, decompressor.LastBlockCheck))
             {
                 throw new FuzzFailure($"liblzma says {oracle}; the decompressor {status} ({error})");
             }
@@ -101,6 +103,26 @@ internal static class XzTargets
             throw new FuzzFailure($"into {room} bytes of room, liblzma says {buffer}; the decompressor {status} ({error})");
         }
     }
+
+    /// <summary>
+    /// Whether the decoder's <see cref="XzError.BlockSizeMismatch"/>, where liblzma finds the file cut
+    /// short, is the verdict of liblzma's block decoder on the block at <paramref name="blockStart"/>
+    /// without its branch filters: <see cref="NativeLzma.Ret.DataError"/>.
+    /// </summary>
+    /// <remarks>
+    /// Once a block's output reaches its declared uncompressed size, liblzma's branch filter decodes
+    /// on into its buffer, up to 32 bytes, past that size: there it may take the rest of the input and
+    /// hold back the bytes it cannot convert yet, so that the block falls short of its size where the
+    /// input ends, cut short to liblzma. The data goes past the declared size: no more input could make
+    /// the block valid, and the decoders, which stop LZMA2 at that size with input left, refuse it
+    /// (<c>branch-filter-past-the-block-size</c> in <c>regressions/xz-decompress</c> and
+    /// <c>regressions/xz-stream-decompress</c>).
+    /// </remarks>
+    internal static bool BranchFilterHidesOverrun(NativeLzma.Ret oracle, XzError error, ReadOnlySpan<byte> file, long blockStart, int check) =>
+        oracle == NativeLzma.Ret.BufError
+        && error == XzError.BlockSizeMismatch
+        && blockStart < file.Length
+        && NativeLzma.BlockDecodeWithoutBranchFilters(file[(int)blockStart..], check) == NativeLzma.Ret.DataError;
 
     /// <summary>
     /// <see cref="XzDecompressor.DecompressAsync"/>, the blocks it leaves to workers decoded inline:
@@ -171,7 +193,8 @@ internal static class XzStreamTargets
     /// <see cref="XzDecoder"/>, reused after <see cref="XzDecoder.Reset"/>: every call within its spans,
     /// taking the whole piece when it needs more, filling the destination when it lacks room; at the end of
     /// the input, the verdict and the content of liblzma's <c>lzma_stream_decoder</c> with
-    /// <c>LZMA_CONCATENATED</c>, given the whole file with <c>LZMA_FINISH</c>.
+    /// <c>LZMA_CONCATENATED</c>, given the whole file with <c>LZMA_FINISH</c>, but for a block whose
+    /// branch filter hides how far its data goes (<see cref="XzTargets.BranchFilterHidesOverrun"/>).
     /// </remarks>
     public static void Decompress(ReadOnlySpan<byte> input)
     {
@@ -239,7 +262,8 @@ internal static class XzStreamTargets
             }
         }
 
-        if (XzVerdict.Kind(error) != oracle)
+        if (XzVerdict.Kind(error) != oracle
+            && !XzTargets.BranchFilterHidesOverrun(oracle, error, file, decoder.LastBlockStart, decoder.LastBlockCheck))
         {
             throw new FuzzFailure($"liblzma says {oracle}; the decoder {error}");
         }
