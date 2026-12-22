@@ -17,32 +17,37 @@ are shared.
 
 | Codec | Native library | Called through |
 |:--|:--|:--|
-| Zstandard | libzstd 1.5.7, built at `-O3` | NativeCompressions.Zstandard 1.3.0 (1.1.0 on arm64, the same build), its context reused |
+| Zstandard, x64 | libzstd 1.6.0 | NativeCompressions.Zstandard 1.3.4, its context reused |
+| Zstandard, arm64 | libzstd 1.5.7, built at `-O3` | NativeCompressions 1.1.0, its context reused |
 | LZ4, x64 | lz4 1.11.1 | NativeCompressions.LZ4 1.3.4, its high-compression state kept from block to block |
 | LZ4, arm64 | lz4 1.10.0 | NativeCompressions 1.1.0, `LZ4_compress_HC_extStateHC` (see [LZ4](#lz4)) |
 | Brotli | brotli 1.1.1, the one .NET ships | `BrotliEncoder.TryCompress`, `BrotliDecoder.TryDecompress` |
-| XZ | liblzma 5.8.4, built from xz-utils' sources | `lzma_easy_buffer_encode` (CRC64), `lzma_stream_buffer_decode` |
+| XZ | liblzma 5.8.5, built from xz-utils' sources with GCC 16.2 | `lzma_easy_buffer_encode` (CRC64), `lzma_stream_buffer_decode` |
 | zlib | zlib-ng, the one .NET ships | `deflate` and `inflate`, set up and ended at each call, as .NET 11's `TryCompress` and `TryDecompress` do |
 
 [NativeCompressions](https://github.com/Cysharp/NativeCompressions) is Cysharp's binding of the native
-libraries. The managed compressors write libzstd 1.6.0's bytes; the speed comparison is against 1.5.7,
-the version NativeCompressions shipped when these figures were measured. NativeCompressions.Zstandard
-1.3.4, which the repository now references, ships 1.6.0: a new run measures against that one.
+libraries. The managed compressors write libzstd 1.6.0's bytes. The arm64 figures are against 1.5.7, the
+version NativeCompressions shipped when they were measured, and 1.6.0 decompresses faster: 3 to 11 %
+faster on silesia.tar on the x64 machine, both built with GCC 16.2. Expect the arm64 leads to shrink
+when they are measured again.
 
 ### The machines
 
 | | arm64 | x64 |
 |:--|:--|:--|
 | Processor | Apple M4 Pro | AMD Ryzen 9 7950X (Zen 4, AVX-512) |
-| System | macOS 26.7 | Windows 11 (build 26300) |
-| .NET | 11.0.0-rc.1 | 11.0.0 |
-
-The x64 machine has since moved to Linux. The figures below predate that move; a run under Linux will
-replace them.
+| System | macOS 26.7 | Linux 7.3 (Bluefin) |
+| .NET | 11.0.0-rc.1 | 11.0.1 |
 
 The native side is stronger on x64. libzstd has a hand-written assembly Huffman decoder and BMI2 code
-paths, both for x86-64 only, and NativeCompressions builds its win-x64 libraries with GCC 16.2 (MSYS2),
-which compiles them in. On arm64 there is no counterpart, so the managed decoder's lead is larger there.
+paths, and liblzma an LZMA decoder in assembly, all for x86-64 only. On arm64 there is no counterpart, so
+the managed decoder of Zstandard leads there and trails on x64.
+
+**The build of the native library matters as much as its version.** The x64 machine ran Windows 11 for
+the figures this page gave before. There, liblzma was built with MSVC, which leaves its assembly decoder
+out, and XZ decompression came out at 0.90 to 0.93×. Against the GCC build measured here, the kind Linux
+distributions generally ship, it is 0.66 to 0.67×: the managed code runs at the same speed, the native one faster.
+The Windows results remain in [`bench/results/x64`](../bench/results/x64).
 
 ### The workloads
 
@@ -55,11 +60,11 @@ which compiles them in. On arm64 there is no counterpart, so the managed decoder
 
 ## Zstandard
 
-Decompression is faster on every workload: 1.3 to 1.5× on arm64, 1.0 to 1.2× on x64, where libzstd's
-assembly narrows the gap. Compression runs libzstd's algorithms step for step to write its exact bytes, so
-on large inputs it does the same work and runs at the same speed, within 5 % either way, up to 10 % faster
-at levels 16 and 19 on x64. Small records compress faster because the managed code has a smaller fixed
-cost per frame.
+Decompression is 1.3 to 1.5× as fast on arm64, on every workload. On x64, where libzstd has its assembly, it
+runs at 0.9× on large inputs, at 0.8 to 0.9× on small records with a dictionary, and 1.1× as fast on small
+records without one. Compression runs libzstd's algorithms step for step to write its exact bytes, so on
+large inputs it does the same work and runs at the same speed, from 5 % slower to 9 % faster. Small records
+compress faster because the managed code has a smaller fixed cost per frame.
 
 On arm64, NativeCompressions' libzstd decompresses at the speed of the one .NET ships. A libzstd built
 from source with Apple clang 21 is about 20 % faster; against that one, the managed decoder is 1.11 to
@@ -68,28 +73,30 @@ from source with Apple clang 21 is about 20 % faster; against that one, the mana
 | Decompression | | 1 | 3 | 5 | 7 | 9 | 13 | 16 | 19 |
 |:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|
 | silesia.tar, one frame | arm64 | **1.29×** | **1.47×** | **1.48×** | **1.46×** | **1.44×** | **1.43×** | **1.39×** | **1.47×** |
-|  | x64 | 1.01× | 1.08× | **1.10×** | **1.10×** | 1.09× | 1.08× | 1.08× | 1.09× |
+|  | x64 | 0.89× | 0.91× | 0.91× | 0.91× | 0.90× | 0.89× | 0.90× | 0.90× |
 | silesia.tar, 64 KiB pages | arm64 | **1.26×** | **1.36×** | **1.46×** | **1.42×** | **1.42×** | **1.40×** | **1.47×** | **1.48×** |
-|  | x64 | 1.01× | 1.05× | 1.08× | 1.05× | 1.06× | 1.05× | 1.07× | 1.06× |
+|  | x64 | 0.89× | 0.90× | 0.91× | 0.90× | 0.91× | 0.90× | 0.91× | 0.91× |
 | JSON records | arm64 | **1.49×** | **1.50×** | **1.51×** | **1.50×** | **1.51×** | **1.50×** | **1.48×** | **1.50×** |
-|  | x64 | **1.19×** | **1.13×** | **1.13×** | **1.13×** | **1.13×** | **1.15×** | **1.14×** | **1.15×** |
+|  | x64 | **1.11×** | 1.09× | 1.09× | 1.09× | 1.08× | **1.10×** | 1.09× | **1.11×** |
 | JSON records + dictionary | arm64 | **1.44×** | **1.46×** | **1.49×** | **1.42×** | **1.42×** | **1.41×** | **1.53×** | **1.52×** |
-|  | x64 | **1.15×** | **1.12×** | **1.20×** | **1.14×** | **1.16×** | **1.14×** | **1.18×** | **1.20×** |
+|  | x64 | 0.81× | 0.85× | 0.87× | 0.88× | 0.90× | 0.88× | 0.79× | 0.81× |
 
 | Compression | | 1 | 3 | 5 | 7 | 9 | 13 | 16 | 19 |
 |:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|
 | silesia.tar, one frame | arm64 | 1.00× | 1.01× | 0.96× | 0.96× | 0.98× | 0.97× | 1.01× | 1.08× |
-|  | x64 | 1.02× | 0.97× | 0.99× | 1.01× | 1.00× | 1.01× | 1.02× | 1.07× |
+|  | x64 | 1.01× | 1.01× | 0.99× | 1.00× | 1.02× | 1.04× | 0.98× | 1.05× |
 | silesia.tar, 64 KiB pages | arm64 | 1.01× | 1.01× | 0.96× | 0.96× | 0.95× | 1.04× | 1.00× | 0.98× |
-|  | x64 | 1.01× | 0.96× | 0.97× | 0.98× | 1.00× | 1.01× | **1.10×** | **1.10×** |
+|  | x64 | 1.03× | 1.00× | 0.98× | 1.00× | 1.06× | 0.99× | 1.09× | 1.08× |
 | JSON records | arm64 | **1.29×** | **1.19×** | **1.12×** | 1.09× | **1.17×** | **1.24×** | **1.16×** | **1.14×** |
-|  | x64 | **1.32×** | **1.17×** | 1.07× | 1.07× | **1.17×** | **1.11×** | **1.12×** | **1.12×** |
+|  | x64 | **1.28×** | **1.15×** | 1.04× | 1.03× | **1.22×** | 1.03× | **1.10×** | **1.11×** |
 | JSON records + dictionary | arm64 | **1.31×** | **1.35×** | 0.97× | 0.93× | 0.93× | **1.39×** | **1.33×** | **1.31×** |
-|  | x64 | **1.44×** | **1.45×** | 0.99× | 0.99× | 1.02× | **1.22×** | **1.15×** | **1.15×** |
+|  | x64 | **1.31×** | **1.27×** | 1.00× | 0.99× | 1.03× | **1.14×** | 1.09× | 1.09× |
 
 ### In MB/s, under the JIT and Native AOT
 
-silesia.tar in one call, measured with BenchmarkDotNet. Throughput is in MB/s of uncompressed data.
+silesia.tar in one call, measured with BenchmarkDotNet. Throughput is in MB/s of uncompressed data. Both
+tables are against libzstd 1.5.7, and x64's was measured under Windows 11, so read its ratios for the
+difference between the JIT and Native AOT, not beside those above.
 
 | arm64 | Level | Native | JIT | JIT × | AOT | AOT × |
 |:--|--:|--:|--:|--:|--:|--:|
@@ -116,8 +123,8 @@ silesia.tar in one call, measured with BenchmarkDotNet. Throughput is in MB/s of
 ### Against .NET 11's own Zstandard
 
 .NET 11's `ZstandardEncoder` and `ZstandardDecoder` wrap the same libzstd. On arm64 they run at
-NativeCompressions' speed, 0.98 to 1.02× of it. The one exception, level 19 compression under the JIT
-at 0.93×, is noise. On x64, .NET's libzstd runs at 0.82 to 1.03× of NativeCompressions' speed.
+NativeCompressions' speed, 0.98 to 1.02× of it. The one exception, level 19 compression under the JIT at
+0.93×, is noise. On x64, under Windows 11, .NET's libzstd runs at 0.82 to 1.03× of NativeCompressions' speed.
 
 Level 19 is noisy on both machines. Zstandard level 19 and LZ4 level 12 take 11 to 45 seconds a call, so
 they are measured on three calls instead of ten. On arm64, NativeCompressions' own time moved by 5 % from
@@ -126,26 +133,26 @@ that row as even. On x64, NativeCompressions took 39.2 s, then 39.7 s, and .NET 
 
 ## LZ4
 
-Decompression runs at lz4's speed on large inputs: 2 to 4 % faster on arm64, 2 to 5 % slower on x64.
-Compression of large inputs runs at 0.86 to 1.00× of lz4, levels 1 and 2 furthest behind on x64.
+Decompression runs at lz4's speed on large inputs: 2 to 4 % faster on arm64, up to 5 % slower on x64.
+Compression of large inputs runs at 0.86 to 1.00× of lz4, level 1 furthest behind on x64.
 
 | Decompression | | 1 | 2 | 3 | 6 | 9 | 12 |
 |:--|:--|--:|--:|--:|--:|--:|--:|
 | silesia.tar, one block | arm64 | 1.03× | 1.04× | 1.03× | 1.04× | 1.04× | 1.03× |
-|  | x64 | 0.98× | 0.98× | 0.97× | 0.96× | 0.96× | 0.96× |
+|  | x64 | 0.97× | 0.98× | 0.96× | 0.96× | 0.96× | 0.95× |
 | silesia.tar, 64 KiB pages | arm64 | 1.04× | 1.03× | 1.02× | 1.02× | 1.02× | 1.02× |
-|  | x64 | 0.98× | 0.98× | 0.96× | 0.96× | 0.95× | 0.95× |
+|  | x64 | 0.97× | 0.97× | 0.95× | 0.95× | 0.96× | 1.00× |
 | JSON records | arm64 | **1.10×** | **1.11×** | **1.10×** | **1.10×** | **1.10×** | 1.08× |
-|  | x64 | 1.02× | 1.05× | 1.04× | 1.00× | 0.99× | 1.05× |
+|  | x64 | 1.01× | 0.99× | 0.99× | 0.99× | 0.99× | 0.99× |
 
 | Compression | | 1 | 2 | 3 | 6 | 9 | 12 |
 |:--|:--|--:|--:|--:|--:|--:|--:|
 | silesia.tar, one block | arm64 | 0.96× | 0.92× | 1.00× | 0.93× | 0.88× | 1.00× |
-|  | x64 | 0.91× | 0.91× | 0.99× | 0.97× | 0.98× | 0.97× |
+|  | x64 | 0.92× | 0.95× | 0.99× | 0.99× | 0.96× | 0.94× |
 | silesia.tar, 64 KiB pages | arm64 | 0.95× | 0.92× | 0.95× | 0.92× | 0.87× | 0.86× |
-|  | x64 | 0.94× | 0.93× | 0.99× | 0.98× | 0.95× | 0.96× |
+|  | x64 | 0.97× | 0.94× | 0.97× | 0.97× | 0.97× | 0.92× |
 | JSON records | arm64 | **1.24×** | **5.66×** | **3.87×** | **3.88×** | **3.38×** | **1.51×** |
-|  | x64 | **1.17×** | 0.93× | 0.94× | 0.98× | 0.89× | 0.89× |
+|  | x64 | **1.14×** | 0.96× | 0.96× | 0.96× | 0.82× | 0.78× |
 
 **The arm64 rows need a new run.** They were measured against lz4 1.10.0 through
 `LZ4_compress_HC_extStateHC`, which clears 256 KiB of tables before every block. On the JSON records at
@@ -159,10 +166,9 @@ past the previous block's, so that stale entries read exactly as cleared ones. T
 and small blocks skip the clearing. From 1 KiB on it clears the table too: a freshly cleared table, all
 in cache, saves more than the clearing costs.
 
-**Some x64 results move from one process to the next.** Level 9 on the JSON records runs at 0.88 to
-0.92× in most processes and 0.59 to 0.73× in others, because the JIT compiles the hash chains
-differently. Earlier runs saw the 64 KiB pages decode anywhere from 0.86 to 1.01×; this run decoded them
-at 0.95 to 0.98×.
+**Some x64 results move from one process to the next.** Levels 9 and 12 on the JSON records ran at 0.70 to
+0.85× over six processes, because the JIT compiles the hash chains differently, and level 9 on silesia.tar at
+0.88 to 1.05× over six. Those rows are medians.
 
 ### In MB/s, under the JIT and Native AOT
 
@@ -186,10 +192,18 @@ at 0.95 to 0.98×.
 
 ## Brotli
 
-x64 only so far. The managed compressor is at least as fast as .NET's brotli at every quality, and the
-decoder is faster at every quality.
+x64 only so far. On silesia.tar, the managed decoder is up to 1.25× as fast as .NET's brotli and the
+compressor runs at 0.9 to 1.2× of it. On the JSON records the decoder runs at 0.9×, and the compressor at
+0.8 to 1.1×, but for quality 9, where brotli spends its time preparing tables for each record.
 
-Most of the lead comes from not redoing work. The compressor keeps its tables from one stream to the
+**These ratios depend on the allocator.** brotli allocates its tables at every call. glibc hands it back
+memory it already has; made to return that memory to the system at each release, brotli falls from 52 to
+3 MB/s at quality 5 on the JSON records, and the managed compressor is 13× as fast. Under Windows 11, on the same machine, brotli compressed the JSON records
+at 5 MB/s at quality 5, against some 60 under Linux: the managed compressor came out 12 to 21× as fast at
+qualities 5 to 9, and at least as fast as brotli at every quality
+([results](../bench/results/x64/brotli-compression.md)).
+
+What makes it fast is not redoing work. The compressor keeps its tables from one stream to the
 next, where brotli allocates and clears them at every call. It also prefetches its hash table lines
 ahead of the search, writes its bits through a 64-bit accumulator, and runs the block splitter of
 qualities 10 and 11 on vectors. The decoder writes straight into the destination instead of a ring
@@ -198,35 +212,41 @@ buffer, decodes literals in runs between its checks, and uses 10-bit lookup tabl
 
 | Compression | 0 | 1 | 4 | 5 | 9 | 10 | 11 |
 |:--|--:|--:|--:|--:|--:|--:|--:|
-| silesia.tar sample, one stream | 1.00× | **1.12×** | **1.08×** | **1.29×** | **1.18×** | **1.18×** | **1.15×** |
-| JSON records | **1.09×** | **1.06×** | **1.16×** | **12.4×** | **21.0×** | **1.13×** | 1.03× |
+| silesia.tar sample, one stream | 0.97× | 1.04× | 0.94× | **1.14×** | **1.12×** | **1.10×** | 1.08× |
+| JSON records | 1.08× | 1.03× | 0.85× | 0.83× | **37.9×** | 0.98× | 1.01× |
 
 | Decompression | 1 | 4 | 5 | 9 | 11 |
 |:--|--:|--:|--:|--:|--:|
-| silesia.tar, one stream | **1.34×** | **1.37×** | **1.21×** | **1.25×** | 1.07× |
-| silesia.tar, 64 KiB pages | **1.34×** | **1.27×** | **1.25×** | **1.24×** | 1.08× |
-| JSON records | **1.10×** | 1.10× | 1.10× | 1.08× | 1.06× |
+| silesia.tar, one stream | **1.24×** | **1.21×** | **1.11×** | **1.14×** | 1.01× |
+| silesia.tar, 64 KiB pages | **1.19×** | **1.12×** | **1.14×** | 1.09× | 1.02× |
+| JSON records | 0.94× | 0.94× | 0.92× | 0.91× | 0.95× |
 
-Qualities 4 to 9 move by up to 20 % from one process to the next, on both sides.
-[`brotli-compression.md`](../bench/results/x64/brotli-compression.md) has every quality.
+Each figure is the median of up to ten processes, and the compression ones move from process to process: at
+quality 4 the sample came out between 0.9 and 1.9×, because brotli's own speed changes.
+[The raw results](../bench/results/x64/linux/levels.md) have the ranges and every quality.
 
 ## XZ
 
 x64 only so far. liblzma's buffer calls build and free their coder at every call, where the managed
-compressor and decompressor keep theirs. That fixed cost is what the small-input rows show. On a large
-stream, compression runs at liblzma's speed and decompression 7 to 10 % behind it.
+compressor and decompressor keep theirs. That fixed cost is what the compression of small inputs shows.
+On a large stream, compression runs at liblzma's speed or faster, and decompression at two thirds of it:
+liblzma's decoder is written in x86-64 assembly, without branches. Built without that assembly, by the
+same compiler, liblzma leads the managed decoder by 7 % on that file, not by 50 %. The managed decoder
+leads on the JSON records at preset 9 alone, where liblzma allocates a 64 MiB dictionary for each. The
+ratios of small inputs, too, depend on the system: under Windows 11, the records compressed 18.6× as fast at
+preset 1.
 
 | Compression | 0 | 1 | 3 | 6 | 9 |
 |:--|--:|--:|--:|--:|--:|
-| silesia.tar, one stream | 1.01× | 0.99× | 1.04× | 0.98× | 0.97× |
-| silesia.tar, 64 KiB pages | 1.08× | **1.67×** | **2.15×** | **1.36×** | **1.73×** |
-| JSON records | **2.14×** | **18.6×** | **21.6×** | **6.89×** | **6.79×** |
+| silesia.tar, one stream | **1.42×** | **1.25×** | 1.08× | 1.01× | 1.01× |
+| silesia.tar, 64 KiB pages | **1.44×** | **1.19×** | **1.21×** | 1.03× | **1.35×** |
+| JSON records | **1.68×** | **2.38×** | **5.78×** | **3.85×** | **22.4×** |
 
 | Decompression | 0 | 1 | 3 | 6 | 9 |
 |:--|--:|--:|--:|--:|--:|
-| silesia.tar, one stream | 0.90× | 0.92× | 0.91× | 0.92× | 0.93× |
-| silesia.tar, 64 KiB pages | 0.92× | 0.96× | 0.97× | 0.95× | 0.96× |
-| JSON records | 0.86× | **1.91×** | **2.73×** | **2.73×** | **2.79×** |
+| silesia.tar, one stream | 0.67× | 0.66× | 0.66× | 0.66× | 0.67× |
+| silesia.tar, 64 KiB pages | 0.67× | 0.67× | 0.67× | 0.66× | 0.71× |
+| JSON records | 0.78× | 0.77× | 0.78× | 0.79× | **1.59×** |
 
 ## zlib
 
@@ -236,10 +256,10 @@ smaller, because it searches where zlib-ng's level 1 only writes fixed codes.
 
 | Workload | Decompression | Compression |
 |:--|--:|--:|
-| silesia.tar, one stream | 1.04 to 1.19× | 0.84× at level 1, 0.94 to 1.08× from level 2 |
-| JSON records | 1.25 to 1.63× | 0.70× at level 1, 1.54 to 1.75× from level 2 |
+| silesia.tar, one stream | 1.09 to 1.19× | 0.74× at level 1, 0.87 to 0.93× from level 2 |
+| JSON records | 1.35 to 1.44× | 0.83× at level 1, 1.46 to 1.79× from level 2 |
 
-The full tables, with the streaming decoder and records of several sizes, are in
+More tables, with the streaming decoder and records of several sizes, are in
 [the zlib package's README](../src/ManagedCompressions.Zlib/README.md#speed).
 
 ## Compression ratios
@@ -267,11 +287,11 @@ The managed compressors write the native bytes, so these ratios hold for both si
 
 ## .NET 10
 
-The figures are .NET 11's. .NET 10 runs the managed codecs at nearly the same speed: on the x64 machine,
-at levels 1, 3 and 9 of every level-by-level workload, its ratio against the native side is 0.99 of .NET
-11's on average. Two cases are 7 % slower, which is as much as they vary between two processes on the
-same runtime ([results](../bench/results/x64/dotnet10/README.md)). arm64 has not been measured on .NET 10
-yet.
+The figures are .NET 11's. .NET 10 runs the managed codecs at nearly the same speed: on the x64 machine under
+Windows 11, for Zstandard and LZ4, at levels 1, 3 and 9 of every level-by-level workload, its ratio against
+the native side is 0.99 of .NET 11's on average. Two cases are 7 % slower, which is as much as they vary
+between two processes on the same runtime ([results](../bench/results/x64/dotnet10/README.md)). arm64 has not
+been measured on .NET 10 yet.
 
 ## How it was measured
 
@@ -293,7 +313,8 @@ BenchmarkDotNet's CPU detection ([dotnet/runtime#135603](https://github.com/dotn
 
 On Windows the benchmarks run at high priority, and `--core 2` keeps the level-by-level benchmark's
 timed thread on one logical processor. On macOS that thread runs on a performance core at full clock.
-On Linux the harness does neither yet.
+On Linux the harness does neither: `taskset -c 10-13` keeps the process on four cores, those of the x64
+machine's second half here, and the machine has to be quiet.
 
 ## Running the benchmarks
 
@@ -302,7 +323,7 @@ from source:
 
 ```sh
 bench/zstd-corpus.sh                 # silesia.zip and zstd's JSON records, downloaded and checked
-tools/native-ref/build-xz.sh         # liblzma 5.8.4, the native side of XZ
+tools/native-ref/build-xz.sh         # liblzma 5.8.5, the native side of XZ
 tools/native-ref/build.sh mt         # libzstd with threads, for parallel compression
 ```
 
@@ -320,6 +341,7 @@ The raw results, with every level and the exact environment of each run:
 
 | | arm64 | x64 |
 |:--|:--|:--|
-| Level by level | [`levels.md`](../bench/results/arm64/levels.md) | [`levels.md`](../bench/results/x64/levels.md), [`xz-levels.md`](../bench/results/x64/xz-levels.md), [`zlib-levels.md`](../bench/results/x64/zlib-levels.md), [`brotli-compression.md`](../bench/results/x64/brotli-compression.md) |
-| BenchmarkDotNet | [`benchmarkdotnet-silesia.md`](../bench/results/arm64/benchmarkdotnet-silesia.md) | [`benchmarkdotnet-silesia.md`](../bench/results/x64/benchmarkdotnet-silesia.md) |
-| .NET 10 | | [`dotnet10/`](../bench/results/x64/dotnet10/README.md) |
+| Level by level | [`levels.md`](../bench/results/arm64/levels.md) | [`linux/levels.md`](../bench/results/x64/linux/levels.md) |
+| Level by level, Windows 11, older native libraries | | [`levels.md`](../bench/results/x64/levels.md), [`xz-levels.md`](../bench/results/x64/xz-levels.md), [`zlib-levels.md`](../bench/results/x64/zlib-levels.md), [`brotli-compression.md`](../bench/results/x64/brotli-compression.md) |
+| BenchmarkDotNet, x64 under Windows 11 | [`benchmarkdotnet-silesia.md`](../bench/results/arm64/benchmarkdotnet-silesia.md) | [`benchmarkdotnet-silesia.md`](../bench/results/x64/benchmarkdotnet-silesia.md) |
+| .NET 10, Windows 11 | | [`dotnet10/`](../bench/results/x64/dotnet10/README.md) |

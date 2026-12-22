@@ -211,22 +211,25 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 
 On an AMD Ryzen 9 7950X (x64, .NET 11), against liblzma 5.8.5 built from xz-utils' sources through its
 buffer calls, the same bytes on both sides
-([`bench/results/x64/xz-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/xz-levels.md)).
-The arm64 machine has yet to measure them.
+([`bench/results/x64/linux/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/linux/levels.md)).
+liblzma is built with GCC under Linux, as distributions generally ship it. The arm64 machine has yet to
+measure them.
 
 | | Preset 0 | 1 | 3 | 6 | 9 |
 |:--|--:|--:|--:|--:|--:|
-| Compression, silesia.tar | 1.01× | 0.99× | 1.04× | 0.98× | 0.97× |
-| Compression, 64 KiB pages | 1.08× | **1.67×** | **2.15×** | **1.36×** | **1.73×** |
-| Decompression, silesia.tar | 0.90× | 0.92× | 0.91× | 0.92× | 0.93× |
-| Decompression, 64 KiB pages | 0.92× | 0.96× | 0.97× | 0.95× | 0.96× |
+| Compression, silesia.tar | **1.42×** | **1.25×** | 1.08× | 1.01× | 1.01× |
+| Compression, 64 KiB pages | **1.44×** | **1.19×** | **1.21×** | 1.03× | **1.35×** |
+| Decompression, silesia.tar | 0.67× | 0.66× | 0.66× | 0.66× | 0.67× |
+| Decompression, 64 KiB pages | 0.67× | 0.67× | 0.67× | 0.66× | 0.71× |
+
+**Decompression runs at two thirds of liblzma's speed** on x64, where GCC and Clang compile the decoder
+liblzma has in assembly. MSVC does not: against a liblzma it built, under Windows, the same decoder runs
+at 0.90 to 0.93× on silesia.tar.
 
 A compressor keeps its tables from one input to the next, where `lzma_stream_buffer_encode` makes and
-clears them at every call, and a decompressor decodes into the destination, where liblzma allocates its
-dictionary: on records of 800 bytes, compression runs 2× to 22× as fast and decompression up to 2.8×. The
-decoder decodes a literal's bits without branches, and the CRC-64 folds 64 bytes a step by carry-less
-multiplications (PCLMULQDQ, PMULL). `.lzma` decodes at liblzma's speed on silesia (1.00× at presets 1 and
-6, first 50 MB).
+clears them at every call: on records of 800 bytes, compression runs 1.7× to 22× as fast. The decoder
+decodes a literal's bits without branches, and the CRC-64 folds 64 bytes a step by carry-less
+multiplications (PCLMULQDQ, PMULL).
 
 ## What it reads
 

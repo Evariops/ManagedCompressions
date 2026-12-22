@@ -221,21 +221,23 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
 
 ### Compression
 
-AMD Ryzen 9 7950X (x64), .NET 11.0.0, Windows 11; one thread; `bench/ManagedCompressions.Bench`, its
-results in [`bench/results/x64/zlib-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/zlib-levels.md).
+AMD Ryzen 9 7950X (x64), .NET 11.0.1, Linux; one thread; `bench/ManagedCompressions.Bench`, its
+results in [`bench/results/x64/linux/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/linux/levels.md).
 A `ZlibCompressor` kept from record to record against zlib-ng, the zlib .NET ships, each stream set up
 and ended in its call as .NET 11's `TryCompress` does. × is the managed speed over zlib-ng's; the sizes
 are the ratios, zlib-ng's first.
 
 | Content | Level 1 | Level 2 | Level 4 | Level 6 | Level 9 |
 |:--|--:|--:|--:|--:|--:|
-| silesia.tar, one stream | 0.84× (2.252 → 2.658) | 0.94× (2.815 → 2.854) | 1.06× (3.014 → 3.017) | 1.08× (3.075 → 3.082) | 1.00× (3.136 → 3.131) |
-| silesia.tar in streams of 64 KiB | 0.80× (2.202 → 2.604) | 0.96× (2.740 → 2.772) | 1.03× (2.902 → 2.910) | 1.01× (2.953 → 2.970) | 1.08× (3.008 → 3.006) |
-| GitHub's JSON records | 0.70× (2.488 → 3.022) | 1.54× (3.097 → 3.125) | 1.67× (3.131 → 3.135) | 1.59× (3.154 → 3.154) | 1.75× (3.179 → 3.179) |
+| silesia.tar, one stream | 0.74× (2.252 → 2.658) | 0.87× (2.815 → 2.854) | 0.89× (3.014 → 3.017) | 0.93× (3.075 → 3.082) | 0.91× (3.136 → 3.131) |
+| silesia.tar in streams of 64 KiB | 0.72× (2.202 → 2.604) | 0.90× (2.740 → 2.772) | 0.85× (2.902 → 2.910) | 0.89× (2.953 → 2.970) | 0.91× (3.008 → 3.006) |
+| GitHub's JSON records | 0.83× (2.488 → 3.022) | 1.79× (3.097 → 3.125) | 1.79× (3.131 → 3.135) | 1.46× (3.154 → 3.154) | 1.70× (3.179 → 3.179) |
 
-From level 2 on, the streams are as small as zlib-ng's within 0.2 %, at its speed or faster: much faster
-on records of a few kilobytes, which zlib-ng sets up its tables for each time. Level 1 searches more than
-zlib-ng's, which writes the fixed codes only: 18 to 21 % smaller, 16 to 30 % slower.
+From level 2 on, the streams are as small as zlib-ng's within 0.2 %, at 0.85 to 0.93 times its speed on
+large content, and 1.5 to 1.8 times on small records, which zlib-ng sets up its tables for each time.
+Level 1 searches more than zlib-ng's, which writes the fixed codes only: 18 to 21 % smaller, 17 to 28 %
+slower. The same machine under Windows gave 0.94 to 1.08 times zlib-ng's speed on large content from
+level 2 on ([results](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/zlib-levels.md)).
 
 ### Decompression
 
