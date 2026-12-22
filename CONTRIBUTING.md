@@ -55,6 +55,10 @@ libraries are not at fault for is no reason to wait. Setting the repository vari
 `RELEASE_DESPITE_FUZZING` to the release's tag, then running the failed jobs again, lets that release
 through, and no other.
 
+Packing compares the public API with that of the last release, `PackageValidationBaselineVersion` in
+[src/Directory.Build.props](src/Directory.Build.props), and fails on a breaking change that no
+suppression file states. Move that version after each release.
+
 ## Repository layout
 
 | Path | Contents |

@@ -10,6 +10,15 @@
     <Compile Include="$(MSBuildThisFileDirectory)Shared/*.cs" Link="Shared/%(Filename)%(Extension)" />
   </ItemGroup>
 
+  <!-- Packing compares the public API with the last release's, and .NET 10's with .NET 11's: what would
+       break an application compiled against it fails the pack, unless a CompatibilitySuppressions.xml
+       next to the project says that it is meant (dotnet pack -p:GenerateCompatibilitySuppressionFile=true
+       writes it). After a release, its version comes here. -->
+  <PropertyGroup>
+    <EnablePackageValidation>true</EnablePackageValidation>
+    <PackageValidationBaselineVersion>0.5.0</PackageValidationBaselineVersion>
+  </PropertyGroup>
+
   <!-- The pool of the streams' codecs (Shared/Pooling), for the libraries whose streams keep theirs
        there, each with its own limits (Internal/PoolLimits.cs). Zstd's pool is its own. -->
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'ManagedCompressions.Brotli' Or '$(MSBuildProjectName)' == 'ManagedCompressions.Lz4' Or '$(MSBuildProjectName)' == 'ManagedCompressions.Xz' Or '$(MSBuildProjectName)' == 'ManagedCompressions.Zlib'">
