@@ -7,11 +7,63 @@ namespace ManagedCompressions.Lz4.Tests;
 /// A source of <see cref="Array.MaxLength"/> bytes, whose frame bound passes what an array holds, into
 /// destinations under that bound: the frame compressor capped its buffer at Array.MaxLength and wrote
 /// up to the bound through it, past its end. It now writes the frame a piece at a time, each piece in
-/// place or through a buffer of one block. Some 4 GiB of memory: run only when
+/// place or through a buffer of one block. The frame encoder, whose output waits when the destination
+/// does not hold it, threw <see cref="NotSupportedException"/>, and now takes the source in several
+/// updates. On contents of noise, some 4 GiB of memory: run only when
 /// <c>MANAGEDCOMPRESSIONS_LARGE_TESTS=1</c>.
 /// </summary>
 public sealed class LargeSourceTests
 {
+    /// <summary>
+    /// An array nothing has written to, read as zeros without its memory being resident: into a destination
+    /// that holds the whole output, and into one that holds a piece's at a time.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 64 << 20)]
+    [InlineData(1, 100_000)]
+    [InlineData(3, 64 << 20)]
+    public void An_encoder_takes_the_largest_array_into_a_destination_below_its_bound(int level, int room)
+    {
+        byte[] source = new byte[Array.MaxLength];
+        var options = new Lz4FrameCompressionOptions { Level = level, BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true, WriteContentSize = true };
+        var encoder = new Lz4FrameEncoder(options);
+        Assert.True(encoder.GetMaxCompressedLength(source.Length) > Array.MaxLength);
+
+        var frame = new System.IO.MemoryStream();
+        byte[] destination = new byte[room];
+        int read = 0;
+        System.Buffers.OperationStatus status;
+        do
+        {
+            status = encoder.Compress(source.AsSpan(read), destination, out int consumed, out int written, isFinalBlock: true);
+            read += consumed;
+            frame.Write(destination, 0, written);
+        }
+        while (status == System.Buffers.OperationStatus.DestinationTooSmall);
+
+        Assert.Equal(System.Buffers.OperationStatus.Done, status);
+        Assert.Equal(source.Length, read);
+
+        // The size the first call knew is in the header; the decoder checks it, and the content's checksum.
+        var decoder = new Lz4FrameDecoder();
+        ReadOnlySpan<byte> rest = frame.ToArray();
+        byte[] content = new byte[4 << 20];
+        long total = 0;
+        do
+        {
+            status = decoder.Decompress(rest, content, out int consumed, out int written);
+            rest = rest[consumed..];
+            Assert.False(content.AsSpan(0, written).ContainsAnyExcept((byte)0));
+            total += written;
+        }
+        while (status == System.Buffers.OperationStatus.DestinationTooSmall);
+
+        Assert.Equal(System.Buffers.OperationStatus.Done, status);
+        Assert.Equal((ulong)source.Length, decoder.CurrentFrame?.ContentSize);
+        Assert.Equal(source.Length, total);
+        Assert.True(rest.IsEmpty);
+    }
+
     private static bool Enabled => Environment.GetEnvironmentVariable("MANAGEDCOMPRESSIONS_LARGE_TESTS") == "1";
 
     [Fact]
