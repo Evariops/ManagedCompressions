@@ -45,8 +45,8 @@ public sealed class ZlibCompressionOptions
 
     /// <summary>
     /// The memory the match search takes, from 1 to 9, as zlib's <c>memLevel</c>: a hash table of
-    /// 2^(level + 7) entries, 64 Ki at most; fewer entries take less memory, and find fewer matches. 0, the
-    /// default, picks 8.
+    /// 2^(level + 7) entries, or twice as many at the compression levels 4 to 8, 64 Ki at most; fewer
+    /// entries take less memory, and find fewer matches. 0, the default, picks 8.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is out of that range.</exception>
     public int MemoryLevel

@@ -41,6 +41,21 @@ internal sealed unsafe partial class CompressEngine
     private readonly int[] _head;
     private readonly ushort[] _chain;
 
+    /// <summary>The positions a row holds (<see cref="MatchConfig.Rows"/>).</summary>
+    private const int RowEntries = 16;
+
+    /// <summary>The bits of a position's tag, the hash bits after those that pick its row.</summary>
+    private const int RowTagBits = 8;
+
+    /// <summary>
+    /// The rows, for the levels that search them, which have no hash table and no chains; empty at the
+    /// others: <see cref="RowEntries"/> positions and as many tags each, and the place of the latest.
+    /// </summary>
+    private readonly int[] _rowPositions = [];
+    private readonly byte[] _rowTags = [];
+    private readonly byte[] _rowHeads = [];
+    private readonly int _rowBits;
+
     /// <summary>The last position of each three bytes, for the levels that look for matches of three; null at the others.</summary>
     private readonly int[]? _three;
 
@@ -80,10 +95,18 @@ internal sealed unsafe partial class CompressEngine
         Strategy = options.Strategy;
         Config = Configs[Level];
         int hashBits = Math.Min(MemoryLevel + 7, 16);
-        _head = new int[1 << hashBits];
+        _rowBits = Math.Min(MemoryLevel + 4, 12);
+        if (Config.Rows)
+        {
+            _rowPositions = new int[RowEntries << _rowBits];
+            _rowTags = new byte[RowEntries << _rowBits];
+            _rowHeads = new byte[1 << _rowBits];
+        }
+
+        _head = Config.Rows ? [] : new int[1 << hashBits];
         _hashShift = 32 - hashBits;
         _three = Config.ThreeBytes ? new int[1 << ThreeTableBits] : null;
-        _chain = new ushort[1 << WindowLog];
+        _chain = Config.Rows ? [] : new ushort[1 << WindowLog];
         _windowMask = (1 << WindowLog) - 1;
         _maxDistance = (1 << WindowLog) - 1;
         _base = FirstBase;
@@ -120,6 +143,7 @@ internal sealed unsafe partial class CompressEngine
         if (_base > int.MaxValue - source.Length - (2 << WindowLog))
         {
             Array.Clear(_head);
+            Array.Clear(_rowPositions);
             if (_three is not null)
             {
                 Array.Clear(_three);
@@ -205,6 +229,7 @@ internal sealed unsafe partial class CompressEngine
     {
         ZlibStrategy.HuffmanOnly => Literals(src, position, stop, end),
         ZlibStrategy.RunLengthEncoding => Runs(src, position, stop, end),
+        _ when Config.Rows => LazyRows(src, position, stop, end),
         _ => Config.Lazy ? LazyMatches(src, position, stop, end) : GreedyMatches(src, position, stop, end),
     };
 
