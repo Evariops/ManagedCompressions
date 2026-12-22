@@ -6,7 +6,7 @@ using System.Runtime.InteropServices;
 namespace ManagedCompressions.Bench;
 
 /// <summary>
-/// liblzma 5.8.4, the XZ reference: <c>tools/native-ref/out/liblzma_ref</c>, which
+/// liblzma 5.8.5, the XZ reference: <c>tools/native-ref/out/liblzma_ref</c>, which
 /// <c>tools/native-ref/build-xz.sh</c> builds from xz-utils' sources (the tests' oracle), or the library
 /// <c>LZMA_REF</c> names. Its buffer calls, as applications make them: each builds and frees its coder.
 /// </summary>

@@ -46,7 +46,7 @@ refusal is `InvalidData`.
 
 **XZ**
 
-- `XzDecompressor.Decompress` refuses every file liblzma 5.8.4's `lzma_stream_decoder` refuses, and
+- `XzDecompressor.Decompress` refuses every file liblzma 5.8.5's `lzma_stream_decoder` refuses, and
   names the failed check in `LastError`. If the content does not fit, it returns `DestinationTooSmall`
   without decoding past the destination's end.
 - `XzDecoder.Decompress` refuses every stream liblzma's streaming decoder refuses, however the stream
@@ -175,7 +175,7 @@ Three inputs break a specification and are decoded anyway:
 Everywhere else the decoders are at least as strict as their references, and stricter in places: an
 LZ4 match at offset zero, which lz4 copies from whatever its output holds, is refused. The tests compare
 the decoders with libzstd 1.6.0, with zstd's educational decoder, which follows RFC 8878 rather than
-libzstd, with brotli 1.1.1, lz4 1.11.1, liblzma 5.8.4, and zlib-ng.
+libzstd, with brotli 1.1.1, lz4 1.11.1, liblzma 5.8.5, and zlib-ng.
 
 ## What is not guaranteed
 

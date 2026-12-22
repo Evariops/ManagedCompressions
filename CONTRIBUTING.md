@@ -15,7 +15,7 @@ tools/native-ref/brotli-testdata.sh  # brotli's test streams
 tools/native-ref/build-brotli.sh     # brotli 1.1.1 with its whole API
 tools/native-ref/build-lz4.sh        # lz4 1.11.1 with lz4frame
 tools/native-ref/xz-testdata.sh      # xz-utils' test files
-tools/native-ref/build-xz.sh         # liblzma 5.8.4
+tools/native-ref/build-xz.sh         # liblzma 5.8.5
 ```
 
 Then build and test:

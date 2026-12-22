@@ -96,7 +96,7 @@ jobs:
         if: steps.tools.outputs.cache-hit != 'true'
         run: bash tools/native-ref/build-brotli.sh
 
-      # liblzma 5.8.4, built by xz-utils' CMake build, the oracle of the xz target.
+      # liblzma 5.8.5, built by xz-utils' CMake build, the oracle of the xz target.
       - name: Build liblzma
         if: steps.tools.outputs.cache-hit != 'true'
         run: bash tools/native-ref/build-xz.sh

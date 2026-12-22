@@ -6,7 +6,7 @@ using ManagedCompressions.Xz.Tests;
 
 namespace ManagedCompressions.Fuzz;
 
-/// <summary>ManagedCompressions.Xz's raw LZMA1 and LZMA2 coders against liblzma 5.8.4's <c>lzma_raw_decoder</c> and <c>lzma_raw_encoder</c>.</summary>
+/// <summary>ManagedCompressions.Xz's raw LZMA1 and LZMA2 coders against liblzma 5.8.5's <c>lzma_raw_decoder</c> and <c>lzma_raw_encoder</c>.</summary>
 internal static class LzmaRawTargets
 {
     private static readonly byte[] Buffer = new byte[1 << 17];

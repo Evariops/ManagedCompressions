@@ -4,7 +4,7 @@ using ManagedCompressions.Internal;
 namespace ManagedCompressions.Xz.Internal;
 
 /// <summary>
-/// liblzma 5.8.4's LZMA2 encoder over its LZ window (<c>lzma2_encoder.c</c>, <c>lz_encoder.c</c>):
+/// liblzma 5.8.5's LZMA2 encoder over its LZ window (<c>lzma2_encoder.c</c>, <c>lz_encoder.c</c>):
 /// chunks of LZMA data of at most 2 MiB of content and 64 KiB of compressed bytes, stored instead
 /// when LZMA does not make them smaller, then the end marker.
 /// </summary>
@@ -58,11 +58,12 @@ internal sealed unsafe class Lzma2Encoder
         _needDictionaryReset = true;
         _lzma.Create(options);
 
-        // set_lz_options, then LZMA2's minimum before the dictionary: a chunk.
+        // set_lz_options, then LZMA2's minimum before the dictionary: a chunk and the read-ahead, which a
+        // stored chunk copies from the window, moved or not in the middle of that copy.
         uint before = LzmaSymbolEncoder.Opts;
-        if (before + options.DictSize < LzmaSymbolEncoder.ChunkMax)
+        if (before + options.DictSize < LzmaSymbolEncoder.ChunkMax + LzmaSymbolEncoder.LoopInputMax)
         {
-            before = LzmaSymbolEncoder.ChunkMax - options.DictSize;
+            before = LzmaSymbolEncoder.ChunkMax + LzmaSymbolEncoder.LoopInputMax - options.DictSize;
         }
 
         uint niceLen = Math.Max((uint)options.MatchFinder & 0x0F, options.NiceLen);
@@ -146,9 +147,18 @@ internal sealed unsafe class Lzma2Encoder
 
                     if (_compressedSize >= _uncompressedSize)
                     {
-                        // Stored: the read-ahead bytes too, and the next LZMA chunk resets the state.
+                        // Stored: the read-ahead bytes too, and the next LZMA chunk resets the state. The
+                        // two can come to more than a stored chunk holds: what is over makes a second
+                        // one, its size in _compressedSize until its turn.
                         _uncompressedSize += _mf.ReadAhead;
                         _mf.ReadAhead = 0;
+                        _compressedSize = 0;
+                        if (_uncompressedSize > LzmaSymbolEncoder.ChunkMax)
+                        {
+                            _compressedSize = (int)(_uncompressedSize - LzmaSymbolEncoder.ChunkMax);
+                            _uncompressedSize = LzmaSymbolEncoder.ChunkMax;
+                        }
+
                         HeaderUncompressed();
                         _needStateReset = true;
                         _seq = Seq.UncompressedHeader;
@@ -192,14 +202,24 @@ internal sealed unsafe class Lzma2Encoder
 
                 default:
                 {
-                    // Seq.UncompressedCopy. mf_read: the chunk's content, still in the window behind the read position.
+                    // Seq.UncompressedCopy. mf_read: the chunk's content, still in the window behind the read
+                    // position, and behind the second chunk's when there is one.
                     int count = (int)Math.Min(_uncompressedSize, (uint)(output.Length - outPos));
-                    _mf.Buffer.AsSpan((int)(_mf.ReadPos - _uncompressedSize), count).CopyTo(output[outPos..]);
+                    _mf.Buffer.AsSpan((int)(_mf.ReadPos - (uint)_compressedSize - _uncompressedSize), count).CopyTo(output[outPos..]);
                     outPos += count;
                     _uncompressedSize -= (uint)count;
                     if (_uncompressedSize != 0)
                     {
                         return false;
+                    }
+
+                    if (_compressedSize != 0)
+                    {
+                        _uncompressedSize = (uint)_compressedSize;
+                        _compressedSize = 0;
+                        HeaderUncompressed();
+                        _seq = Seq.UncompressedHeader;
+                        break;
                     }
 
                     _seq = Seq.Init;

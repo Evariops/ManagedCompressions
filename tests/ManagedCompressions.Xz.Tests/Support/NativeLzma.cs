@@ -464,9 +464,10 @@ internal static unsafe class NativeLzma
     /// <summary>
     /// <c>lzma_alone_decoder</c> with <paramref name="memlimit"/>, given the whole file with
     /// <see cref="Action.Finish"/> and up to <paramref name="room"/> bytes of output: its verdict, the
-    /// content, and the input it left (data after the stream's end, which the xz program refuses).
+    /// content, and the input it left (data after the stream's end, which the xz program refuses). The
+    /// first <paramref name="cut"/> bytes, if any, are given on their own before, with <see cref="Action.Run"/>.
     /// </summary>
-    public static Ret AloneDecode(ReadOnlySpan<byte> file, out byte[] content, out int leftover, ulong memlimit = ulong.MaxValue, int room = int.MaxValue)
+    public static Ret AloneDecode(ReadOnlySpan<byte> file, out byte[] content, out int leftover, ulong memlimit = ulong.MaxValue, int room = int.MaxValue, int cut = 0)
     {
         Stream stream = default;
         Ret ret = AloneDecoderFn(&stream, memlimit);
@@ -477,7 +478,7 @@ internal static unsafe class NativeLzma
 
         try
         {
-            return DecodeWhole(&stream, file, out content, out leftover, room);
+            return DecodeWhole(&stream, file, out content, out leftover, room, cut);
         }
         finally
         {
@@ -487,9 +488,10 @@ internal static unsafe class NativeLzma
 
     /// <summary>
     /// A decoder given the whole input with <see cref="Action.Finish"/>, its output taken in pieces up to
-    /// <paramref name="room"/> bytes in all: its last verdict, the content, the input it left.
+    /// <paramref name="room"/> bytes in all: its last verdict, the content, the input it left. The first
+    /// <paramref name="cut"/> bytes, if any, are given on their own before, with <see cref="Action.Run"/>.
     /// </summary>
-    private static Ret DecodeWhole(Stream* stream, ReadOnlySpan<byte> input, out byte[] content, out int leftover, int room)
+    private static Ret DecodeWhole(Stream* stream, ReadOnlySpan<byte> input, out byte[] content, out int leftover, int room, int cut = 0)
     {
         var output = new MemoryStream();
         byte[] buffer = new byte[1 << 16];
@@ -499,7 +501,22 @@ internal static unsafe class NativeLzma
         fixed (byte* dst = buffer)
         {
             stream->NextIn = src == null ? &dummy : src;
-            stream->AvailIn = (nuint)input.Length;
+            stream->AvailIn = (nuint)cut;
+            while (stream->AvailIn > 0)
+            {
+                stream->NextOut = dst;
+                stream->AvailOut = (nuint)buffer.Length;
+                ret = CodeFn(stream, Action.Run);
+                output.Write(buffer, 0, buffer.Length - (int)stream->AvailOut);
+                if (ret != Ret.Ok)
+                {
+                    leftover = input.Length - cut + (int)stream->AvailIn;
+                    content = output.ToArray();
+                    return ret;
+                }
+            }
+
+            stream->AvailIn = (nuint)(input.Length - cut);
             do
             {
                 int piece = (int)Math.Min(buffer.Length, room - output.Length);

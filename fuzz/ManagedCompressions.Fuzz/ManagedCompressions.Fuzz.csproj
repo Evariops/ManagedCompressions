@@ -3,7 +3,7 @@
   <!-- Coverage-guided fuzzing of the libraries: libFuzzer drives it through SharpFuzz, which
        instruments the libraries' assemblies after publish (see README.md). The oracles are the native
        library NativeCompressions ships for zstd 1.6.0, and lz4 (liblz4_ref), brotli 1.1.1
-       (libbrotli_ref) and liblzma 5.8.4 (liblzma_ref), the tests' own; zlib's is zlib-ng, which
+       (libbrotli_ref) and liblzma 5.8.5 (liblzma_ref), the tests' own; zlib's is zlib-ng, which
        .NET ships in System.IO.Compression.Native. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>

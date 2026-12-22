@@ -7,10 +7,10 @@ LZMA1 and LZMA2, for 7z and ZIP.
 
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor, and it is compatible with trimming and Native AOT.
-- Its compressors write the bytes liblzma 5.8.4 writes, one-shot, streaming and on several threads
+- Its compressors write the bytes liblzma 5.8.5 writes, one-shot, streaming and on several threads
   (`lzma_stream_buffer_encode`, `lzma_stream_encoder`, `lzma_stream_encoder_mt`), at every preset,
   0 to 9 and extreme, with any LZMA2 options and every check, so the ratios are xz's.
-- It accepts and refuses the files liblzma 5.8.4 does (`lzma_stream_decoder` with `LZMA_CONCATENATED`),
+- It accepts and refuses the files liblzma 5.8.5 does (`lzma_stream_decoder` with `LZMA_CONCATENATED`),
   and `LastError` names the check that failed. The tests compare it with liblzma on xz-utils' own test
   files, on files liblzma writes with every check, filter and layout of blocks, and on hundreds of
   thousands of corrupted and truncated ones.
@@ -74,7 +74,7 @@ those of `xz -T` and `CompressAsync`, to the thread pool, each decoded into its 
 a block without sizes is decoded where it is met. Its content and its verdicts are `Decompress`'s, which
 it turns into exceptions.
 
-On silesia.tar (212 MB) and 32 threads (Ryzen 9 7950X), the same bytes as liblzma 5.8.4's:
+On silesia.tar (212 MB) and 32 threads (Ryzen 9 7950X), the same bytes as liblzma 5.8.5's:
 
 | | Preset 1 (blocks of 3 MiB) | Preset 6 (blocks of 24 MiB) |
 |:--|--:|--:|
@@ -209,7 +209,7 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 
 ## Performance
 
-On an AMD Ryzen 9 7950X (x64, .NET 11), against liblzma 5.8.4 built from xz-utils' sources through its
+On an AMD Ryzen 9 7950X (x64, .NET 11), against liblzma 5.8.5 built from xz-utils' sources through its
 buffer calls, the same bytes on both sides
 ([`bench/results/x64/xz-levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/xz-levels.md)).
 The arm64 machine has yet to measure them.

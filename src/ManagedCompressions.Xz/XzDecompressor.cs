@@ -17,7 +17,7 @@ namespace ManagedCompressions.Xz;
 /// <see cref="Decompress"/> reads the whole source as a file: one stream or several, with the padding
 /// the format allows between and after them, as the <c>xz</c> program reads a file
 /// (<c>lzma_stream_decoder</c> with <c>LZMA_CONCATENATED</c>). It accepts and refuses what liblzma
-/// 5.8.4 accepts and refuses, and <see cref="LastError"/> says which check failed. When the source ends
+/// 5.8.5 accepts and refuses, and <see cref="LastError"/> says which check failed. When the source ends
 /// before the file does, or the destination cannot hold the content, it reports so without consuming
 /// or writing anything: call again with the whole file, or with a larger destination.
 /// </para>

@@ -18,7 +18,7 @@ namespace ManagedCompressions.AotSmoke;
 /// <summary>
 /// Round trips through the libraries, as compiled: CI runs this under Native AOT, on x64 and arm64.
 /// Each frame or block must decode back, and must hash to the value below. The compressors write the
-/// bytes of libzstd 1.6.0, lz4 1.11.1 and liblzma 5.8.4, and the zlib compressor its own, which depend
+/// bytes of libzstd 1.6.0, lz4 1.11.1 and liblzma 5.8.5, and the zlib compressor its own, which depend
 /// neither on the machine nor on the instruction sets the code uses, so one hash holds everywhere: a difference is a path that computes otherwise.
 /// </summary>
 /// <remarks>Run with <c>--print</c> to print the hashes instead of checking them.</remarks>
@@ -295,7 +295,7 @@ internal static class Program
             failures.Add("xz: the length its indexes declare");
         }
 
-        // XZ files the compressor writes: liblzma 5.8.4's bytes, fast and normal modes, read back.
+        // XZ files the compressor writes: liblzma 5.8.5's bytes, fast and normal modes, read back.
         foreach (int preset in (int[])[1, 6])
         {
             var compressor = new XzCompressor(new XzCompressionOptions { Preset = preset, Check = preset == 1 ? XzCheck.Sha256 : XzCheck.Crc64 });

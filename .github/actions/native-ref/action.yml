@@ -52,7 +52,7 @@ runs:
       shell: bash
       run: bash tools/native-ref/brotli-testdata.sh
 
-    # xz-utils' test files: tests/files at the v5.8.4 tag, checked against its SHA-256. With CI=true,
+    # xz-utils' test files: tests/files at the v5.8.5 tag, checked against its SHA-256. With CI=true,
     # a test that misses them fails.
     - name: Write the XZ test data
       if: steps.restore.outputs.cache-hit != 'true'
@@ -72,7 +72,7 @@ runs:
       shell: bash
       run: bash tools/native-ref/build-lz4.sh
 
-    # liblzma 5.8.4 built by xz-utils' CMake build, with its whole API: the oracle of the XZ tests.
+    # liblzma 5.8.5 built by xz-utils' CMake build, with its whole API: the oracle of the XZ tests.
     - name: Build liblzma
       if: steps.restore.outputs.cache-hit != 'true'
       shell: bash

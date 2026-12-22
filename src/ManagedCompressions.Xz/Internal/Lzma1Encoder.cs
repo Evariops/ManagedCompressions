@@ -3,7 +3,7 @@ using System;
 namespace ManagedCompressions.Xz.Internal;
 
 /// <summary>
-/// liblzma 5.8.4's LZMA1 encoder over its LZ window (<c>lzma_encoder.c</c>, <c>lz_encoder.c</c>): one
+/// liblzma 5.8.5's LZMA1 encoder over its LZ window (<c>lzma_encoder.c</c>, <c>lz_encoder.c</c>): one
 /// stream of LZMA symbols without chunks, ended, if asked, by the end of payload marker.
 /// </summary>
 /// <remarks>

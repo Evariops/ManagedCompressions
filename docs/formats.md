@@ -79,7 +79,7 @@ Not supported: the large window, and shared dictionaries (RFC 9841).
   on several threads.
 - **Streaming:** `XzEncoder` writes liblzma's streamed bytes. `XzDecoder` reads files of any size, in
   memory bounded by the dictionary each block declares. `XzStream` does both.
-- **Validation:** accepts and refuses what liblzma 5.8.4 does, and names the check that failed.
+- **Validation:** accepts and refuses what liblzma 5.8.5 does, and names the check that failed.
 
 Not supported: lzip's `.lz` files.
 

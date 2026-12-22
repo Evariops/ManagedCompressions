@@ -12,7 +12,7 @@ its decodecorpus frames, and against the test files of brotli and xz-utils.
 
 The native side is the upstream C code. libzstd 1.6.0 comes from NativeCompressions, the binding the
 benchmarks also use. The scripts in `tools/native-ref` build the rest from source: libzstd with threads
-for parallel compression, lz4 1.11.1 with lz4frame, brotli 1.1.1 with its whole API, and liblzma 5.8.4.
+for parallel compression, lz4 1.11.1 with lz4frame, brotli 1.1.1 with its whole API, and liblzma 5.8.5.
 For zlib, the reference is zlib-ng as .NET ships it.
 
 ## Unsafe code, and what keeps it honest

@@ -6,10 +6,10 @@ namespace ManagedCompressions.Xz.Tests;
 
 /// <summary>
 /// A <c>.lzma</c> file that declares its size and ends with the end of payload marker all the same,
-/// which liblzma accepts: cut anywhere between two calls, or given a byte at a time, it decodes. liblzma
-/// 5.8.4, the tests' oracle, refused it when the cut fell inside the marker's symbol (its decoder forgot,
-/// from one call to the next, that the marker had begun); its commit 9b4841c6 fixed that after the
-/// release. This decoder keeps what it decodes across calls, and never refused it.
+/// which liblzma accepts: cut anywhere between two calls, or given a byte at a time, it decodes, as it
+/// does with liblzma. liblzma up to 5.8.4 refused it when the cut fell inside the marker's symbol: its
+/// decoder forgot, from one call to the next, that the marker had begun (fixed in 5.8.5 by commit
+/// 9b4841c6). This decoder keeps what it decodes across calls, and never refused it.
 /// </summary>
 public sealed class LzmaEndMarkerTests
 {
@@ -45,6 +45,9 @@ public sealed class LzmaEndMarkerTests
             Assert.Equal(cut, consumed);
             Assert.True(decoder.Decompress(file.AsSpan(cut), output.AsSpan(written), out _, out int rest) == OperationStatus.Done, $"cut at {cut} of {file.Length}: {decoder.LastError}");
             Assert.True(data.AsSpan().SequenceEqual(output.AsSpan(0, written + rest)), $"cut at {cut}");
+
+            NativeLzma.Ret native = NativeLzma.AloneDecode(file, out byte[] content, out int leftover, cut: cut);
+            Assert.True(native == NativeLzma.Ret.StreamEnd && leftover == 0 && data.AsSpan().SequenceEqual(content), $"cut at {cut} of {file.Length}: liblzma says {native}");
         }
 
         var bytewise = new LzmaDecoder();

@@ -10,7 +10,7 @@ namespace ManagedCompressions.Xz;
 
 /// <summary>
 /// Compresses into <c>.xz</c> streams as the content arrives and room comes for the output: the bytes
-/// liblzma 5.8.4's <c>lzma_stream_encoder</c> writes for the same calls. The streaming counterpart of
+/// liblzma 5.8.5's <c>lzma_stream_encoder</c> writes for the same calls. The streaming counterpart of
 /// <see cref="XzCompressor"/>, shaped as System.IO.Compression's encoders.
 /// </summary>
 /// <remarks>

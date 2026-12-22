@@ -16,7 +16,7 @@ namespace ManagedCompressions.Xz;
 /// </summary>
 /// <remarks>
 /// <para>
-/// It accepts and refuses the streams liblzma 5.8.4's <c>lzma_stream_decoder</c> does with
+/// It accepts and refuses the streams liblzma 5.8.5's <c>lzma_stream_decoder</c> does with
 /// <c>LZMA_CONCATENATED</c>, however they arrive, and <see cref="LastError"/> names the check that
 /// failed. Its memory is bounded by the dictionary a block declares, at most
 /// <see cref="XzDecompressionOptions.MaxDictionarySize"/>: a window of the dictionary and half as

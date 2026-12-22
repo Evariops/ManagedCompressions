@@ -5,13 +5,13 @@ using Xunit;
 namespace ManagedCompressions.Xz.Tests;
 
 /// <summary>
-/// The oracle itself. It must be liblzma 5.8.4, whose streams the encoder will write and whose verdicts
+/// The oracle itself. It must be liblzma 5.8.5, whose streams the encoder will write and whose verdicts
 /// the decoder gives: another version fails here, rather than in every differential test at once.
 /// </summary>
 public sealed class OracleTests
 {
     [Fact]
-    public void TheOracleIsLiblzma5_8_4() => Assert.Equal(50080042u, NativeLzma.VersionNumber);
+    public void TheOracleIsLiblzma5_8_5() => Assert.Equal(50080052u, NativeLzma.VersionNumber);
 
     [Fact]
     public void TheOracleReadsWhatItWrites()
