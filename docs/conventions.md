@@ -98,20 +98,25 @@ thread. `LzmaStream` has nothing to read live: the `.lzma` format has no flush.
 ## When the underlying stream throws
 
 A compressing stream lets the exception of its underlying stream through, from `Write`, `Flush` or
-`Dispose`. Nothing is retried, and the compressed bytes that failing write was given are lost. A flush
-the exception interrupts is finished by the next `Write`, `Flush` or `Dispose`, so the stream goes on
-when the failure has passed:
+`Dispose`, a cancellation included. The bytes that write was given may be in the output in part, or not
+at all, and the content they stood for is missing for good. So the stream never ends that output:
+disposing of the stream writes nothing more, and leaves the output cut short, which every reader
+refuses. Throw it away and start again. (An output that nothing reached is empty, and reads as empty
+content.)
 
-| After the exception | Throws |
+The calls after that exception behave as follows. A flush it interrupted is finished by the next
+`Write` or `Flush`.
+
+| After a write of the underlying stream threw | Throws |
 |:--|:--|
-| `Write`, `Flush`, `Dispose`, the failure passed | nothing |
-| `Write`, `Flush`, `Dispose`, the failure lasting | the underlying stream's exception again, when they write to it |
+| `Write`, `Flush`, the failure passed | nothing |
+| `Write`, `Flush`, the failure lasting | the underlying stream's exception again, when they write to it |
+| `Dispose` | nothing, unless the underlying stream's own disposal does |
 | `Dispose` a second time | nothing |
 
-A stream written on after a lost write lacks some of its bytes. `ZstdStream`, `ZlibCompressionStream`,
-`BrotliCompressionStream` and `XzStream` refuse it when they read it back. `Lz4Stream` without a content
-checksum, and `LzmaStream`, can read it without an error and give wrong content: dispose of the stream
-after such a failure rather than write on, or turn the LZ4 content checksum on.
+Versions up to 0.5.0 ended the output all the same: `Lz4Stream`, `ZstdStream`, `BrotliCompressionStream`,
+`LzmaStream`, and `ZlibCompressionStream` in raw DEFLATE could then write a file that read back without an
+error and without that content.
 
 ## What a stream allocates
 

@@ -80,6 +80,13 @@ public sealed class LzmaStream : Stream
     private int _operation;
 
     /// <summary>
+    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
+    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
+    /// end one that lacks some of its bytes.
+    /// </summary>
+    private bool _outputLost;
+
+    /// <summary>
     /// Compresses into <paramref name="stream"/> at preset 6, or decompresses from it; the
     /// stream disposes of <paramref name="stream"/> with itself.
     /// </summary>
@@ -437,7 +444,10 @@ public sealed class LzmaStream : Stream
                 buffer = buffer[Encode(encoder, buffer, isFinalBlock: false, out _)..];
                 if (_outputLength == OutputSize)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     stream.Write(_buffer, 0, OutputSize);
+                    _outputLost = lost;
                     _outputLength = 0;
                 }
             }
@@ -484,7 +494,10 @@ public sealed class LzmaStream : Stream
                 buffer = buffer[Encode(encoder, buffer.Span, isFinalBlock: false, out _)..];
                 if (_outputLength == OutputSize)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, OutputSize), cancellationToken).ConfigureAwait(false);
+                    _outputLost = lost;
                     ThrowIfDisposed();
                     _outputLength = 0;
                 }
@@ -512,7 +525,10 @@ public sealed class LzmaStream : Stream
             {
                 if (_outputLength > 0)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     stream.Write(_buffer!, 0, _outputLength);
+                    _outputLost = lost;
                     _outputLength = 0;
                 }
 
@@ -539,7 +555,10 @@ public sealed class LzmaStream : Stream
         {
             if (_outputLength > 0)
             {
+                bool lost = _outputLost;
+                _outputLost = true;
                 await stream.WriteAsync(_buffer.AsMemory(0, _outputLength), cancellationToken).ConfigureAwait(false);
+                _outputLost = lost;
                 ThrowIfDisposed();
                 _outputLength = 0;
             }
@@ -558,7 +577,10 @@ public sealed class LzmaStream : Stream
     /// operation its buffer and its codec, which the garbage collector then takes, rather than return
     /// them to their pools, where the underlying stream could still be filling or sending the buffer, and
     /// another stream would take the codec the operation still uses; nor does it end the
-    /// file, whose bytes would go through the same buffer.
+    /// file, whose bytes would go through the same buffer. Nor does it end the file once the underlying
+    /// stream threw from a write, cancelled or failed: some of that write's bytes may be lost, or taken
+    /// and then written again, and the file is left cut short, which readers refuse, rather than whole
+    /// and wrong.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
@@ -566,7 +588,7 @@ public sealed class LzmaStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && !_outputLost && _stream is { } stream && _encoder is not null)
             {
                 // The file's end: the last symbols, the end of payload marker.
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
@@ -583,7 +605,7 @@ public sealed class LzmaStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = !_outputLost;
         }
         finally
         {
@@ -613,7 +635,7 @@ public sealed class LzmaStream : Stream
         bool ended = false;
         try
         {
-            if (holds && _stream is { } stream && _encoder is not null)
+            if (holds && !_outputLost && _stream is { } stream && _encoder is not null)
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
                 OperationStatus status;
@@ -629,7 +651,7 @@ public sealed class LzmaStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = !_outputLost;
         }
         finally
         {
