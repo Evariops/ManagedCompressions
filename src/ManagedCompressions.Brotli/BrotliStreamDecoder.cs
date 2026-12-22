@@ -200,6 +200,8 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 
             if (appended < source.Length)
             {
+                // The input read is dropped first: the buffer holds a few pieces, whatever the source's length.
+                Compact();
                 int piece = Math.Min(SourcePiece, source.Length - appended);
                 Append(source.Slice(appended, piece));
                 appended += piece;
@@ -278,7 +280,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
     /// <summary>
     /// Room for the next meta-block in the history: the content past the window dropped when that leaves
     /// room for the meta-block and for a window more, so that the window moves once per window of
-    /// content at most; otherwise a buffer twice as large, which keeps the window.
+    /// content at most; otherwise a buffer twice as large, which keeps the window. The buffer grows with
+    /// the content, as brotli's ring buffer does, not with the window: a stream of a few bytes may declare
+    /// the largest.
     /// </summary>
     private void MakeRoom()
     {
@@ -292,8 +296,7 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
         }
         else
         {
-            // At once a window more than the meta-block, so that the window moves once per window of content.
-            long size = Math.Max((long)keep + need, Math.Max(_history.Length * 2L, (long)_decoder.StreamWindow + need));
+            long size = Math.Max((long)keep + need, _history.Length * 2L);
             byte[] history = ArrayPool<byte>.Shared.Rent(checked((int)Math.Min(size, Array.MaxLength)));
             _history.AsSpan(drop, keep).CopyTo(history);
             Return(_history);
