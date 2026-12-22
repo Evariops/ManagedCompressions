@@ -6,7 +6,7 @@
 #
 # Windows builds it with MSVC from a Developer Command Prompt, after this script has downloaded the
 # sources (XZ_DOWNLOAD_ONLY=1), from a path without non-ASCII characters (MSVC's linker fails on them):
-#   cmake -S xz-5.8.4 -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
+#   cmake -S xz-5.8.5 -B build -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON
 #         -DXZ_NLS=OFF -DXZ_DOC=OFF
 #   nmake -C build liblzma, then build\liblzma.dll copied to tools\native-ref\out\liblzma_ref.dll
 set -euo pipefail
@@ -18,7 +18,8 @@ if [[ -n "${XZ_DOWNLOAD_ONLY:-}" ]]; then
   exit 0
 fi
 
-build="$out/xz-build"
+# A version of its own: CMake refuses a build directory made from other sources.
+build="$out/xz-build-$xz_version"
 cmake -S "$xz_src" -B "$build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON \
   -DXZ_NLS=OFF -DXZ_DOC=OFF -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF \
   -DXZ_TOOL_LZMAINFO=OFF -DXZ_TOOL_SCRIPTS=OFF > /dev/null
