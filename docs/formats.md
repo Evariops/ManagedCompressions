@@ -103,7 +103,8 @@ Not supported: lzip's `.lz` files.
 ## Everywhere
 
 One-shot calls take inputs of up to 2 GiB, the most a span holds. For more, use the streaming encoders:
-`ZstdEncoder`, `BrotliStreamEncoder`, `XzEncoder` and `ZlibStreamEncoder` take inputs of any size.
+`ZstdEncoder`, `BrotliStreamEncoder`, `Lz4FrameEncoder`, `XzEncoder`, `LzmaEncoder`, `LzmaRawEncoder` and
+`ZlibStreamEncoder` take inputs of any size, a piece at a time.
 
 For the places where these packages behave differently from `System.IO.Compression`, see
 [conventions](conventions.md).
