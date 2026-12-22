@@ -9,8 +9,9 @@ namespace ManagedCompressions.Brotli.Tests;
 /// <summary>
 /// The oracle itself. It must be brotli 1.1.1, whose streams the compressor writes and whose checks
 /// the decoder makes: another version fails here, rather than in every differential test at once. In
-/// CI it must be the reference build, which has the decoder's error codes; and the brotli .NET ships
-/// must write the same bytes, since that is the one applications use.
+/// CI it must be the reference build, which has the decoder's error codes, or on Windows .NET's own
+/// library, which has them there; and the brotli .NET ships must write the same bytes, since that is the
+/// one applications use.
 /// </summary>
 public sealed class OracleTests
 {
@@ -44,7 +45,7 @@ public sealed class OracleTests
             Assert.Skip("outside CI, the tests may fall back to .NET's library");
         }
 
-        Assert.True(NativeBrotli.IsReference, $"the oracle is {NativeBrotli.Name}: run tools/native-ref/build-brotli.sh");
+        Assert.True(NativeBrotli.IsReference || OperatingSystem.IsWindows(), $"the oracle is {NativeBrotli.Name}: run tools/native-ref/build-brotli.sh");
         Assert.True(NativeBrotli.HasErrorCodes);
     }
 

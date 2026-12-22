@@ -34,26 +34,36 @@ drops the assertions along with their arguments, so its machine code is the same
 | Check | What it catches |
 |:--|:--|
 | The test suite, on x64 and arm64 | differences from the native libraries, on both architectures |
+| The test suite on Windows x64 and macOS arm64, on .NET 11 | what depends on the operating system: its C library, whose logarithms decide Brotli's bytes at qualities 10 and 11, and its guard pages |
 | The test suite with AVX-512, AVX2 or all hardware intrinsics turned off, and without intrinsics on arm64 | bugs in the fallback paths a given processor would take |
 | The test suite with 256-bit vectors preferred (`DOTNET_PreferredVectorBitWidth=256`) | a path that takes 512-bit vectors where the processor has AVX-512 but the runtime does not accelerate them, as it leaves them on some processors |
 | The test suite in Debug | any access past the bounds an assertion states |
 | The test suite under the GC's heap verification (`DOTNET_HeapVerify`) | a write past an array that damages the heap, whether an assertion covers it or not |
-| Guard pages, in the tests and the fuzzers on Linux and macOS | a single byte read or written past either end of a source or destination, which faults |
+| Guard pages, in the tests and the fuzzers on Linux and macOS, and on Windows for Zstandard | a single byte read or written past either end of a source or destination, which faults |
 | Fuzzing, two minutes per target | crashes, hangs, and any difference from the native libraries ([details](../fuzz/README.md)) |
 | A Native AOT application, on linux-x64 and linux-arm64, .NET 10 and 11 | what trimming and ahead-of-time compilation refuse and the JIT tolerates |
 | The packages | a missing README, NOTICE, LICENSE or symbol package |
 
 Each night, the fuzzers also run for 50 minutes per target on the Debug build, with its bounds
-assertions, optimized like the Release build.
+assertions, optimized like the Release build. A release is not published while the last night is red,
+unless its failures are explained ([CONTRIBUTING](../CONTRIBUTING.md#releases)).
+
+Each week, the large tests below run on both runtimes.
+
+Each day, `tools/upstream-check.sh` compares the versions the tests are built against with the releases
+of zstd, brotli, lz4 and xz, and an issue is opened for each newer one: a bug fixed in the library a codec
+reproduces is a bug to look for in the codec.
 
 ## Running the tests
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md#building-and-testing). Some tests need more memory than CI has,
-and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set:
+See [CONTRIBUTING.md](../CONTRIBUTING.md#building-and-testing). Some tests need more memory or time than a
+pull request has, and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set, one at a time
+(`--max-threads 1`) where memory is short:
 
 | Test | Memory |
 |:--|--:|
-| LZ4 frames of 2 GiB compressed into destinations below their bound | about 4 GiB |
+| LZ4 frames of 2 GiB compressed into destinations below their bound | about 6 GiB |
+| Brotli streams of 5 GiB, past the positions the encoder counts on 32 bits, against brotli | little, but some minutes |
 | The largest LZMA2 dictionary fed more input than it holds | about 12 GiB |
 | A Zstandard dictionary of 700 MiB, larger than libzstd's chunk, loaded at a high index | about 3 GiB |
 | Zstandard's parallel compression with an overlap of 2 GiB, against libzstd with threads | about 4 GiB |

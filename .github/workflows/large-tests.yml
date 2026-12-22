@@ -1,0 +1,71 @@
+name: Large tests
+
+# The tests that need more memory or time than a pull request has (docs/testing.md): sources and
+# dictionaries near 2 GiB, streams past the positions their encoders count on 32 bits. Every week, one
+# test at a time, since several together would not fit the runner's 16 GiB.
+on:
+  schedule:
+    - cron: '23 4 * * 6'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DOTNET_NOLOGO: 'true'
+  DOTNET_CLI_TELEMETRY_OPTOUT: 'true'
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
+
+jobs:
+  large:
+    name: Large tests (${{ matrix.library }}, ${{ matrix.framework }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        library: [Zstd, Lz4, Brotli, Xz, Zlib]
+        framework: [net10.0, net11.0]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+          dotnet-version: 10.0.x
+
+      - name: Build
+        env:
+          LIBRARY: ${{ matrix.library }}
+        run: dotnet build "tests/ManagedCompressions.$LIBRARY.Tests" -c Release
+
+      # The native oracles and test data (tools/native-ref), from the cache CI fills on the same image.
+      - uses: $/.github/actions/native-ref
+        with:
+          cache: true
+
+      # The classes that hold them: a test that skips although it was asked to run would pass unseen, so
+      # their number is checked by the option that fails a run with too few.
+      - name: Test
+        env:
+          LIBRARY: ${{ matrix.library }}
+          FRAMEWORK: ${{ matrix.framework }}
+          MANAGEDCOMPRESSIONS_LARGE_TESTS: '1'
+        run: |
+          case "$LIBRARY" in
+            Zstd) classes=('*.HighIndexDictionaryTests' '*.JobCompressionTests') ;;
+            Lz4) classes=('*.LargeSourceTests') ;;
+            Brotli) classes=('*.LargeStreamTests') ;;
+            Xz) classes=('*.DictionaryLimitTests') ;;
+            Zlib) classes=('*.PositionShiftTests') ;;
+          esac
+          for class in "${classes[@]}"; do
+            dotnet test --project "tests/ManagedCompressions.$LIBRARY.Tests" --no-build -c Release -f "$FRAMEWORK" \
+              --filter-class "$class" --max-threads 1 --fail-skips on
+          done
