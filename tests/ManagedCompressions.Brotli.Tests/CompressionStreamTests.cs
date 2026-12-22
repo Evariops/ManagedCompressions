@@ -553,4 +553,34 @@ public sealed class CompressionStreamTests
 
         public override void SetLength(long value) => throw new NotSupportedException();
     }
+
+    /// <summary>
+    /// At qualities 0 and 1, content gathered, then the largest array: their lengths' sum overflowed, and
+    /// the write threw <see cref="ArgumentException"/>. The underlying stream stops it at its first write,
+    /// so that the rest of the 2 GiB, which nothing has touched, is neither compressed nor even resident.
+    /// </summary>
+    [Fact]
+    public async Task The_largest_array_after_gathered_content_is_compressed()
+    {
+        byte[] largest = GC.AllocateUninitializedArray<byte>(Array.MaxLength);
+        foreach (int gathered in (int[])[57, 60_000])
+        {
+            var first = new BrotliCompressionStream(new FullStream(), CompressionLevel.Fastest);
+            first.Write(new byte[gathered]);
+            Assert.Throws<IOException>(() => first.Write(largest));
+            var second = new BrotliCompressionStream(new FullStream(), CompressionLevel.Fastest);
+            await second.WriteAsync(new byte[gathered], TestContext.Current.CancellationToken);
+            await Assert.ThrowsAsync<IOException>(() => second.WriteAsync(largest, TestContext.Current.CancellationToken).AsTask());
+        }
+    }
+
+    /// <summary>A stream that takes nothing.</summary>
+    private sealed class FullStream : MemoryStream
+    {
+        public override void Write(byte[] buffer, int offset, int count) => throw new IOException("Full (test).");
+
+        public override void Write(ReadOnlySpan<byte> buffer) => throw new IOException("Full (test).");
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, System.Threading.CancellationToken cancellationToken = default) => throw new IOException("Full (test).");
+    }
 }

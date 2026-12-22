@@ -321,7 +321,7 @@ public sealed class BrotliCompressionStream : Stream
             FinishFlush(encoder, output);
             if (Gathers)
             {
-                if (Gathered + buffer.Length < BufferSize)
+                if (buffer.Length < BufferSize - Gathered)
                 {
                     buffer.CopyTo(output.AsSpan(BufferSize + Gathered));
                     Gathered += buffer.Length;
@@ -371,7 +371,7 @@ public sealed class BrotliCompressionStream : Stream
             await FinishFlushAsync(encoder, output, cancellationToken).ConfigureAwait(false);
             if (Gathers)
             {
-                if (Gathered + buffer.Length < BufferSize)
+                if (buffer.Length < BufferSize - Gathered)
                 {
                     buffer.Span.CopyTo(output.AsSpan(BufferSize + Gathered));
                     Gathered += buffer.Length;
