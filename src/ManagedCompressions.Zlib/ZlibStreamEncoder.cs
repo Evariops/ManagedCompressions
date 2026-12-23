@@ -18,8 +18,8 @@ namespace ManagedCompressions.Zlib;
 /// </para>
 /// <para>
 /// An encoder keeps its tables and buffers from one stream to the next, after <see cref="Reset"/>, which
-/// forgets the stream before: the next stream is the one a new encoder writes. It holds about 450 KiB
-/// with the default window and memory level. It is not thread-safe: use one per thread.
+/// forgets the stream before: the next stream is the one a new encoder writes. It holds about 580 KiB
+/// with the default level, window and memory level. It is not thread-safe: use one per thread.
 /// </para>
 /// </remarks>
 public sealed class ZlibStreamEncoder : IPooledCodec

@@ -3,7 +3,7 @@ namespace ManagedCompressions.Internal;
 /// <summary>
 /// How much <see cref="CodecPool{TKey, TCodec}"/> keeps of the encoders and decoders of the
 /// <see cref="Zlib.ZlibCompressionStream"/>s that create their own: an encoder's tables and buffers take
-/// 330 KiB and more, on the pinned heap that only a full collection reclaims.
+/// up to 590 KiB, on the pinned heap that only a full collection reclaims.
 /// </summary>
 internal static class PoolLimits
 {

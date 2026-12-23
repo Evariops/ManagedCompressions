@@ -10,8 +10,15 @@ namespace ManagedCompressions.Zlib.Internal;
 /// The search for matches: a hash of the next four bytes leads to the last position that had the same
 /// hash, and each position to the one before it with that hash, as RFC 1951 (section 4) describes; the
 /// levels differ in how far down the chain they look and whether they wait a byte for a longer match.
+/// Levels 4 to 8 keep the last positions of a hash side by side, in a row, rather than in a chain.
 /// </summary>
 /// <remarks>
+/// <para>
+/// A row holds the last <see cref="RowEntries"/> positions whose hash picks it, and a byte more of each
+/// one's hash, its tag. One vector comparison of the tags leaves the positions worth a look, where a chain
+/// loads each position to find the next, most of them from another cache line. A search never sees past its
+/// row, which level 9, whose chains go 512 deep, would lose 1.4 % of its ratio to.
+/// </para>
 /// <para>
 /// A chain link is the distance to the position before, 0 past the window: two bytes per position of
 /// the window. The search stops at <see cref="SearchMargin"/> bytes from the end of the data, so that
@@ -38,14 +45,17 @@ internal sealed unsafe partial class CompressEngine
     /// many for the byte after, the length past which it does not wait, and the longest match whose
     /// positions are all recorded in the chains: of a longer one, the last three only, and none at all
     /// for a limit of 0; and whether it also looks for matches of three bytes, through a table of the last
-    /// position of each three bytes, near enough for their distance to be worth it.
+    /// position of each three bytes, near enough for their distance to be worth it; and whether it searches
+    /// rows rather than chains, the positions it looks at then those of a row, <see cref="RowEntries"/> at most.
     /// </summary>
-    private readonly record struct MatchConfig(bool Lazy, int MaxChain, int Nice, int Good, int LazyLimit, int InsertLimit, bool ThreeBytes = false);
+    private readonly record struct MatchConfig(bool Lazy, int MaxChain, int Nice, int Good, int LazyLimit, int InsertLimit, bool ThreeBytes = false, bool Rows = false);
 
     /// <remarks>
     /// Set on silesia.tar and GitHub's JSON records against zlib-ng at the same level, the zlib .NET ships
     /// (bench/results/x64/zlib-levels.md): from level 2 on, the size within 0.2 % of its, and the speed 0.94
     /// to 1.75 times its; level 1 writes a fifth less, more slowly than zlib-ng's level 1, fixed codes only.
+    /// Levels 4 to 8 search rows since: on a sample of silesia.tar, 1.2 to 2.4 times zlib-ng's speed (x64,
+    /// AVX-512), and a ratio from 0.3 % below its to 0.4 % above.
     /// </remarks>
     private static readonly MatchConfig[] Configs =
     [
@@ -53,11 +63,11 @@ internal sealed unsafe partial class CompressEngine
         new(Lazy: false, MaxChain: 1, Nice: 24, Good: 0, LazyLimit: 0, InsertLimit: 0),
         new(Lazy: false, MaxChain: 2, Nice: 16, Good: 0, LazyLimit: 0, InsertLimit: 16),
         new(Lazy: false, MaxChain: 8, Nice: 32, Good: 0, LazyLimit: 0, InsertLimit: 32),
-        new(Lazy: true, MaxChain: 8, Nice: 32, Good: 8, LazyLimit: 8, InsertLimit: 258),
-        new(Lazy: true, MaxChain: 16, Nice: 64, Good: 8, LazyLimit: 16, InsertLimit: 258),
-        new(Lazy: true, MaxChain: 16, Nice: 64, Good: 8, LazyLimit: 16, InsertLimit: 258, ThreeBytes: true),
-        new(Lazy: true, MaxChain: 32, Nice: 64, Good: 8, LazyLimit: 16, InsertLimit: 258, ThreeBytes: true),
-        new(Lazy: true, MaxChain: 64, Nice: 128, Good: 16, LazyLimit: 32, InsertLimit: 258, ThreeBytes: true),
+        new(Lazy: true, MaxChain: 8, Nice: 32, Good: 8, LazyLimit: 8, InsertLimit: 258, Rows: true),
+        new(Lazy: true, MaxChain: 16, Nice: 64, Good: 8, LazyLimit: 16, InsertLimit: 258, Rows: true),
+        new(Lazy: true, MaxChain: 16, Nice: 64, Good: 8, LazyLimit: 16, InsertLimit: 258, ThreeBytes: true, Rows: true),
+        new(Lazy: true, MaxChain: 32, Nice: 64, Good: 8, LazyLimit: 16, InsertLimit: 258, ThreeBytes: true, Rows: true),
+        new(Lazy: true, MaxChain: 64, Nice: 128, Good: 16, LazyLimit: 32, InsertLimit: 258, ThreeBytes: true, Rows: true),
         new(Lazy: true, MaxChain: 512, Nice: 258, Good: 32, LazyLimit: 258, InsertLimit: 258, ThreeBytes: true),
     ];
 
@@ -248,6 +258,227 @@ internal sealed unsafe partial class CompressEngine
             _symbols = symbols;
             return position;
         }
+    }
+
+    /// <summary>
+    /// <see cref="LazyMatches"/> for the levels that search rows (<see cref="MatchConfig.Rows"/>): the same
+    /// choices, from the candidates <see cref="RowMatchAt"/> finds rather than those of a chain.
+    /// </summary>
+    private int LazyRows(byte* src, int position, int stop, int end)
+    {
+        fixed (int* positions = _rowPositions)
+        fixed (int* three = _three)
+        fixed (byte* tags = _rowTags)
+        fixed (byte* rowHeads = _rowHeads)
+        fixed (int* literalCounts = _literalCounts)
+        fixed (int* lengthCounts = _lengthCounts)
+        fixed (int* distanceCounts = _distanceCounts)
+        {
+            uint* buffer = Pointer(_symbolBuffer);
+            int symbols = _symbols;
+            int limit = Math.Min(stop, end - SearchMargin);
+            int shift = 32 - _rowBits - RowTagBits;
+            int maxDistance = _maxDistance;
+            int baseShift = _base;
+            MatchConfig config = Config;
+            int shortest = ShortestMatch;
+
+            // The match found at the byte before, held back, and whether that byte waits to be written.
+            int heldLength = 0;
+            int heldDistance = 0;
+            bool waiting = false;
+            while (position < limit && symbols < BlockSymbols - 1)
+            {
+                uint hash = RowHash(src + position, shift);
+                int at = position + baseShift;
+
+                // Past a good match, the byte after is looked at less.
+                int maxCandidates = heldLength >= config.Good ? config.MaxChain >> 2 : config.MaxChain;
+                int length = 0;
+                int distance = 0;
+                if (heldLength < config.LazyLimit || !waiting)
+                {
+                    length = RowMatchAt(src, position, end, at, hash, positions, tags, rowHeads, maxDistance, baseShift, maxCandidates, config.Nice, Math.Max(heldLength, shortest - 1), out distance);
+                }
+
+                RowInsert(hash, at, positions, tags, rowHeads);
+
+                if (three != null)
+                {
+                    // The last position of the three bytes: a match the four-byte chains cannot find, near enough.
+                    uint hash3 = Hash3(src + position);
+                    int near = three[hash3];
+                    three[hash3] = at;
+                    if (length < MinMatch && (uint)(at - near - 1) < (uint)Math.Min(FarForThree, maxDistance))
+                    {
+                        byte* match = src + (near - baseShift);
+                        if (((Unsafe.ReadUnaligned<uint>(match) ^ Unsafe.ReadUnaligned<uint>(src + position)) & 0xFFFFFF) == 0)
+                        {
+                            int found = MatchLength(src + position, match, Math.Min(MaxMatch, end - position));
+                            if (found > length && found > heldLength)
+                            {
+                                length = found;
+                                distance = at - near;
+                            }
+                        }
+                    }
+                }
+
+                if (waiting && heldLength >= shortest && length <= heldLength)
+                {
+                    // The match before is as long: take it, from the byte before.
+                    EmitMatch(buffer, lengthCounts, distanceCounts, ref symbols, heldLength, heldDistance);
+                    int covered = Math.Min(position - 1 + heldLength, limit);
+                    for (int q = heldLength <= config.InsertLimit ? position + 1 : Math.Max(position + 1, covered - 3); q < covered; q++)
+                    {
+                        RowInsert(RowHash(src + q, shift), q + baseShift, positions, tags, rowHeads);
+                        if (three != null)
+                        {
+                            three[Hash3(src + q)] = q + baseShift;
+                        }
+                    }
+
+                    position += heldLength - 1;
+                    waiting = false;
+                    heldLength = 0;
+                    continue;
+                }
+
+                if (waiting)
+                {
+                    EmitLiteral(buffer, literalCounts, ref symbols, src[position - 1]);
+                }
+
+                waiting = true;
+                heldLength = length;
+                heldDistance = distance;
+                position++;
+            }
+
+            if (waiting)
+            {
+                if (heldLength >= shortest)
+                {
+                    // The held match may run past the limit: it was found within the input.
+                    EmitMatch(buffer, lengthCounts, distanceCounts, ref symbols, heldLength, heldDistance);
+                    position += heldLength - 1;
+                }
+                else
+                {
+                    EmitLiteral(buffer, literalCounts, ref symbols, src[position - 1]);
+                }
+            }
+
+            position = Tail(src, position, stop, buffer, literalCounts, ref symbols);
+            _symbols = symbols;
+            return position;
+        }
+    }
+
+    /// <summary>The hash of the four bytes at <paramref name="p"/> for the rows: its high bits pick the row, the last eight are the tag.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint RowHash(byte* p, int shift) => (Unsafe.ReadUnaligned<uint>(p) * 2654435761u) >> shift;
+
+    /// <summary>Records a position in its row, in the place of the oldest: a row fills downwards, then around.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void RowInsert(uint hash, int at, int* positions, byte* tags, byte* rowHeads)
+    {
+        nuint row = hash >> RowTagBits;
+        uint slot = (uint)(rowHeads[row] - 1) & (RowEntries - 1);
+        rowHeads[row] = (byte)slot;
+        nuint entry = (row * RowEntries) + slot;
+        tags[entry] = (byte)hash;
+        positions[entry] = at;
+    }
+
+    /// <summary>
+    /// The entries of a row whose tag is <paramref name="tag"/>, a bit each: the same whether the processor
+    /// compares them at once or not, so that the stream does not depend on it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint RowCandidates(byte* tags, byte tag)
+    {
+        if (Vector128.IsHardwareAccelerated)
+        {
+            return Vector128.Equals(Vector128.Load(tags), Vector128.Create(tag)).ExtractMostSignificantBits();
+        }
+
+        uint candidates = 0;
+        for (int i = 0; i < RowEntries; i++)
+        {
+            candidates |= (tags[i] == tag ? 1u : 0u) << i;
+        }
+
+        return candidates;
+    }
+
+    /// <summary>
+    /// The longest match for the position <paramref name="at"/> among those of its row with its tag, the
+    /// latest first, longer than <paramref name="atLeast"/>: its length, or 0.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int RowMatchAt(byte* src, int position, int end, int at, uint hash, int* positions, byte* tags, byte* rowHeads, int maxDistance, int baseShift, int maxCandidates, int nice, int atLeast, out int distance)
+    {
+        distance = 0;
+        int best = atLeast;
+        int max = Math.Min(MaxMatch, end - position);
+        if (best >= max)
+        {
+            return 0;
+        }
+
+        // Turned so that the latest entry, at the row's head, is the lowest bit.
+        nuint row = hash >> RowTagBits;
+        uint first = rowHeads[row];
+        uint candidates = RowCandidates(tags + (row * RowEntries), (byte)hash);
+        candidates = ((candidates | (candidates << RowEntries)) >> (int)first) & ((1u << RowEntries) - 1);
+        if (candidates == 0)
+        {
+            return 0;
+        }
+
+        byte* current = src + position;
+        int* rowPositions = positions + (row * RowEntries);
+        int found = 0;
+
+        // The four bytes that end a match one longer than the best, or the first four while it is shorter
+        // than three: a candidate without them is passed over.
+        int checkAt = best >= 3 ? best - 3 : 0;
+        uint tail = Unsafe.ReadUnaligned<uint>(current + checkAt);
+        do
+        {
+            uint slot = (first + (uint)BitOperations.TrailingZeroCount(candidates)) & (RowEntries - 1);
+            candidates &= candidates - 1;
+            int candidate = rowPositions[slot];
+            if (at - candidate > maxDistance)
+            {
+                // Those after are older still, or an earlier stream's.
+                break;
+            }
+
+            byte* match = src + (candidate - baseShift);
+            Bounds.Within(match + checkAt, 4, src, src + end);
+            if (Unsafe.ReadUnaligned<uint>(match + checkAt) == tail)
+            {
+                int length = MatchLength(current, match, max);
+                if (length > best)
+                {
+                    best = length;
+                    found = at - candidate;
+                    if (length >= nice || length == max)
+                    {
+                        break;
+                    }
+
+                    checkAt = best - 3;
+                    tail = Unsafe.ReadUnaligned<uint>(current + checkAt);
+                }
+            }
+        }
+        while (--maxCandidates != 0 && candidates != 0);
+
+        distance = found;
+        return found == 0 ? 0 : best;
     }
 
     /// <summary>Literals alone (<see cref="ZlibStrategy.HuffmanOnly"/>), until the block is full or the input ends.</summary>

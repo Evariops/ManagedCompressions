@@ -215,8 +215,8 @@ than their window; a smaller input takes less:
 | `XzEncoder`, `XzStream`, `XzCompressor.CompressAsync` on several threads | the degree's compressors and up to twice the degree's blocks with their output: some 1.5 GiB at preset 6 on 8 threads. The degree bounds it, as it bounds liblzma's `lzma_stream_encoder_mt`; with 0 or less it is the machine's processor count. |
 | `Lz4FrameCompressor` | its level's tables and one block, whatever the source's size |
 | `Lz4FrameEncoder` | the same and the blocks it gathers: some 0.5 MiB with 64 KiB blocks, 8.4 MiB with 4 MiB blocks. A destination smaller than `GetMaxCompressedLength` leaves the call's output waiting in the encoder, as large as the call's source at most |
-| `ZlibCompressor` | 330 KiB with the default level, window and memory level, 460 KiB at most: its hash table, its chains and a block's symbols |
-| `ZlibStreamEncoder` | 450 KiB with the defaults, 590 KiB at most: the same, plus 64 KiB input and output buffers |
+| `ZlibCompressor` | 460 KiB with the default level, window and memory level, and at most: its hash table, its chains or rows, and a block's symbols |
+| `ZlibStreamEncoder` | 580 KiB with the defaults, 590 KiB at most: the same, plus 64 KiB input and output buffers |
 
 LZMA dictionaries are capped at 1 GiB (`LzmaOptions.MaxDictionarySize`), the most the decoders accept. A
 larger one is refused when it is set, and one a binary-tree match finder cannot index is refused when
