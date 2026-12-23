@@ -156,7 +156,8 @@ internal static unsafe class FseEncoder
             throw new UnreachableException("FSE_normalizeCount: unsupported table log");
         }
 
-        ReadOnlySpan<uint> restToBeatTable = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000];
+        // libzstd rounds below a probability of 8 only: past it, a rest that nothing beats.
+        ReadOnlySpan<uint> restToBeatTable = [0, 473195, 504333, 520860, 550000, 700000, 750000, 830000, 1 << 20];
         short lowProbCount = useLowProbCount ? (short)-1 : (short)1;
         int scale = 62 - (int)tableLog;
         ulong step = (1UL << 62) / (uint)total;
@@ -173,36 +174,22 @@ internal static unsafe class FseEncoder
                 return 0;
             }
 
-            if (count[s] == 0)
+            // Whether a symbol is absent, below one state or rounded up is a coin toss in a small block: no
+            // branch on it. An absent one scales to 0, which is not rounded.
+            ulong scaled = count[s] * step;
+            int probability = (int)(scaled >> scale);
+            ulong restToBeat = vStep * restToBeatTable[Math.Min(probability, 8)];
+            probability += scaled - ((ulong)(uint)probability << scale) > restToBeat ? 1 : 0;
+            int low = -(count[s] - 1 < lowThreshold ? 1 : 0);
+            probability &= ~low;
+            if (probability > largestProbability)
             {
-                normalized[s] = 0;
-                continue;
+                largestProbability = (short)probability;
+                largest = s;
             }
 
-            if (count[s] <= lowThreshold)
-            {
-                normalized[s] = lowProbCount;
-                stillToDistribute--;
-            }
-            else
-            {
-                ulong scaled = count[s] * step;
-                short probability = (short)(scaled >> scale);
-                if (probability < 8)
-                {
-                    ulong restToBeat = vStep * restToBeatTable[probability];
-                    probability += (short)(scaled - ((ulong)probability << scale) > restToBeat ? 1 : 0);
-                }
-
-                if (probability > largestProbability)
-                {
-                    largestProbability = probability;
-                    largest = s;
-                }
-
-                normalized[s] = probability;
-                stillToDistribute -= probability;
-            }
+            normalized[s] = (short)(probability | (lowProbCount & low));
+            stillToDistribute -= probability - low;
         }
 
         if (-stillToDistribute >= (normalized[largest] >> 1))
@@ -478,49 +465,43 @@ internal static unsafe class FseEncoder
         ushort* cumul = stackalloc ushort[256 + 2];
         byte* tableSymbol = stackalloc byte[(1 << MaxTableLog) + 8];
         byte* spread = stackalloc byte[(1 << MaxTableLog) + 8];
-        uint highThreshold = tableSize - 1;
         ushort* stateTable = table.StateTable;
         FseSymbolTransform* symbolTT = table.Symbols;
         table.TableLog = (int)tableLog;
         table.MaxSymbolValue = (int)maxSymbolValue;
 
         // ---- the symbols' first positions; the low-probability ones at the top of the table
-        cumul[0] = 0;
-        for (uint u = 1; u <= maxSV1; u++)
+        byte* lowSymbols = stackalloc byte[256 + 1];
+        uint lows = 0;
+        uint next = 0;
+        for (uint u = 0; u < maxSV1; u++)
         {
-            if (normalized[u - 1] == -1)
-            {
-                cumul[u] = (ushort)(cumul[u - 1] + 1);
-                tableSymbol[highThreshold--] = (byte)(u - 1);
-            }
-            else
-            {
-                Debug.Assert(normalized[u - 1] >= 0);
-                cumul[u] = (ushort)(cumul[u - 1] + (ushort)normalized[u - 1]);
-            }
+            Debug.Assert(normalized[u] >= -1);
+            uint isLow = (uint)normalized[u] >> 31;
+            cumul[u] = (ushort)next;
+            next += (uint)normalized[u] + (2 * isLow);
+            lowSymbols[lows] = (byte)u;
+            lows += isLow;
         }
 
-        cumul[maxSV1] = (ushort)(tableSize + 1);
-
-        // ---- the spread
-        if (highThreshold == tableSize - 1)
+        // ---- the spread: the other symbols laid down in order eight at a time, then scattered
+        ulong add = 0x0101010101010101UL;
+        nuint laid = 0;
+        ulong value = 0;
+        for (uint s = 0; s < maxSV1; s++, value += add)
         {
-            // No low-probability symbol: laid down in order eight at a time, then scattered.
-            ulong add = 0x0101010101010101UL;
-            nuint position = 0;
-            ulong value = 0;
-            for (uint s = 0; s < maxSV1; s++, value += add)
+            int n = Math.Max((int)normalized[s], 0);
+            Unsafe.WriteUnaligned(spread + laid, value);
+            for (int i = 8; i < n; i += 8)
             {
-                int n = normalized[s];
-                Unsafe.WriteUnaligned(spread + position, value);
-                for (int i = 8; i < n; i += 8)
-                {
-                    Unsafe.WriteUnaligned(spread + position + (nuint)i, value);
-                }
-
-                position += (nuint)n;
+                Unsafe.WriteUnaligned(spread + laid + (nuint)i, value);
             }
 
+            laid += (nuint)n;
+        }
+
+        if (lows == 0)
+        {
             uint at = 0;
             for (uint s = 0; s < tableSize; s += 2)
             {
@@ -533,57 +514,61 @@ internal static unsafe class FseEncoder
         }
         else
         {
-            uint position = 0;
-            for (uint symbol = 0; symbol < maxSV1; symbol++)
+            Scatter(tableSymbol, spread, step, tableSize, tableSize - lows);
+            for (uint u = 0; u < lows; u++)
             {
-                int frequency = normalized[symbol];
-                for (int n = 0; n < frequency; n++)
-                {
-                    tableSymbol[position] = (byte)symbol;
-                    position = (position + step) & tableMask;
-                    while (position > highThreshold)
-                    {
-                        position = (position + step) & tableMask;
-                    }
-                }
+                tableSymbol[tableSize - 1 - u] = lowSymbols[u];
             }
-
-            Debug.Assert(position == 0);
         }
 
         // ---- the state table, sorted by symbol: each state's next state
-        for (uint u = 0; u < tableSize; u++)
-        {
-            byte s = tableSymbol[u];
-            stateTable[cumul[s]++] = (ushort)(tableSize + u);
-        }
+        FillStates(stateTable, tableSymbol, cumul, tableSize);
 
         // ---- the symbol transforms
         uint total = 0;
         for (uint s = 0; s <= maxSymbolValue; s++)
         {
-            switch (normalized[s])
-            {
-                case 0:
-                    // Filled nonetheless: the bit cost of an absent symbol reads it.
-                    symbolTT[s].DeltaNbBits = ((tableLog + 1) << 16) - (1u << (int)tableLog);
-                    break;
-                case -1:
-                case 1:
-                    symbolTT[s].DeltaNbBits = (tableLog << 16) - (1u << (int)tableLog);
-                    symbolTT[s].DeltaFindState = (int)(total - 1);
-                    total++;
-                    break;
-                default:
-                {
-                    uint maxBitsOut = tableLog - (uint)BitOperations.Log2((uint)normalized[s] - 1);
-                    uint minStatePlus = (uint)normalized[s] << (int)maxBitsOut;
-                    symbolTT[s].DeltaNbBits = (maxBitsOut << 16) - minStatePlus;
-                    symbolTT[s].DeltaFindState = (int)(total - (uint)normalized[s]);
-                    total += (uint)normalized[s];
-                    break;
-                }
-            }
+            // One formula for a symbol of one state, of more, and an absent one, whose bit cost is read: as a
+            // symbol of one state, but a bit more.
+            uint states = (uint)Math.Abs((int)normalized[s]);
+            uint absent = states == 0 ? 1u : 0u;
+            uint atLeastOne = states + absent;
+            uint maxBitsOut = tableLog - (uint)BitOperations.Log2(atLeastOne - 1);
+            symbolTT[s].DeltaNbBits = ((maxBitsOut + absent) << 16) - (atLeastOne << (int)maxBitsOut);
+            symbolTT[s].DeltaFindState = (int)(total - states);
+            total += states;
+        }
+    }
+
+    /// <summary>
+    /// The symbols laid down in <paramref name="spread"/> to the first <paramref name="cells"/> cells of a table, a
+    /// step apart. The other cells are the low-probability symbols': they get the next symbol like the others,
+    /// which then stays the next, rather than be skipped by a branch on where the step falls.
+    /// </summary>
+    /// <remarks>Out of line, as the next one, where the JIT keeps all it needs in registers.</remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Scatter(byte* table, byte* spread, uint step, uint tableSize, uint cells)
+    {
+        nuint position = 0;
+        for (uint left = tableSize; left != 0; left--)
+        {
+            table[position] = *spread;
+            spread += position < cells ? 1 : 0;
+            position = (position + step) & (tableSize - 1);
+        }
+
+        Debug.Assert(position == 0, "a step that reaches every cell");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void FillStates(ushort* states, byte* symbols, ushort* next, uint tableSize)
+    {
+        for (nuint u = 0; u < tableSize; u++)
+        {
+            nuint symbol = symbols[u];
+            nuint place = next[symbol];
+            next[symbol] = (ushort)(place + 1);
+            states[place] = (ushort)(tableSize + u);
         }
     }
 
