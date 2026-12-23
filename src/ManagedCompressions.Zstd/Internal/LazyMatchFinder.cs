@@ -101,6 +101,16 @@ internal static unsafe class LazyMatchFinder
         int depth = state.Parameters.Strategy - Strategy.Greedy;
         if (!state.Parameters.UsesRowMatchFinder)
         {
+            if (TDictionary.Mode == NoDictionary.Value && LinkedChains.Fit(ref state, source + size))
+            {
+                return minMatch switch
+                {
+                    5 => ByDepth<LinkedChainSearch<Hash5>>(ref state, store, rep, source, size, depth),
+                    6 => ByDepth<LinkedChainSearch<Hash6>>(ref state, store, rep, source, size, depth),
+                    _ => ByDepth<LinkedChainSearch<Hash4>>(ref state, store, rep, source, size, depth),
+                };
+            }
+
             return minMatch switch
             {
                 5 => ByDepth<HashChainSearch<Hash5, TDictionary>>(ref state, store, rep, source, size, depth),
@@ -440,6 +450,11 @@ internal static unsafe class LazyMatchFinder
 
         state.LazySkipping = false;
         TSearch.Prepare(ref state);
+        if (TSearch.LinksAhead)
+        {
+            TSearch.Link(ref state, ilimit);
+        }
+
         if (TSearch.UsesRows)
         {
             TSearch.FillHashCache(ref state, state.NextToUpdate, ilimit);
@@ -497,6 +512,11 @@ internal static unsafe class LazyMatchFinder
                 // are inserted.
                 nuint step = ((nuint)(ip - anchor) >> SearchStrength) + 1;
                 ip += step;
+                if (TSearch.LinksAhead && step > LazySkippingStep && !state.LazySkipping)
+                {
+                    TSearch.Unlink(ref state);
+                }
+
                 state.LazySkipping = step > LazySkippingStep;
                 continue;
             }
@@ -667,6 +687,11 @@ internal static unsafe class LazyMatchFinder
             }
         }
 
+        if (TSearch.LinksAhead)
+        {
+            TSearch.Unlink(ref state);
+        }
+
         // A first offset invalid at the start, made valid since, hands the saved one down.
         offsetSaved2 = offsetSaved1 != 0 && offset1 != 0 ? offsetSaved1 : offsetSaved2;
         rep[0] = offset1 != 0 ? offset1 : offsetSaved1;
@@ -747,6 +772,15 @@ internal unsafe interface ILazySearch
     /// <c>ZSTD_insertAndFindFirstIndex</c>, <c>ZSTD_row_update</c>): all of them, without the cache.
     /// </summary>
     static abstract void Fill(ref MatchState state, byte* ip);
+
+    /// <summary>Whether the positions are linked ahead of the search: <see cref="LinkedChainSearch{THash}"/>.</summary>
+    static abstract bool LinksAhead { get; }
+
+    /// <summary>Before a block's first search: positions may be linked up to <paramref name="limit"/>.</summary>
+    static abstract void Link(ref MatchState state, byte* limit);
+
+    /// <summary>The links past the last search undone, as they are at the end of a block or where libzstd inserts only the positions it searches.</summary>
+    static abstract void Unlink(ref MatchState state);
 }
 
 /// <summary>
@@ -761,6 +795,16 @@ internal readonly unsafe struct HashChainSearch<THash, TDictionary> : ILazySearc
     public static bool UsesRows => false;
 
     public static int DictionaryMode => TDictionary.Mode;
+
+    public static bool LinksAhead => false;
+
+    public static void Link(ref MatchState state, byte* limit)
+    {
+    }
+
+    public static void Unlink(ref MatchState state)
+    {
+    }
 
     public static void Fill(ref MatchState state, byte* ip) => InsertAndFindFirstIndex(ref state, ip);
 
@@ -963,6 +1007,16 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
     public static bool UsesRows => false;
 
     public static int DictionaryMode => TDictionary.Mode;
+
+    public static bool LinksAhead => false;
+
+    public static void Link(ref MatchState state, byte* limit)
+    {
+    }
+
+    public static void Unlink(ref MatchState state)
+    {
+    }
 
     /// <summary>Not used: a dictionary goes into the tree sorted, as the optimal parsers insert (<see cref="OptimalMatchFinder.FillTree"/>).</summary>
     public static void Fill(ref MatchState state, byte* ip) => throw new NotSupportedException();
@@ -1413,6 +1467,16 @@ internal readonly unsafe struct RowSearch<THash, TRow, TDictionary> : ILazySearc
     public static bool UsesRows => true;
 
     public static int DictionaryMode => TDictionary.Mode;
+
+    public static bool LinksAhead => false;
+
+    public static void Link(ref MatchState state, byte* limit)
+    {
+    }
+
+    public static void Unlink(ref MatchState state)
+    {
+    }
 
     /// <summary>libzstd's <c>ZSTD_row_update</c>: every position up to <paramref name="ip"/>, hashed without the cache.</summary>
     public static void Fill(ref MatchState state, byte* ip)
