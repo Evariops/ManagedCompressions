@@ -1,3 +1,4 @@
+using System;
 using System.IO;
 using System.IO.Compression;
 using ManagedCompressions.Tests;
@@ -18,7 +19,7 @@ public sealed class StreamAllocationTests
     private const long MaxBytesPerXzStream = 112;
 
     /// <summary>Bytes a new warm <see cref="LzmaStream"/> may allocate: the stream object. Never raise it.</summary>
-    private const long MaxBytesPerLzmaStream = 104;
+    private const long MaxBytesPerLzmaStream = 96;
 
     /// <summary>
     /// At <see cref="CompressionLevel.Optimal"/>, preset 6, the window and the trees take 9 bytes per byte
@@ -39,6 +40,78 @@ public sealed class StreamAllocationTests
         long xz = StreamAllocations.Compressing(s => new XzStream(s, level, leaveOpen: true), s => new XzStream(s, CompressionMode.Decompress, leaveOpen: true), data, 4);
         long lzma = StreamAllocations.Compressing(s => new LzmaStream(s, level, leaveOpen: true), s => new LzmaStream(s, CompressionMode.Decompress, leaveOpen: true), data, 4);
         Assert.True(xz <= MaxBytesPerXzStream && lzma <= MaxBytesPerLzmaStream, $"{level}, {size} bytes: {xz} bytes allocated per XzStream, {lzma} per LzmaStream");
+    }
+
+    /// <summary>The options object is the caller's, kept here from one stream to the next.</summary>
+    [Theory]
+    [InlineData(0, false, 1 << 10)]
+    [InlineData(3, false, 64 << 10)]
+    [InlineData(5, true, 64 << 10)]
+    [InlineData(6, false, 256 << 10)]
+    public void A_new_compressing_stream_with_options_allocates_only_itself(int preset, bool extreme, int size)
+    {
+        Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
+        byte[] data = StreamAllocations.Content(size);
+        LzmaOptions options = LzmaOptions.FromPreset(preset, extreme);
+        XzCompressionOptions xzOptions = extreme ? new() { Lzma2 = options, Check = XzCheck.Crc32 } : new() { Preset = preset };
+        long xz = StreamAllocations.Compressing(s => new XzStream(s, xzOptions, leaveOpen: true), s => new XzStream(s, CompressionMode.Decompress, leaveOpen: true), data, 4);
+        long lzma = StreamAllocations.Compressing(s => new LzmaStream(s, options, leaveOpen: true), s => new LzmaStream(s, CompressionMode.Decompress, leaveOpen: true), data, 4);
+        Assert.True(xz <= MaxBytesPerXzStream && lzma <= MaxBytesPerLzmaStream, $"preset {preset}, {size} bytes: {xz} bytes allocated per XzStream, {lzma} per LzmaStream");
+    }
+
+    /// <summary>
+    /// Streams of settings one apart from each other, in turn: each writes what an encoder of its own
+    /// does, whatever the streams before it returned to the pool. Those with filters, blocks or threads
+    /// take none from it.
+    /// </summary>
+    [Fact]
+    public void A_stream_with_options_takes_an_encoder_of_its_settings_from_the_pool()
+    {
+        static LzmaOptions Lzma(Action<LzmaOptions> set)
+        {
+            LzmaOptions options = LzmaOptions.FromPreset(1);
+            set(options);
+            return options;
+        }
+
+        LzmaOptions[] lzma =
+        [
+            LzmaOptions.FromPreset(0),
+            LzmaOptions.FromPreset(1),
+            LzmaOptions.FromPreset(6),
+            Lzma(o => o.DictionarySize = 4096),
+            Lzma(o => o.LiteralContextBits = 0),
+            Lzma(o => o.LiteralPositionBits = 1),
+            Lzma(o => o.PositionBits = 0),
+            Lzma(o => o.Mode = LzmaMode.Normal),
+            Lzma(o => o.NiceLength = 8),
+            Lzma(o => o.MatchFinder = LzmaMatchFinder.Bt3),
+            Lzma(o => o.Depth = 1),
+        ];
+        var delta = new XzCompressionOptions { Preset = 1 };
+        delta.Filters.Add(XzFilter.Delta(4));
+        XzCompressionOptions[] xz =
+        [
+            .. Array.ConvertAll(lzma, o => new XzCompressionOptions { Lzma2 = o }),
+            new() { Preset = 1 },
+            new() { Preset = 1, Extreme = true },
+            new() { Preset = 1, Check = XzCheck.None },
+            new() { Preset = 1, Check = XzCheck.Sha256 },
+            new() { Preset = 1, BlockSize = 50_000 },
+            new() { Preset = 1, MaxDegreeOfParallelism = 2 },
+            delta,
+        ];
+        byte[] data = StreamAllocations.Content(120_000);
+        byte[][] expectedLzma = Array.ConvertAll(lzma, o => StreamAllocations.Compress(s => new LzmaStream(s, new LzmaEncoder(o), leaveOpen: true), data));
+        byte[][] expectedXz = Array.ConvertAll(xz, o => StreamAllocations.Compress(s => new XzStream(s, new XzEncoder(o), leaveOpen: true), data));
+        var random = new Random(8);
+        for (int round = 0; round < 150; round++)
+        {
+            int i = random.Next(lzma.Length);
+            Assert.True(expectedLzma[i].AsSpan().SequenceEqual(StreamAllocations.Compress(s => new LzmaStream(s, lzma[i], leaveOpen: true), data)), $"round {round}: lzma {i}");
+            int k = random.Next(xz.Length);
+            Assert.True(expectedXz[k].AsSpan().SequenceEqual(StreamAllocations.Compress(s => new XzStream(s, xz[k], leaveOpen: true), data)), $"round {round}: xz {k}");
+        }
     }
 
     [Theory]

@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Threading.Tasks;
@@ -272,7 +274,7 @@ public sealed class CompressionStreamTests
         foreach (ZlibFormat format in Formats)
         {
             byte[] data = DataKinds.Generate("mixed", 200_000, 6);
-            byte[] fresh = WriteWith(new ZlibCompressionOptions { Level = 6 }, data, format);
+            byte[] fresh = WriteWithNewEncoder(new ZlibCompressionOptions { Level = 6 }, data, format);
             for (int i = 0; i < 4; i++)
             {
                 // Other content first, then the same content through a stream that takes the pooled encoder.
@@ -281,6 +283,60 @@ public sealed class CompressionStreamTests
                 Assert.True(data.AsSpan().SequenceEqual(Read(fresh, format, random)), $"{format}: a pooled decoder reads otherwise");
             }
         }
+    }
+
+    /// <summary>
+    /// Streams of settings one apart from each other, in turn: each takes from the pool an encoder of its
+    /// own settings, whatever the streams before it returned, and writes what a new one does.
+    /// </summary>
+    [Fact]
+    public void A_stream_with_options_takes_an_encoder_of_its_settings_from_the_pool()
+    {
+        ZlibCompressionOptions[] settings =
+        [
+            new(),
+            new() { Level = 0 },
+            new() { Level = 5 },
+            new() { Level = 9 },
+            new() { WindowLog = 9 },
+            new() { MemoryLevel = 1 },
+            new() { MemoryLevel = 9 },
+            new() { Strategy = ZlibStrategy.Filtered },
+            new() { Strategy = ZlibStrategy.HuffmanOnly },
+            new() { Strategy = ZlibStrategy.RunLengthEncoding },
+            new() { Strategy = ZlibStrategy.Fixed },
+        ];
+        byte[] data = DataKinds.Generate("mixed", 150_000, 8);
+        var expected = new Dictionary<(int, ZlibFormat), byte[]>();
+        for (int i = 0; i < settings.Length; i++)
+        {
+            foreach (ZlibFormat format in Formats)
+            {
+                expected[(i, format)] = WriteWithNewEncoder(settings[i], data, format);
+            }
+        }
+
+        var random = new Random(8);
+        for (int round = 0; round < 400; round++)
+        {
+            int i = random.Next(settings.Length);
+            ZlibFormat format = Formats[random.Next(Formats.Length)];
+            Assert.True(expected[(i, format)].AsSpan().SequenceEqual(WriteWith(settings[i], data, format)), $"round {round}: settings {i}, {format}");
+        }
+
+        Assert.Equal("format", Assert.Throws<ArgumentOutOfRangeException>(() => new ZlibCompressionStream(new MemoryStream(), settings[0], (ZlibFormat)3)).ParamName);
+
+        // The options are read as the stream is created: changing them after changes no stream, and no key.
+        var options = new ZlibCompressionOptions { Level = 5 };
+        var compressed = new MemoryStream();
+        using (var writer = new ZlibCompressionStream(compressed, options, leaveOpen: true))
+        {
+            options.Level = 9;
+            writer.Write(data);
+        }
+
+        Assert.True(expected[(2, ZlibFormat.Zlib)].AsSpan().SequenceEqual(compressed.ToArray()));
+        Assert.True(expected[(3, ZlibFormat.Zlib)].AsSpan().SequenceEqual(WriteWith(options, data, ZlibFormat.Zlib)));
     }
 
     /// <summary>
@@ -368,6 +424,17 @@ public sealed class CompressionStreamTests
         }
 
         return compressed.ToArray();
+    }
+
+    /// <summary>What a stream writes, from a new encoder rather than the pool's.</summary>
+    private static byte[] WriteWithNewEncoder(ZlibCompressionOptions options, byte[] data, ZlibFormat format)
+    {
+        var encoder = new ZlibStreamEncoder(options, format);
+        byte[] compressed = new byte[(2 * data.Length) + 1000];
+        Assert.Equal(OperationStatus.Done, encoder.Compress(data, compressed, out int consumed, out int written, isFinalBlock: false));
+        Assert.Equal(data.Length, consumed);
+        Assert.Equal(OperationStatus.Done, encoder.Compress([], compressed.AsSpan(written), out _, out int last, isFinalBlock: true));
+        return compressed.AsSpan(0, written + last).ToArray();
     }
 
     private static byte[] WriteWith(ZlibCompressionOptions options, byte[] data, ZlibFormat format)

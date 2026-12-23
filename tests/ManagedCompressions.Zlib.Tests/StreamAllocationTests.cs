@@ -15,7 +15,7 @@ namespace ManagedCompressions.Zlib.Tests;
 public sealed class StreamAllocationTests
 {
     /// <summary>Bytes a new warm stream may allocate: the stream object. Never raise it.</summary>
-    private const long MaxBytesPerStream = 88;
+    private const long MaxBytesPerStream = 80;
 
     [Theory]
     [InlineData(ZlibFormat.Deflate, CompressionLevel.NoCompression, 1 << 10)]
@@ -36,6 +36,24 @@ public sealed class StreamAllocationTests
             StreamAllocations.Content(size),
             level == CompressionLevel.SmallestSize ? 3 : 10);
         Assert.True(perStream <= MaxBytesPerStream, $"{format}, {level}, {size} bytes: {perStream} bytes allocated per stream");
+    }
+
+    /// <summary>The options object is the caller's, kept here from one stream to the next.</summary>
+    [Theory]
+    [InlineData(ZlibFormat.Gzip, 6, 15, 0, ZlibStrategy.Default, 1 << 10)]
+    [InlineData(ZlibFormat.Zlib, 3, 15, 0, ZlibStrategy.Default, 64 << 10)]
+    [InlineData(ZlibFormat.Deflate, 9, 12, 9, ZlibStrategy.Filtered, 64 << 10)]
+    [InlineData(ZlibFormat.Zlib, 6, 9, 1, ZlibStrategy.HuffmanOnly, 1 << 20)]
+    public void A_new_compressing_stream_with_options_allocates_only_itself(
+        ZlibFormat format, int level, int windowLog, int memoryLevel, ZlibStrategy strategy, int size)
+    {
+        Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
+        var options = new ZlibCompressionOptions { Level = level, WindowLog = windowLog, MemoryLevel = memoryLevel, Strategy = strategy };
+        long perStream = StreamAllocations.Compressing(
+            s => new ZlibCompressionStream(s, options, format, leaveOpen: true),
+            s => new ZlibCompressionStream(s, CompressionMode.Decompress, format, leaveOpen: true),
+            StreamAllocations.Content(size));
+        Assert.True(perStream <= MaxBytesPerStream, $"{format}, level {level}, {size} bytes: {perStream} bytes allocated per stream");
     }
 
     [Theory]

@@ -199,11 +199,11 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
   data, ends the stream, as with gzip and `GZipStream`. Invalid data throws `InvalidDataException`, with
   zlib-ng's reason, and so does a stream the underlying stream ends inside, where .NET's streams end
   quietly. Once the stream has ended, a seekable underlying stream is moved back to just after it.
-- A stream made without `ZlibCompressionOptions` takes its encoder or decoder from a pool the library
-  keeps, and gives it back, reset, once disposed of: a stream per request reuses the tables of the
-  streams before rather than allocate its own, and allocates only itself, 88 bytes. Its buffers come from
-  the shared array pool. A stream per payload of 1 KB writes 1.35 times as fast as `GZipStream` and reads
-  1.66 times as fast.
+- A stream takes its encoder or decoder from a pool the library keeps, with options or not, and gives it
+  back, reset, once disposed of: a stream per request reuses the tables of the streams before rather
+  than allocate its own, and allocates only itself, 80 bytes. Its buffers come from the shared array
+  pool. A stream per payload of 1 KB writes 1.35 times as fast as `GZipStream` and reads 1.66 times as
+  fast.
 - One operation at a time, synchronous or asynchronous: another one meanwhile, on any thread, throws
   `InvalidOperationException`.
 

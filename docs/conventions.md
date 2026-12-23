@@ -129,8 +129,8 @@ Once the pool holds its codec, a new stream allocates only itself, whatever the 
 | `ZstdStream` | 144 |
 | `Lz4Stream` | 120 |
 | `XzStream` | 112 |
-| `LzmaStream` | 104 |
-| `ZlibCompressionStream` | 88 |
+| `LzmaStream` | 96 |
+| `ZlibCompressionStream` | 80 |
 | `BrotliCompressionStream` | 72 |
 
 Each library's tests hold its number. Each stream's remarks say which constructors take from the pool

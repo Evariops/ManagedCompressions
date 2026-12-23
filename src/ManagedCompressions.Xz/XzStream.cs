@@ -43,14 +43,15 @@ namespace ManagedCompressions.Xz;
 /// <see cref="XzCompressionOptions.BlockSize"/> on one thread.
 /// </para>
 /// <para>
-/// A stream created without an encoder or a decoder of the caller's, nor compression options, takes one
-/// of its settings from a pool the library keeps, and puts it back, reset, once disposed of cleanly: a
-/// stream per request or per file reuses the hash tables and buffers of the streams before it rather
-/// than allocate its own, 16 MiB of hash tables for an encoder at preset 6. A reused codec writes and
-/// reads the same bytes as a new one. The pool keeps a few codecs per setting, the window and trees of
-/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept)
-/// and no more of all settings together than of one, those returned longest ago let go of first, and
-/// lets go of those no stream took between two gen 2 collections.
+/// A stream created without an encoder or a decoder of the caller's takes one of its settings from a pool
+/// the library keeps, and puts it back, reset, once disposed of cleanly: a stream per request or per file
+/// reuses the hash tables and buffers of the streams before it rather than allocate its own, 16 MiB of
+/// hash tables for an encoder at preset 6. One whose options have filters, a block size or several
+/// threads is the exception: it creates its encoder. A reused codec writes and reads the same bytes as
+/// a new one. The pool keeps a few codecs per setting, the window and trees of a large content let go
+/// of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept) and no more of all
+/// settings together than of one, those returned longest ago let go of first, and lets go of those no
+/// stream took between two gen 2 collections.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
@@ -73,9 +74,9 @@ public sealed class XzStream : Stream
     private readonly XzDecoder? _decoder;
     private readonly XzEncoder? _encoder;
 
-    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did.</summary>
+    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did; the encoder knows its own.</summary>
     private readonly DecoderKey? _pooledDecoder;
-    private readonly int? _pooledEncoder;
+    private readonly bool _pooledEncoder;
     private readonly bool _leaveOpen;
     private Stream? _stream;
     private byte[]? _buffer;
@@ -122,7 +123,7 @@ public sealed class XzStream : Stream
             CompressionMode.Decompress => DecoderKey.Of(null),
             CompressionMode.Compress => null,
             _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a compression mode."),
-        }, mode == CompressionMode.Compress ? 6 : null, leaveOpen)
+        }, mode == CompressionMode.Compress ? XzEncoder.Settings.Of(6) : null, leaveOpen)
     {
     }
 
@@ -131,7 +132,7 @@ public sealed class XzStream : Stream
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> is not a level.</exception>
     public XzStream(Stream stream, CompressionLevel level, bool leaveOpen = false)
-        : this(stream, null, Preset(level), leaveOpen)
+        : this(stream, null, XzEncoder.Settings.Of(Preset(level)), leaveOpen)
     {
     }
 
@@ -139,8 +140,9 @@ public sealed class XzStream : Stream
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written, or the options are invalid.</exception>
     public XzStream(Stream stream, XzCompressionOptions options, bool leaveOpen = false)
-        : this(stream, null, new XzEncoder(options ?? throw new ArgumentNullException(nameof(options))), leaveOpen)
+        : this(stream, null, Encoder(stream, options ?? throw new ArgumentNullException(nameof(options)), out bool pooled), leaveOpen)
     {
+        _pooledEncoder = pooled;
     }
 
     /// <summary>
@@ -174,15 +176,15 @@ public sealed class XzStream : Stream
     }
 
     /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
-    private XzStream(Stream stream, DecoderKey? decoderKey, int? preset, bool leaveOpen)
+    private XzStream(Stream stream, DecoderKey? decoderKey, XzEncoder.Settings? encoder, bool leaveOpen)
         : this(
             Checked(stream, read: decoderKey is not null),
             decoderKey is { } key ? CodecPool<DecoderKey, XzDecoder>.Rent(key) ?? new XzDecoder(key.Options()) : null,
-            preset is int p ? CodecPool<int, XzEncoder>.Rent(p) ?? new XzEncoder(p) : null,
+            encoder is { } settings ? Rent(settings) : null,
             leaveOpen)
     {
         _pooledDecoder = decoderKey;
-        _pooledEncoder = preset;
+        _pooledEncoder = encoder is not null;
     }
 
     private XzStream(Stream stream, XzDecoder? decoder, XzEncoder? encoder, bool leaveOpen)
@@ -204,6 +206,18 @@ public sealed class XzStream : Stream
         _decoder?.Reset();
         _encoder?.Reset();
         _leaveOpen = leaveOpen;
+    }
+
+    private static XzEncoder Rent(XzEncoder.Settings settings) =>
+        CodecPool<XzEncoder.Settings, XzEncoder>.Rent(settings) ?? new XzEncoder(settings.Options());
+
+    /// <summary>An encoder with <paramref name="options"/>, the pool's (<paramref name="pooled"/>) when it keeps those of such settings.</summary>
+    private static XzEncoder Encoder(Stream stream, XzCompressionOptions options, out bool pooled)
+    {
+        Checked(stream, read: false);
+        XzEncoder.Settings? settings = XzEncoder.Settings.Of(options);
+        pooled = settings is not null;
+        return settings is { } key ? Rent(key) : new XzEncoder(options);
     }
 
     /// <summary>
@@ -768,9 +782,9 @@ public sealed class XzStream : Stream
 
         if (ended)
         {
-            if (_pooledEncoder is int preset)
+            if (_pooledEncoder)
             {
-                CodecPool<int, XzEncoder>.Return(preset, _encoder!);
+                CodecPool<XzEncoder.Settings, XzEncoder>.Return(_encoder!.PoolKey, _encoder);
             }
             else if (_pooledDecoder is { } key)
             {
