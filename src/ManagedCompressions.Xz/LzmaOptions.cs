@@ -58,6 +58,13 @@ public sealed class LzmaOptions
     private static readonly byte[] DictionaryLogs = [18, 20, 21, 22, 22, 23, 23, 24, 25, 26];
     private static readonly byte[] FastDepths = [4, 8, 24, 48];
 
+    /// <summary>What each preset sets: a stream made at one then looks its settings up, and allocates nothing for them.</summary>
+    private static readonly Internal.LzmaEncoderOptions[] Presets =
+        Array.ConvertAll([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], preset => FromPreset(preset).ToEncoderOptions());
+
+    /// <summary>What <paramref name="preset"/> sets, as a compressor keeps it.</summary>
+    internal static Internal.LzmaEncoderOptions PresetOptions(int preset) => Presets[preset];
+
     private int _dictionarySize = 1 << 23;
     private int _lc = 3;
     private int _lp;
@@ -183,6 +190,19 @@ public sealed class LzmaOptions
     {
         get => _depth;
         set => _depth = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value), value, "The depth is not negative.");
+    }
+
+    /// <summary>The options <paramref name="options"/> is the copy of.</summary>
+    internal LzmaOptions(in Internal.LzmaEncoderOptions options)
+    {
+        _dictionarySize = (int)options.DictSize;
+        _lc = options.Lc;
+        _lp = options.Lp;
+        _pb = options.Pb;
+        _mode = options.Mode;
+        _niceLength = (int)options.NiceLen;
+        _matchFinder = options.MatchFinder;
+        _depth = (int)options.Depth;
     }
 
     /// <summary>A copy, for a compressor to keep.</summary>
@@ -316,7 +336,8 @@ public sealed class XzCompressionOptions
     /// <summary>The degree the encoder runs at: <see cref="MaxDegreeOfParallelism"/>, or the processors for 0 and less.</summary>
     internal int Degree => MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount;
 
-    internal Internal.LzmaEncoderOptions EncoderOptions() => (Lzma2 ?? LzmaOptions.FromPreset(_preset, Extreme)).ToEncoderOptions();
+    internal Internal.LzmaEncoderOptions EncoderOptions() =>
+        Lzma2 is null && !Extreme ? LzmaOptions.PresetOptions(_preset) : (Lzma2 ?? LzmaOptions.FromPreset(_preset, extreme: true)).ToEncoderOptions();
 
     /// <summary>A copy of <see cref="Filters"/>, checked.</summary>
     internal XzFilter[] FilterChain()

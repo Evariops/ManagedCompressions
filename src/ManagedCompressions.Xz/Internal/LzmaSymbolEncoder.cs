@@ -784,7 +784,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
 }
 
 /// <summary>The LZMA encoder's options: liblzma's <c>lzma_options_lzma</c>, those LZMA2 reads.</summary>
-internal struct LzmaEncoderOptions
+internal record struct LzmaEncoderOptions
 {
     public uint DictSize;
     public int Lc;

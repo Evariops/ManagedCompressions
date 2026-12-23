@@ -161,6 +161,21 @@ public sealed class XzEncoder : IPooledCodec
         Reset();
     }
 
+    /// <summary>The settings of an encoder with no filters, block size nor threads: the key of the encoders kept for streams.</summary>
+    internal readonly record struct Settings(LzmaEncoderOptions Lzma2, XzCheck Check)
+    {
+        public static Settings Of(int preset) => new(LzmaOptions.PresetOptions(preset), XzCheck.Crc64);
+
+        /// <summary>The settings <paramref name="options"/> make, or null with filters, a block size or several threads.</summary>
+        public static Settings? Of(XzCompressionOptions options) =>
+            options.Filters.Count == 0 && options.BlockSize is null && options.Degree == 1 ? new Settings(options.EncoderOptions(), options.Check) : null;
+
+        public XzCompressionOptions Options() => new() { Lzma2 = new LzmaOptions(Lzma2), Check = Check };
+    }
+
+    /// <summary>The settings of an encoder of the pool's.</summary>
+    internal Settings PoolKey => new(_options, (XzCheck)_check);
+
     /// <summary>
     /// Whether <see cref="Flush"/> ends the block: liblzma refuses <c>LZMA_SYNC_FLUSH</c> with a branch
     /// filter, and its multithreaded encoder has none.

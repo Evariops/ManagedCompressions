@@ -5,6 +5,7 @@ using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Internal;
+using ManagedCompressions.Xz.Internal;
 
 namespace ManagedCompressions.Xz;
 
@@ -30,14 +31,14 @@ namespace ManagedCompressions.Xz;
 /// libraries' read it, where the <c>xz</c> program refuses it.
 /// </para>
 /// <para>
-/// A stream created without an encoder or a decoder of the caller's, nor compression options, takes one
-/// of its settings from a pool the library keeps, and puts it back, reset, once disposed of cleanly: a
-/// stream per request or per file reuses the hash tables and buffers of the streams before it rather
-/// than allocate its own, 16 MiB of hash tables for an encoder at preset 6. A reused codec writes and
-/// reads the same bytes as a new one. The pool keeps a few codecs per setting, the window and trees of
-/// a large content let go of, none holding more than 24 MiB (an encoder at presets 7 to 9 is not kept)
-/// and no more of all settings together than of one, those returned longest ago let go of first, and
-/// lets go of those no stream took between two gen 2 collections.
+/// A stream created without an encoder or a decoder of the caller's takes one of its settings from a pool
+/// the library keeps, and puts it back, reset, once disposed of cleanly: a stream per request or per file
+/// reuses the hash tables and buffers of the streams before it rather than allocate its own, 16 MiB of
+/// hash tables for an encoder at preset 6. A reused codec writes and reads the same bytes as a new one.
+/// The pool keeps a few codecs per setting, the window and trees of a large content let go of, none
+/// holding more than 24 MiB (an encoder at presets 7 to 9 is not kept) and no more of all settings
+/// together than of one, those returned longest ago let go of first, and lets go of those no stream
+/// took between two gen 2 collections.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
@@ -60,9 +61,9 @@ public sealed class LzmaStream : Stream
     private readonly LzmaDecoder? _decoder;
     private readonly LzmaEncoder? _encoder;
 
-    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did: the decoder's largest dictionary, the encoder's preset.</summary>
+    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did: the decoder's largest dictionary; the encoder knows its own.</summary>
     private readonly long? _pooledDecoder;
-    private readonly int? _pooledEncoder;
+    private readonly bool _pooledEncoder;
     private readonly bool _leaveOpen;
     private Stream? _stream;
     private byte[]? _buffer;
@@ -112,7 +113,7 @@ public sealed class LzmaStream : Stream
             CompressionMode.Decompress => (long?)XzDecompressionOptions.DefaultMaxDictionarySize,
             CompressionMode.Compress => null,
             _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a compression mode."),
-        }, mode == CompressionMode.Compress ? 6 : null, leaveOpen)
+        }, mode == CompressionMode.Compress ? LzmaOptions.PresetOptions(6) : null, leaveOpen)
     {
     }
 
@@ -121,7 +122,7 @@ public sealed class LzmaStream : Stream
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> is not a level.</exception>
     public LzmaStream(Stream stream, CompressionLevel level, bool leaveOpen = false)
-        : this(stream, null, Preset(level), leaveOpen)
+        : this(stream, null, LzmaOptions.PresetOptions(Preset(level)), leaveOpen)
     {
     }
 
@@ -129,7 +130,7 @@ public sealed class LzmaStream : Stream
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written, or the options are invalid.</exception>
     public LzmaStream(Stream stream, LzmaOptions options, bool leaveOpen = false)
-        : this(stream, null, new LzmaEncoder(options ?? throw new ArgumentNullException(nameof(options))), leaveOpen)
+        : this(stream, null, (options ?? throw new ArgumentNullException(nameof(options))).ToEncoderOptions(), leaveOpen)
     {
     }
 
@@ -164,17 +165,17 @@ public sealed class LzmaStream : Stream
     }
 
     /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
-    private LzmaStream(Stream stream, long? maxDictionarySize, int? preset, bool leaveOpen)
+    private LzmaStream(Stream stream, long? maxDictionarySize, LzmaEncoderOptions? encoder, bool leaveOpen)
         : this(
             Checked(stream, read: maxDictionarySize is not null),
             maxDictionarySize is long max
                 ? CodecPool<long, LzmaDecoder>.Rent(max) ?? new LzmaDecoder(new XzDecompressionOptions { MaxDictionarySize = max })
                 : null,
-            preset is int p ? CodecPool<int, LzmaEncoder>.Rent(p) ?? new LzmaEncoder(p) : null,
+            encoder is { } key ? CodecPool<LzmaEncoderOptions, LzmaEncoder>.Rent(key) ?? new LzmaEncoder(new LzmaOptions(key)) : null,
             leaveOpen)
     {
         _pooledDecoder = maxDictionarySize;
-        _pooledEncoder = preset;
+        _pooledEncoder = encoder is not null;
     }
 
     private LzmaStream(Stream stream, LzmaDecoder? decoder, LzmaEncoder? encoder, bool leaveOpen)
@@ -705,9 +706,9 @@ public sealed class LzmaStream : Stream
 
         if (ended)
         {
-            if (_pooledEncoder is int preset)
+            if (_pooledEncoder)
             {
-                CodecPool<int, LzmaEncoder>.Return(preset, _encoder!);
+                CodecPool<LzmaEncoderOptions, LzmaEncoder>.Return(_encoder!.Options, _encoder);
             }
             else if (_pooledDecoder is long max)
             {

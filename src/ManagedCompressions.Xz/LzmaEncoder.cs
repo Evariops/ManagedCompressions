@@ -52,6 +52,9 @@ public sealed class LzmaEncoder : IPooledCodec
         Reset();
     }
 
+    /// <summary>The encoder's settings: the key of the encoders kept for streams.</summary>
+    internal LzmaEncoderOptions Options => _options;
+
     /// <summary>The memory the encoder holds on to, roughly.</summary>
     internal long RetainedBytes => _lzma.RetainedBytes;
 
