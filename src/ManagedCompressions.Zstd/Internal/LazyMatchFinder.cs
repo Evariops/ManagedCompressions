@@ -23,6 +23,9 @@ internal static unsafe class LazyMatchFinder
     /// <summary>libzstd's <c>ZSTD_ROW_HASH_CACHE_SIZE</c>: hashes computed that many positions ahead.</summary>
     public const int RowHashCacheSize = 8;
 
+    /// <summary>The hashes computed ahead for <see cref="PackedRowSearch{THash, TRow, TDictionary}"/>, twice as many.</summary>
+    public const int PackedRowHashCacheSize = 16;
+
     /// <summary>The candidates a row search gathers at most: a row of 64 entries (<see cref="MatchState.Candidates"/>).</summary>
     public const int MaxRowCandidates = 64;
 
@@ -55,18 +58,36 @@ internal static unsafe class LazyMatchFinder
             return;
         }
 
-        new Span<byte>(state.TagTable, 1 << parameters.HashLog).Clear();
+        if (!state.Tagged)
+        {
+            new Span<byte>(state.TagTable, 1 << parameters.HashLog).Clear();
+        }
+
         switch (minMatch, Math.Clamp(parameters.SearchLog, 4, 6))
         {
-            case (4, 4): RowSearch<Hash4, Row16, NoDictionary>.Fill(ref state, ip); break;
-            case (4, 5): RowSearch<Hash4, Row32, NoDictionary>.Fill(ref state, ip); break;
-            case (4, _): RowSearch<Hash4, Row64, NoDictionary>.Fill(ref state, ip); break;
-            case (5, 4): RowSearch<Hash5, Row16, NoDictionary>.Fill(ref state, ip); break;
-            case (5, 5): RowSearch<Hash5, Row32, NoDictionary>.Fill(ref state, ip); break;
-            case (5, _): RowSearch<Hash5, Row64, NoDictionary>.Fill(ref state, ip); break;
-            case (_, 4): RowSearch<Hash6, Row16, NoDictionary>.Fill(ref state, ip); break;
-            case (_, 5): RowSearch<Hash6, Row32, NoDictionary>.Fill(ref state, ip); break;
-            default: RowSearch<Hash6, Row64, NoDictionary>.Fill(ref state, ip); break;
+            case (4, 4): FillRows<Hash4, Row16>(ref state, ip); break;
+            case (4, 5): FillRows<Hash4, Row32>(ref state, ip); break;
+            case (4, _): FillRows<Hash4, Row64>(ref state, ip); break;
+            case (5, 4): FillRows<Hash5, Row16>(ref state, ip); break;
+            case (5, 5): FillRows<Hash5, Row32>(ref state, ip); break;
+            case (5, _): FillRows<Hash5, Row64>(ref state, ip); break;
+            case (_, 4): FillRows<Hash6, Row16>(ref state, ip); break;
+            case (_, 5): FillRows<Hash6, Row32>(ref state, ip); break;
+            default: FillRows<Hash6, Row64>(ref state, ip); break;
+        }
+    }
+
+    private static void FillRows<THash, TRow>(ref MatchState state, byte* ip)
+        where THash : IMatchHash
+        where TRow : IRowLog
+    {
+        if (state.Tagged)
+        {
+            PackedRowSearch<THash, TRow, NoDictionary>.Fill(ref state, ip);
+        }
+        else
+        {
+            RowSearch<THash, TRow, NoDictionary>.Fill(ref state, ip);
         }
     }
 
@@ -121,17 +142,26 @@ internal static unsafe class LazyMatchFinder
 
         return (minMatch, Math.Clamp(state.Parameters.SearchLog, 4, 6)) switch
         {
-            (4, 4) => ByDepth<RowSearch<Hash4, Row16, TDictionary>>(ref state, store, rep, source, size, depth),
-            (4, 5) => ByDepth<RowSearch<Hash4, Row32, TDictionary>>(ref state, store, rep, source, size, depth),
-            (4, _) => ByDepth<RowSearch<Hash4, Row64, TDictionary>>(ref state, store, rep, source, size, depth),
-            (5, 4) => ByDepth<RowSearch<Hash5, Row16, TDictionary>>(ref state, store, rep, source, size, depth),
-            (5, 5) => ByDepth<RowSearch<Hash5, Row32, TDictionary>>(ref state, store, rep, source, size, depth),
-            (5, _) => ByDepth<RowSearch<Hash5, Row64, TDictionary>>(ref state, store, rep, source, size, depth),
-            (_, 4) => ByDepth<RowSearch<Hash6, Row16, TDictionary>>(ref state, store, rep, source, size, depth),
-            (_, 5) => ByDepth<RowSearch<Hash6, Row32, TDictionary>>(ref state, store, rep, source, size, depth),
-            _ => ByDepth<RowSearch<Hash6, Row64, TDictionary>>(ref state, store, rep, source, size, depth),
+            (4, 4) => Rows<Hash4, Row16, TDictionary>(ref state, store, rep, source, size, depth),
+            (4, 5) => Rows<Hash4, Row32, TDictionary>(ref state, store, rep, source, size, depth),
+            (4, _) => Rows<Hash4, Row64, TDictionary>(ref state, store, rep, source, size, depth),
+            (5, 4) => Rows<Hash5, Row16, TDictionary>(ref state, store, rep, source, size, depth),
+            (5, 5) => Rows<Hash5, Row32, TDictionary>(ref state, store, rep, source, size, depth),
+            (5, _) => Rows<Hash5, Row64, TDictionary>(ref state, store, rep, source, size, depth),
+            (_, 4) => Rows<Hash6, Row16, TDictionary>(ref state, store, rep, source, size, depth),
+            (_, 5) => Rows<Hash6, Row32, TDictionary>(ref state, store, rep, source, size, depth),
+            _ => Rows<Hash6, Row64, TDictionary>(ref state, store, rep, source, size, depth),
         };
     }
+
+    /// <summary>The parser over rows, of the kind that the frame's table holds; an attached dictionary's have their tags beside.</summary>
+    private static nuint Rows<THash, TRow, TDictionary>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size, int depth)
+        where THash : IMatchHash
+        where TRow : IRowLog
+        where TDictionary : IDictionaryMode =>
+        TDictionary.Mode != AttachedDictionary.Value && state.Tagged
+            ? ByDepth<PackedRowSearch<THash, TRow, TDictionary>>(ref state, store, rep, source, size, depth)
+            : ByDepth<RowSearch<THash, TRow, TDictionary>>(ref state, store, rep, source, size, depth);
 
     private static nuint ByDepth<TSearch>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size, int depth)
         where TSearch : struct, ILazySearch =>

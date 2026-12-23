@@ -120,12 +120,12 @@ public sealed unsafe partial class ZstdCompressor
         bool rows = parameters.UsesRowMatchFinder;
         int hashSize = 1 << parameters.HashLog;
         int chainSize = parameters.Strategy == Strategy.Fast || rows ? 0 : 1 << parameters.ChainLog;
-        int tagSize = rows ? hashSize : 0;
         int hashLog3 = parameters.Strategy >= Strategy.BinaryTreeOptimal && parameters.MinMatch == 3
             ? Math.Min(OptimalMatchFinder.HashLog3Max, parameters.WindowLog)
             : 0;
         int hashSize3 = hashLog3 == 0 ? 0 : 1 << hashLog3;
         bool tagged = !plainEntries && EntryTags.Fit(parameters) && !FiltersMatches();
+        int tagSize = rows && !tagged ? hashSize : 0;
         if (_entriesTagged && !tagged)
         {
             // Entries whose tags an index alone would be mistaken for: none is valid.
@@ -167,7 +167,7 @@ public sealed unsafe partial class ZstdCompressor
 
         uint start = Math.Max(_nextIndex, minimumStart);
         BeginEntryTags(tagged, hashTable, hashSize, chainTable, chainSize, start, restart);
-        new Span<uint>(_hashCache, LazyMatchFinder.RowHashCacheSize).Clear();
+        new Span<uint>(_hashCache, LazyMatchFinder.PackedRowHashCacheSize).Clear();
         _rowHashSalt = NextSalt(_rowHashSalt);
         _matchState = new MatchState
         {
@@ -198,7 +198,7 @@ public sealed unsafe partial class ZstdCompressor
     /// The salt of a frame's row hashes after <paramref name="salt"/>, the last one's: a step of
     /// SplitMix64, whose every bit changes, those the rows and tags take with them.
     /// </summary>
-    private static ulong NextSalt(ulong salt)
+    internal static ulong NextSalt(ulong salt)
     {
         ulong z = salt + 0x9E3779B97F4A7C15;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
@@ -528,7 +528,7 @@ public sealed unsafe partial class ZstdCompressor
         bool rows = parameters.UsesRowMatchFinder;
         Tables.AssertHolds(_hashTable, _matchState.HashTable, 1 << parameters.HashLog);
         Tables.AssertHolds(_chainTable, _matchState.ChainTable, parameters.Strategy == Strategy.Fast || rows ? 0 : 1 << parameters.ChainLog);
-        Tables.AssertHolds(_tagTable, _matchState.TagTable, rows ? 1 << parameters.HashLog : 0);
+        Tables.AssertHolds(_tagTable, _matchState.TagTable, rows && !_matchState.Tagged ? 1 << parameters.HashLog : 0);
         Tables.AssertHolds(_hashTable3, _matchState.HashTable3, _matchState.HashLog3 == 0 ? 0 : 1 << _matchState.HashLog3);
     }
 

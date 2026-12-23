@@ -11,8 +11,8 @@ using Xunit;
 namespace ManagedCompressions.Zstd.Tests.Compression;
 
 /// <summary>
-/// The double-fast strategy's tagged entries (<see cref="EntryTags"/>), which tell a tag from a distance
-/// under 2^24 only: contents, and successions of frames, longer than that.
+/// The tagged entries (<see cref="EntryTags"/>) of the double-fast strategy and of the rows, which tell a tag
+/// from a distance under 2^24 only: contents, and successions of frames, longer than that.
 /// </summary>
 public sealed class EntryTagTests
 {
@@ -63,6 +63,57 @@ public sealed class EntryTagTests
         }
     }
 
+    /// <summary>
+    /// The same for the rows of 16, 32 and 64 entries, whose hash, of five bytes, is salted: an entry whose tag is
+    /// one more, the range behind, is as far as the bytes searched lie, where the search steps over them.
+    /// </summary>
+    [Theory]
+    [InlineData(5)]
+    [InlineData(10)]
+    [InlineData(12)]
+    public void An_entry_of_a_row_the_range_behind_is_not_taken_for_a_near_one(int level)
+    {
+        const int Pairs = 64;
+        const int First = 100_000;
+        var random = new Random(level);
+        byte[] data = new byte[Range + (1 << 20)];
+        CompressionParameters parameters = CompressionParameters.ForFrame(level, data.Length);
+        Assert.Equal(5, parameters.MinMatch);
+        int shift = 64 - (parameters.HashLog - Math.Clamp(parameters.SearchLog, 4, 6) + 8);
+        ulong salt = ZstdCompressor.NextSalt(0);
+
+        // After 60 KB of noise, the search steps by more than 200 bytes: it stores few of the pairs there.
+        random.NextBytes(data.AsSpan(First + Range - 60_000, 61_000 + (16 * Pairs)));
+        random.NextBytes(data.AsSpan(First, 16 * Pairs));
+        for (int i = 0; i < Pairs; i++)
+        {
+            ulong hash = (ulong)random.NextInt64() >> shift;
+            ulong older = (hash & ~0xFFUL) | (byte)(hash + 1);
+            Hashed(older).CopyTo(data.AsSpan(First + (16 * i)));
+            byte[] bytes = Hashed(hash);
+            bytes.CopyTo(data.AsSpan(First + Range + (16 * i)));
+            bytes.CopyTo(data.AsSpan(First + Range + 100_000 + (200 * i)));
+        }
+
+        AssertLikeLibzstd(data, level);
+
+        // Eight bytes, the first five of the hash asked for.
+        byte[] Hashed(ulong hash)
+        {
+            byte[] bytes = new byte[8];
+            random.NextBytes(bytes);
+            ulong product = ((hash << shift) | ((ulong)random.NextInt64() & ((1UL << shift) - 1))) ^ salt;
+            ulong five = ((product >> 24) * Inverse(Hash5.Multiplier >> 24)) & ((1UL << 40) - 1);
+            for (int i = 0; i < 5; i++)
+            {
+                bytes[i] = (byte)(five >> (8 * i));
+            }
+
+            Assert.Equal(hash, ((BinaryPrimitives.ReadUInt64LittleEndian(bytes) * Hash5.Multiplier) ^ salt) >> shift);
+            return bytes;
+        }
+    }
+
     /// <summary>The inverse of an odd number modulo 2^64, by Newton's steps.</summary>
     private static ulong Inverse(ulong odd)
     {
@@ -79,6 +130,10 @@ public sealed class EntryTagTests
     [Theory]
     [InlineData(1, 3)]
     [InlineData(2, 4)]
+    [InlineData(3, 5)]
+    [InlineData(4, 8)]
+    [InlineData(5, 10)]
+    [InlineData(6, 12)]
     public void A_content_longer_than_the_range_compresses_like_libzstd(int seed, int level)
     {
         AssertLikeLibzstd(Generate(new Random(seed), (2 * Range) + (5 << 20)), level);
@@ -86,11 +141,16 @@ public sealed class EntryTagTests
 
     /// <summary>
     /// Frames of every size from one compressor, whose tables go on from one to the next, sized for
-    /// each and tagged for some only: level 4 has another strategy up to 256 KiB.
+    /// each and tagged for some only: level 4 has another strategy up to 256 KiB, and the sizes of the others
+    /// have rows of 16, 32 and 64 entries, trees, and chains.
     /// </summary>
     [Theory]
     [InlineData(1, 3)]
     [InlineData(2, 4)]
+    [InlineData(3, 5)]
+    [InlineData(4, 9)]
+    [InlineData(5, 10)]
+    [InlineData(6, 11)]
     public void Frames_past_the_range_compress_like_libzstd(int seed, int level)
     {
         var random = new Random(seed);

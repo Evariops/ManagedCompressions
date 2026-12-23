@@ -58,13 +58,21 @@ internal readonly unsafe struct EntryTags : IEntryTags
     /// <summary>The largest window whose entries may be tagged: a sweep every half range at most.</summary>
     public const int MaxWindowLog = 23;
 
+    /// <summary>Where an entry's tag begins.</summary>
+    public const int Shift = 24;
+
     private const uint TagMask = ~(Range - 1);
 
     /// <summary>
-    /// Whether a frame of these parameters may tag its entries: on x64, where it was measured.
+    /// Whether a frame of these parameters may tag its entries, those of the double-fast strategy or of the
+    /// rows: on x64, where it was measured.
     /// </summary>
     public static bool Fit(in CompressionParameters parameters) =>
-        X86Base.IsSupported && parameters.Strategy == Strategy.DoubleFast && parameters.WindowLog <= MaxWindowLog;
+        X86Base.IsSupported && parameters.WindowLog <= MaxWindowLog && (parameters.Strategy == Strategy.DoubleFast || FitRows(parameters));
+
+    /// <summary>Whether the rows of these parameters may be <see cref="PackedRowSearch{THash, TRow, TDictionary}"/>'s: with the vectors to compare them.</summary>
+    private static bool FitRows(in CompressionParameters parameters) =>
+        Avx2.IsSupported && parameters.UsesRowMatchFinder;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint Long(ulong product) => (uint)product & TagMask;
