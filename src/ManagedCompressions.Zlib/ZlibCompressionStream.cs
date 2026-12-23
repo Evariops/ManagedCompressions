@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.IO.Compression;
 using System.Threading;
@@ -23,14 +24,15 @@ namespace ManagedCompressions.Zlib;
 /// </para>
 /// <para>
 /// Decompressing, a read returns as soon as it has content, rather than wait for more of the underlying
-/// stream. A gzip stream may hold several members, read one after the other as one content, as
-/// <c>GZipStream</c> reads them; what follows the last member and does not begin another, padding or
-/// other data, ends the stream and is left unread, as gzip and <c>GZipStream</c> leave it. Invalid data
-/// throws <see cref="InvalidDataException"/>, with zlib-ng's reason, and so does a stream that the
-/// underlying stream ends inside: unlike .NET's streams, which end quietly there, a truncated stream is
-/// an error. An underlying stream that holds nothing at all reads as empty, as .NET's streams and the
-/// other libraries' streams read it: an empty HTTP body that says it is compressed. A zlib stream that
-/// needs a preset dictionary is refused.
+/// stream. A read of less than 64 KiB decodes that much of what has arrived, and the next reads take
+/// the rest: reads of a hundred bytes go about as fast as large ones. A gzip stream may hold several
+/// members, read one after the other as one content, as <c>GZipStream</c> reads them; what follows the
+/// last member and does not begin another, padding or other data, ends the stream and is left unread, as
+/// gzip and <c>GZipStream</c> leave it. Invalid data throws <see cref="InvalidDataException"/>, with
+/// zlib-ng's reason, and so does a stream that the underlying stream ends inside: unlike .NET's streams,
+/// which end quietly there, a truncated stream is an error. An underlying stream that holds nothing at
+/// all reads as empty, as .NET's streams and the other libraries' streams read it: an empty HTTP body
+/// that says it is compressed. A zlib stream that needs a preset dictionary is refused.
 /// Once the stream has ended, a seekable underlying stream is moved back to just after it.
 /// </para>
 /// <para>
@@ -39,7 +41,7 @@ namespace ManagedCompressions.Zlib;
 /// streams before it rather than allocate its own. A reused codec writes and reads the same bytes as a new
 /// one. The pool keeps a few codecs per setting, no more of all settings together than of one, those
 /// returned longest ago let go of first, and lets go of those no stream took between two gen 2
-/// collections. The input and output buffers are rented from the shared array pool.
+/// collections. Its buffer, 64 KiB, or 128 KiB once a read is small, is rented from the shared array pool.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another one
@@ -49,7 +51,11 @@ namespace ManagedCompressions.Zlib;
 /// </remarks>
 public sealed class ZlibCompressionStream : Stream
 {
-    /// <summary>The input read from the underlying stream at a time, and the output handed to it.</summary>
+    /// <summary>
+    /// The input read from the underlying stream at a time, the output handed to it, and the least content
+    /// decoded at a time. A smaller read takes its part of it, and the next ones the rest: the decoder
+    /// slows down over the last few hundred bytes of a room, and copies its first matches from its history.
+    /// </summary>
     private const int BufferSize = 64 * 1024;
 
     /// <summary>The content <see cref="CopyTo(Stream, int)"/> decodes at a time.</summary>
@@ -64,9 +70,15 @@ public sealed class ZlibCompressionStream : Stream
 
     private readonly bool _leaveOpen;
     private Stream? _stream;
+
+    /// <summary>The input or the output, and after it, once a read was small, the content decoded ahead.</summary>
     private byte[]? _buffer;
     private int _inputStart;
     private int _inputEnd;
+
+    /// <summary>The content decoded and not read yet, in <see cref="_buffer"/>.</summary>
+    private int _contentStart;
+    private int _contentEnd;
     private bool _ended;
 
     /// <summary>Whether the decoder has ended the stream, the underlying stream moved back if it can be.</summary>
@@ -84,8 +96,8 @@ public sealed class ZlibCompressionStream : Stream
     /// <summary>Whether the underlying stream has given a byte yet: one that gives none reads as empty.</summary>
     private bool _inputSeen;
 
-    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
-    private int _operation;
+    /// <summary>Whether an operation runs, synchronous or asynchronous, disposal included.</summary>
+    private bool _operation;
 
     /// <summary>
     /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
@@ -233,12 +245,12 @@ public sealed class ZlibCompressionStream : Stream
             {
                 if (AwaitsInput)
                 {
-                    _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+                    RentBuffer(ahead: buffer.Length < BufferSize);
                     int kept = KeepInput(_buffer);
                     Filled(kept, stream.Read(_buffer, kept, BufferSize - kept));
                 }
 
-                if (Decode(decoder, stream, buffer, out int written))
+                if (DecodeOrTake(decoder, stream, buffer, out int written))
                 {
                     return written;
                 }
@@ -276,13 +288,13 @@ public sealed class ZlibCompressionStream : Stream
             {
                 if (AwaitsInput)
                 {
-                    _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+                    RentBuffer(ahead: buffer.Length < BufferSize);
                     int kept = KeepInput(_buffer);
                     Filled(kept, await stream.ReadAsync(_buffer.AsMemory(kept, BufferSize - kept), cancellationToken).ConfigureAwait(false));
                     ThrowIfDisposed();
                 }
 
-                if (Decode(decoder, stream, buffer.Span, out int written))
+                if (DecodeOrTake(decoder, stream, buffer.Span, out int written))
                 {
                     return written;
                 }
@@ -326,7 +338,7 @@ public sealed class ZlibCompressionStream : Stream
                     Filled(kept, stream.Read(_buffer, kept, BufferSize - kept));
                 }
 
-                if (Decode(decoder, stream, content.AsSpan(0, CopySize), out int written))
+                if (DecodeOrTake(decoder, stream, content.AsSpan(0, CopySize), out int written))
                 {
                     if (written == 0)
                     {
@@ -370,7 +382,7 @@ public sealed class ZlibCompressionStream : Stream
                     ThrowIfDisposed();
                 }
 
-                if (Decode(decoder, stream, content.AsSpan(0, CopySize), out int written))
+                if (DecodeOrTake(decoder, stream, content.AsSpan(0, CopySize), out int written))
                 {
                     if (written == 0)
                     {
@@ -734,8 +746,57 @@ public sealed class ZlibCompressionStream : Stream
         _ => throw new ArgumentOutOfRangeException(nameof(level), level, "Not a compression level."),
     };
 
-    /// <summary>Whether a read needs more of the underlying stream: no input left, or one byte that the next must follow.</summary>
-    private bool AwaitsInput => !_ended && !_finished && (_inputStart == _inputEnd || _awaitsSecondByte);
+    /// <summary>Whether a read needs more of the underlying stream: no content nor input left, or one byte that the next must follow.</summary>
+    private bool AwaitsInput => _contentStart == _contentEnd && !_ended && !_finished && (_inputStart == _inputEnd || _awaitsSecondByte);
+
+    /// <summary>
+    /// The buffer of the input, with room after it for the content of small reads when they decode
+    /// <paramref name="ahead"/>: the input moves with it to a larger one at the first of them.
+    /// </summary>
+    [MemberNotNull(nameof(_buffer))]
+    private void RentBuffer(bool ahead)
+    {
+        int size = ahead ? 2 * BufferSize : BufferSize;
+        if (_buffer is not null && _buffer.Length >= size)
+        {
+            return;
+        }
+
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(size);
+        if (_buffer is not null)
+        {
+            _buffer.AsSpan(0, _inputEnd).CopyTo(buffer);
+            ArrayPool<byte>.Shared.Return(_buffer);
+        }
+
+        _buffer = buffer;
+    }
+
+    /// <summary>
+    /// What a read gives out: the content decoded ahead that is left, or else what <see cref="Decode"/>
+    /// decodes, straight into <paramref name="buffer"/> unless it is small.
+    /// </summary>
+    private bool DecodeOrTake(ZlibStreamDecoder decoder, Stream stream, Span<byte> buffer, out int written)
+    {
+        bool over = true;
+        if (_contentStart == _contentEnd)
+        {
+            if (buffer.Length >= BufferSize)
+            {
+                return Decode(decoder, stream, buffer, ahead: false, out written);
+            }
+
+            RentBuffer(ahead: true);
+            over = Decode(decoder, stream, _buffer.AsSpan(BufferSize, BufferSize), ahead: true, out int content);
+            _contentStart = BufferSize;
+            _contentEnd = BufferSize + content;
+        }
+
+        written = Math.Min(buffer.Length, _contentEnd - _contentStart);
+        _buffer.AsSpan(_contentStart, written).CopyTo(buffer);
+        _contentStart += written;
+        return over;
+    }
 
     /// <summary>
     /// Moves the input kept for the next read, the byte that awaits its second, to the start of
@@ -763,9 +824,10 @@ public sealed class ZlibCompressionStream : Stream
 
     /// <summary>
     /// Decodes what input there is into <paramref name="buffer"/>: whether the read is over, with what it
-    /// wrote. A gzip member that ends is followed by the next when the input after it begins one.
+    /// wrote. A gzip member that ends is followed by the next when the input after it begins one. Content
+    /// decoded <paramref name="ahead"/> of a refusal is given out first: the reads it is for come before it.
     /// </summary>
-    private bool Decode(ZlibStreamDecoder decoder, Stream stream, Span<byte> buffer, out int written)
+    private bool Decode(ZlibStreamDecoder decoder, Stream stream, Span<byte> buffer, bool ahead, out int written)
     {
         written = 0;
         if (_finished)
@@ -807,6 +869,12 @@ public sealed class ZlibCompressionStream : Stream
         }
 
         OperationStatus status = decoder.Decompress(_buffer.AsSpan(_inputStart, _inputEnd - _inputStart), buffer, out int consumed, out written);
+        if (status == OperationStatus.InvalidData && ahead && written > 0)
+        {
+            // The input stays: the decoder takes no more of it, and refuses it again at the next read.
+            return true;
+        }
+
         _inputStart += consumed;
         switch (status)
         {
@@ -871,7 +939,7 @@ public sealed class ZlibCompressionStream : Stream
     /// </summary>
     private void Begin()
     {
-        if (Interlocked.Exchange(ref _operation, 1) != 0)
+        if (Interlocked.Exchange(ref _operation, true))
         {
             ThrowOperationActive();
         }
@@ -883,20 +951,20 @@ public sealed class ZlibCompressionStream : Stream
         }
     }
 
-    private void End() => Volatile.Write(ref _operation, 0);
+    private void End() => Volatile.Write(ref _operation, false);
 
     /// <summary>Starts the stream's disposal: whether it holds the codec, no operation running.</summary>
-    private bool TryBeginDisposal() => Interlocked.CompareExchange(ref _operation, 1, 0) == 0;
+    private bool TryBeginDisposal() => !Interlocked.CompareExchange(ref _operation, true, false);
 
     private void EnsureNoOperation()
     {
-        if (Volatile.Read(ref _operation) != 0)
+        if (Volatile.Read(ref _operation))
         {
             ThrowOperationActive();
         }
     }
 
-    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [DoesNotReturn]
     private static void ThrowOperationActive() =>
         throw new InvalidOperationException("Another operation is still running on this stream, on another thread or asynchronously: one at a time.");
 }

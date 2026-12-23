@@ -286,6 +286,109 @@ public sealed class CompressionStreamTests
     }
 
     /// <summary>
+    /// Reads of every size and kind in turn, then a copy of the rest: the small ones take the content
+    /// decoded ahead, the large ones what is left of it, then the decoder's. The data comes whole or in
+    /// pieces, in one member or two, and other data after a gzip stream is left there.
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task Reads_of_all_sizes_and_kinds_in_turn_read_the_content()
+    {
+        var random = new Random(12);
+        byte[] first = DataKinds.Generate("mixed", 400_000, 12);
+        byte[] second = DataKinds.Generate("text", 90_000, 13);
+        for (int trial = 0; trial < 240; trial++)
+        {
+            ZlibFormat format = Formats[trial % 3];
+            bool members = format == ZlibFormat.Gzip && random.Next(2) == 0;
+            byte[] content = members ? [.. first, .. second] : first;
+            byte[] compressed = WriteWith(CompressionLevel.Optimal, first, format);
+            if (members)
+            {
+                compressed = [.. compressed, .. WriteWith(CompressionLevel.Optimal, second, format)];
+            }
+
+            var source = new Pieces([.. compressed, 0, 1, 2], random.Next(3) switch { 0 => 1 + random.Next(100), 1 => 5000, _ => int.MaxValue }, seekable: true);
+            using var reader = new ZlibCompressionStream(source, CompressionMode.Decompress, format, leaveOpen: true);
+            var read = new MemoryStream();
+            byte[] room = new byte[100_000];
+            int copyAt = random.Next(3) == 0 ? random.Next(content.Length) : int.MaxValue;
+            while (read.Length < copyAt)
+            {
+                int size = random.Next(4) switch { 0 => 1 + random.Next(20), 1 => 1 + random.Next(5000), 2 => (64 * 1024) - 1 + random.Next(2), _ => 1 + random.Next(room.Length) };
+                int n;
+                if (random.Next(8) == 0)
+                {
+                    int one = reader.ReadByte();
+                    room[0] = (byte)one;
+                    n = one < 0 ? 0 : 1;
+                }
+                else
+                {
+                    n = random.Next(2) == 0 ? reader.Read(room, 0, size) : await reader.ReadAsync(room.AsMemory(0, size), TestContext.Current.CancellationToken);
+                }
+
+                if (n == 0)
+                {
+                    break;
+                }
+
+                read.Write(room, 0, n);
+            }
+
+            if (copyAt != int.MaxValue)
+            {
+                if (random.Next(2) == 0)
+                {
+                    reader.CopyTo(read);
+                }
+                else
+                {
+                    await reader.CopyToAsync(read, TestContext.Current.CancellationToken);
+                }
+            }
+
+            Assert.True(content.AsSpan().SequenceEqual(read.ToArray()), $"trial {trial}: {format}");
+            Assert.Equal(0, reader.Read(room, 0, 1));
+            Assert.Equal(compressed.Length, source.Position);
+        }
+    }
+
+    /// <summary>
+    /// A stream refused at its checksum, read a little at a time: what was decoded ahead of the refusal is
+    /// given out whole before it, then the refusal, as often as the stream is read again.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4096)]
+    public void Small_reads_get_all_the_content_that_comes_before_a_refusal(int size)
+    {
+        byte[] content = DataKinds.Generate("text", 150_000, 14);
+        foreach (ZlibFormat format in new[] { ZlibFormat.Zlib, ZlibFormat.Gzip })
+        {
+            byte[] compressed = WriteWith(CompressionLevel.Optimal, content, format);
+            compressed[^(format == ZlibFormat.Gzip ? 8 : 4)] ^= 1;
+            foreach (int most in new[] { 3000, int.MaxValue })
+            {
+                using var reader = new ZlibCompressionStream(new Pieces(compressed, most, seekable: false), CompressionMode.Decompress, format);
+                byte[] read = new byte[content.Length + size];
+                int total = 0;
+                while (total < content.Length)
+                {
+                    int n = reader.Read(read, total, size);
+                    Assert.NotEqual(0, n);
+                    total += n;
+                }
+
+                Assert.True(content.AsSpan().SequenceEqual(read.AsSpan(0, total)));
+                for (int retry = 0; retry < 3; retry++)
+                {
+                    Assert.Contains("IncorrectDataCheck", Assert.Throws<InvalidDataException>(() => reader.Read(read, 0, size)).Message, StringComparison.Ordinal);
+                }
+            }
+        }
+    }
+
+    /// <summary>
     /// Streams of settings one apart from each other, in turn: each takes from the pool an encoder of its
     /// own settings, whatever the streams before it returned, and writes what a new one does.
     /// </summary>
