@@ -101,8 +101,9 @@ public sealed class ZlibCompressionStream : Stream
 
     /// <summary>
     /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
-    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
-    /// end one that lacks some of its bytes.
+    /// good. Nothing is written after it, by a later write or flush either: the output is left cut short,
+    /// which a reader refuses. In raw DEFLATE, which has no checksum, what came after would be read out of
+    /// step, and one time in fifty or so as a last block that ends the content there, without an error.
     /// </summary>
     private bool _outputLost;
 
@@ -430,12 +431,11 @@ public sealed class ZlibCompressionStream : Stream
             {
                 encoder.Compress(buffer, _buffer.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
                 buffer = buffer[consumed..];
-                if (written > 0)
+                if (written > 0 && !_outputLost)
                 {
-                    bool lost = _outputLost;
                     _outputLost = true;
                     stream.Write(_buffer, 0, written);
-                    _outputLost = lost;
+                    _outputLost = false;
                 }
             }
         }
@@ -466,12 +466,11 @@ public sealed class ZlibCompressionStream : Stream
             {
                 encoder.Compress(buffer.Span, _buffer.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
                 buffer = buffer[consumed..];
-                if (written > 0)
+                if (written > 0 && !_outputLost)
                 {
-                    bool lost = _outputLost;
                     _outputLost = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                    _outputLost = lost;
+                    _outputLost = false;
                     ThrowIfDisposed();
                 }
             }
@@ -502,12 +501,11 @@ public sealed class ZlibCompressionStream : Stream
             do
             {
                 status = encoder.Flush(buffer.AsSpan(0, BufferSize), out int written);
-                if (written > 0)
+                if (written > 0 && !_outputLost)
                 {
-                    bool lost = _outputLost;
                     _outputLost = true;
                     stream.Write(buffer, 0, written);
-                    _outputLost = lost;
+                    _outputLost = false;
                 }
             }
             while (status == OperationStatus.DestinationTooSmall);
@@ -537,12 +535,11 @@ public sealed class ZlibCompressionStream : Stream
             do
             {
                 status = _encoder.Flush(_buffer.AsSpan(0, BufferSize), out int written);
-                if (written > 0)
+                if (written > 0 && !_outputLost)
                 {
-                    bool lost = _outputLost;
                     _outputLost = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                    _outputLost = lost;
+                    _outputLost = false;
                     ThrowIfDisposed();
                 }
             }
