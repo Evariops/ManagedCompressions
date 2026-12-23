@@ -20,11 +20,17 @@ namespace ManagedCompressions.Lz4.Internal;
 /// out of reach of the current block, and every chain link to it is clamped to 64 KiB, which is what a
 /// cleared table gives. The tables are cleared only when the numbering nears 1 GiB.
 /// </remarks>
-internal sealed unsafe class Lz4HighEncoder
+internal sealed unsafe partial class Lz4HighEncoder
 {
     private const int HashLog = 15;
     private const int HashTableSize = 1 << HashLog;
-    private const int ChainTableSize = 1 << 16;
+
+    /// <summary>
+    /// Twice the positions a match reaches: the links are made ahead of the search (<see cref="LinkAhead"/>),
+    /// and must not take the place of those it can still follow.
+    /// </summary>
+    private const int ChainTableSize = 1 << 17;
+    private const uint ChainMask = ChainTableSize - 1;
     private const int MidHashLog = HashLog - 1;
     private const int MidHashTableSize = 1 << MidHashLog;
 
@@ -354,6 +360,12 @@ internal sealed unsafe class Lz4HighEncoder
         }
 
         newStartingOffset += 64 * 1024;
+        if (_strategy != Strategy.Mid)
+        {
+            // At the chain table's start: small blocks then use the same few cache lines of it.
+            newStartingOffset = (newStartingOffset + ChainMask) & ~(ulong)ChainMask;
+        }
+
         _nextToUpdate = (uint)newStartingOffset;
         _prefixStart = start;
         _end = start;
@@ -379,7 +391,7 @@ internal sealed unsafe class Lz4HighEncoder
             // The last positions cannot be inserted: no stale chain left from earlier history.
             for (uint idx = _nextToUpdate; idx < endIdx; idx++)
             {
-                _chainTable[(ushort)idx] = 0;
+                _chainTable[idx & ChainMask] = 0;
             }
         }
 
@@ -565,7 +577,7 @@ internal sealed unsafe class Lz4HighEncoder
                 delta = MaxDistance;
             }
 
-            chainTable[(ushort)idx] = (ushort)delta;
+            chainTable[idx & ChainMask] = (ushort)delta;
             hashTable[h] = idx;
             idx++;
         }
@@ -641,7 +653,6 @@ internal sealed unsafe class Lz4HighEncoder
         where TExt : struct, IFlag
     {
         ushort* chainTable = _chainTable;
-        uint* hashTable = _hashTable;
         byte* prefixPtr = _prefixStart;
         uint prefixIdx = _prefixIndex;
         byte* @base = prefixPtr - prefixIdx;
@@ -656,8 +667,14 @@ internal sealed unsafe class Lz4HighEncoder
         int sBack = 0;
         PatternState state = default;
 
-        Insert(ip);
-        uint matchIndex = hashTable[HashPtr(ip)];
+        if (ipIndex >= _nextToUpdate)
+        {
+            LinkAhead(ipIndex);
+        }
+
+        // The last position of the same hash. Past the farthest a match reaches, the link says the farthest:
+        // a position there has not the same four bytes, or it would have the same hash.
+        uint matchIndex = ipIndex - chainTable[ipIndex & ChainMask];
 
         // The two bytes a candidate must share at the end of the longest match so far, read once a
         // longest match rather than once a candidate.
@@ -719,7 +736,7 @@ internal sealed unsafe class Lz4HighEncoder
                 int accel = 1 << KTrigger;
                 for (int pos = 0; pos < end; pos += step)
                 {
-                    uint candidateDist = chainTable[(ushort)(matchIndex + (uint)pos)];
+                    uint candidateDist = chainTable[(matchIndex + (uint)pos) & ChainMask];
                     step = accel++ >> KTrigger;
                     if (candidateDist > distanceToNextMatch)
                     {
@@ -741,7 +758,7 @@ internal sealed unsafe class Lz4HighEncoder
                 }
             }
 
-            if (TPattern.On && chainTable[(ushort)matchIndex] == 1 && (!TSwap.On || matchChainPos == 0))
+            if (TPattern.On && chainTable[matchIndex & ChainMask] == 1 && (!TSwap.On || matchChainPos == 0))
             {
                 state.MatchIndex = matchIndex;
                 state.Longest = longest;
@@ -772,7 +789,7 @@ internal sealed unsafe class Lz4HighEncoder
             }
 
             // Follow the current chain.
-            matchIndex -= chainTable[(ushort)(matchIndex + (TSwap.On ? matchChainPos : 0))];
+            matchIndex -= chainTable[(matchIndex + (TSwap.On ? matchChainPos : 0)) & ChainMask];
         }
 
         // Field by field: in FindLongestMatch, the inlining budget spent on this method left Match's
@@ -862,7 +879,7 @@ internal sealed unsafe class Lz4HighEncoder
                 }
             }
 
-            uint nextOffset = dictCtx._chainTable[(ushort)dictMatchIndex];
+            uint nextOffset = dictCtx._chainTable[dictMatchIndex & ChainMask];
             dictMatchIndex -= nextOffset;
             matchIndex -= nextOffset;
         }
@@ -955,7 +972,7 @@ internal sealed unsafe class Lz4HighEncoder
                 state.Offset = (int)(ipIndex - newMatchIndex);
             }
 
-            uint distToNextPattern = chainTable[(ushort)newMatchIndex];
+            uint distToNextPattern = chainTable[newMatchIndex & ChainMask];
             if (distToNextPattern > newMatchIndex)
             {
                 return 2;
@@ -1052,7 +1069,7 @@ internal sealed unsafe class Lz4HighEncoder
                 state.Offset = (int)(ipIndex - farthest);
             }
 
-            uint distToNextPattern = chainTable[(ushort)farthest];
+            uint distToNextPattern = chainTable[farthest & ChainMask];
             if (distToNextPattern > farthest)
             {
                 return 2;
@@ -1264,7 +1281,7 @@ internal sealed unsafe class Lz4HighEncoder
                     }
                 }
 
-                uint nextOffset = dictCtx._chainTable[(ushort)lDictMatchIndex];
+                uint nextOffset = dictCtx._chainTable[lDictMatchIndex & ChainMask];
                 lDictMatchIndex -= nextOffset;
                 matchIndex -= nextOffset;
             }
@@ -1466,7 +1483,16 @@ internal sealed unsafe class Lz4HighEncoder
 
         while (ip <= mflimit)
         {
-            m1 = InsertAndGetWiderMatch<TPattern, No, No, TExt>(ip, ip, matchlimit, MinMatch - 1, maxNbAttempts);
+            if (!TExt.On && !_usingDictCtx)
+            {
+                ip = NextCandidate(ip, mflimit);
+                if (ip > mflimit)
+                {
+                    break;
+                }
+            }
+
+            m1 = Search<TPattern, TExt>(ip, ip, matchlimit, MinMatch - 1, maxNbAttempts);
             if (m1.Length < MinMatch)
             {
                 ip++;
@@ -1481,7 +1507,7 @@ internal sealed unsafe class Lz4HighEncoder
             if (ip + m1.Length <= mflimit)
             {
                 start2 = ip + m1.Length - 2;
-                m2 = InsertAndGetWiderMatch<TPattern, No, No, TExt>(start2, ip, matchlimit, m1.Length, maxNbAttempts);
+                m2 = Search<TPattern, TExt>(start2, ip, matchlimit, m1.Length, maxNbAttempts);
                 start2 += m2.Back;
             }
             else
@@ -1540,7 +1566,7 @@ internal sealed unsafe class Lz4HighEncoder
             if (start2 + m2.Length <= mflimit)
             {
                 start3 = start2 + m2.Length - 3;
-                m3 = InsertAndGetWiderMatch<TPattern, No, No, TExt>(start3, start2, matchlimit, m2.Length, maxNbAttempts);
+                m3 = Search<TPattern, TExt>(start3, start2, matchlimit, m2.Length, maxNbAttempts);
                 start3 += m3.Back;
             }
             else
@@ -1706,7 +1732,9 @@ internal sealed unsafe class Lz4HighEncoder
         where TFavor : struct, IFlag
         where TExt : struct, IFlag
     {
-        Match md = InsertAndGetWiderMatch<Yes, Yes, TFavor, TExt>(ip, ip, iHighLimit, MinMatch - 1, nbSearches);
+        Match md = TExt.On || TFavor.On || _usingDictCtx || IsOneByte(Read32(ip))
+            ? InsertAndGetWiderMatch<Yes, Yes, TFavor, TExt>(ip, ip, iHighLimit, MinMatch - 1, nbSearches)
+            : SearchFrom<Yes>(ip, iHighLimit, nbSearches);
         if (md.Length < MinMatch)
         {
             return default;
@@ -1783,6 +1811,15 @@ internal sealed unsafe class Lz4HighEncoder
 
         while (ip <= mflimit)
         {
+            if (!TExt.On && !_usingDictCtx)
+            {
+                ip = NextCandidate(ip, mflimit);
+                if (ip > mflimit)
+                {
+                    break;
+                }
+            }
+
             int llen = PricedLitlen((int)(ip - anchor));
             int lastSeqPos;
             Match lastSeq;
