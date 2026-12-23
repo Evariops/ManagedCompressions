@@ -87,7 +87,10 @@ public sealed class Lz4CompressorLifetimeTests
         collector.Start();
 
         var watch = Stopwatch.StartNew();
-        while (watch.ElapsedMilliseconds < 600 && Interlocked.Read(ref mismatches) == 0)
+
+        // And until a call has run: with the heap verified at each collection, one may take all of that time.
+        while ((watch.ElapsedMilliseconds < 600 || (Interlocked.Read(ref calls) == 0 && watch.Elapsed < TimeSpan.FromMinutes(1)))
+            && Interlocked.Read(ref mismatches) == 0)
         {
             Thread.Sleep(20);
         }

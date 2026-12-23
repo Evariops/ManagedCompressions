@@ -194,11 +194,13 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
 
 - Writing, `Flush` is a sync flush, and disposing ends the stream, even when nothing was written to it.
   `CompressionLevel` maps as .NET maps it: `NoCompression` 0, `Fastest` 1, `Optimal` 6, `SmallestSize` 9.
-- Reading, a read returns as soon as it has content. A gzip stream may hold several members, read as one
-  content; what follows the last member and does not begin another, zeros that pad a block or other
-  data, ends the stream, as with gzip and `GZipStream`. Invalid data throws `InvalidDataException`, with
-  zlib-ng's reason, and so does a stream the underlying stream ends inside, where .NET's streams end
-  quietly. Once the stream has ended, a seekable underlying stream is moved back to just after it.
+- Reading, a read returns as soon as it has content. One of less than 64 KiB decodes up to 64 KiB, the
+  rest for the next ones, so that reads of a hundred bytes go about as fast as large ones. A gzip stream
+  may hold several members, read as one content; what follows the last member and does not begin
+  another, zeros that pad a block or other data, ends the stream, as with gzip and `GZipStream`. Invalid
+  data throws `InvalidDataException`, with zlib-ng's reason, and so does a stream the underlying stream
+  ends inside, where .NET's streams end quietly. Once the stream has ended, a seekable underlying stream
+  is moved back to just after it.
 - A stream takes its encoder or decoder from a pool the library keeps, with options or not, and gives it
   back, reset, once disposed of: a stream per request reuses the tables of the streams before rather
   than allocate its own, and allocates only itself, 80 bytes. Its buffers come from the shared array
@@ -300,6 +302,7 @@ kept from call to call, both given pieces and rooms of the same size:
 | 4 KiB | 0.96× | 0.95× | 0.90× |
 
 In rooms of 4 KiB, the careful loop decodes the last few hundred bytes of each, 7 % of the content.
+`ZlibCompressionStream` gives the decoder rooms of 64 KiB and more, whatever the size of its reads.
 arm64 is not measured yet.
 
 ## Security
