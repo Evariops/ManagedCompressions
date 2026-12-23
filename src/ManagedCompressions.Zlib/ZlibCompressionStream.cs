@@ -34,12 +34,12 @@ namespace ManagedCompressions.Zlib;
 /// Once the stream has ended, a seekable underlying stream is moved back to just after it.
 /// </para>
 /// <para>
-/// A stream created without compression options takes its encoder or decoder from a pool the library
-/// keeps, and puts it back, reset, once disposed of cleanly: a stream per request or per file reuses the
-/// tables and buffers of the streams before it rather than allocate its own. A reused codec writes and
-/// reads the same bytes as a new one. The pool keeps a few codecs per setting, no more of all settings
-/// together than of one, those returned longest ago let go of first, and lets go of those no stream took
-/// between two gen 2 collections. The input and output buffers are rented from the shared array pool.
+/// A stream takes an encoder or a decoder of its settings from a pool the library keeps, and puts it back,
+/// reset, once disposed of cleanly: a stream per request or per file reuses the tables and buffers of the
+/// streams before it rather than allocate its own. A reused codec writes and reads the same bytes as a new
+/// one. The pool keeps a few codecs per setting, no more of all settings together than of one, those
+/// returned longest ago let go of first, and lets go of those no stream took between two gen 2
+/// collections. The input and output buffers are rented from the shared array pool.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another one
@@ -62,9 +62,6 @@ public sealed class ZlibCompressionStream : Stream
     private readonly ZlibStreamDecoder? _decoder;
     private readonly ZlibStreamEncoder? _encoder;
 
-    /// <summary>The settings of the codec the stream took from <see cref="CodecPool{TKey, TCodec}"/>, if it did.</summary>
-    private readonly EncoderKey? _pooledEncoder;
-    private readonly bool _pooledDecoder;
     private readonly bool _leaveOpen;
     private Stream? _stream;
     private byte[]? _buffer;
@@ -111,7 +108,7 @@ public sealed class ZlibCompressionStream : Stream
         : this(stream, format, mode switch
         {
             CompressionMode.Decompress => null,
-            CompressionMode.Compress => ZlibCompressor.DefaultLevel,
+            CompressionMode.Compress => EncoderKey.Of(ZlibCompressor.DefaultLevel, format),
             _ => throw new ArgumentOutOfRangeException(nameof(mode), mode, "Not a compression mode."),
         }, leaveOpen)
     {
@@ -122,32 +119,27 @@ public sealed class ZlibCompressionStream : Stream
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> or <paramref name="format"/> is out of its range.</exception>
     public ZlibCompressionStream(Stream stream, CompressionLevel level, ZlibFormat format = ZlibFormat.Zlib, bool leaveOpen = false)
-        : this(stream, format, Level(level), leaveOpen)
+        : this(stream, format, EncoderKey.Of(Level(level), format), leaveOpen)
     {
     }
 
-    /// <summary>
-    /// Compresses into <paramref name="stream"/> with <paramref name="options"/>: an encoder of its own, not
-    /// one of the pool's.
-    /// </summary>
+    /// <summary>Compresses into <paramref name="stream"/> with <paramref name="options"/>, which are read once, here.</summary>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="options"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="format"/> is out of its range.</exception>
     public ZlibCompressionStream(Stream stream, ZlibCompressionOptions options, ZlibFormat format = ZlibFormat.Zlib, bool leaveOpen = false)
-        : this(stream, null, new ZlibStreamEncoder(options ?? throw new ArgumentNullException(nameof(options)), format), leaveOpen)
+        : this(stream, format, EncoderKey.Of(options ?? throw new ArgumentNullException(nameof(options)), format), leaveOpen)
     {
     }
 
     /// <summary>A stream with a codec of <see cref="CodecPool{TKey, TCodec}"/>, returned there when the stream is disposed of.</summary>
-    private ZlibCompressionStream(Stream stream, ZlibFormat format, int? level, bool leaveOpen)
+    private ZlibCompressionStream(Stream stream, ZlibFormat format, EncoderKey? encoder, bool leaveOpen)
         : this(
-            Checked(stream, read: level is null),
-            level is null ? RentDecoder(format) : null,
-            level is int l ? RentEncoder(new EncoderKey(l, format)) : null,
+            Checked(stream, read: encoder is null),
+            encoder is null ? RentDecoder(format) : null,
+            encoder is { } key ? RentEncoder(key) : null,
             leaveOpen)
     {
-        _pooledDecoder = level is null;
-        _pooledEncoder = level is int k ? new EncoderKey(k, format) : null;
     }
 
     private ZlibCompressionStream(Stream stream, ZlibStreamDecoder? decoder, ZlibStreamEncoder? encoder, bool leaveOpen)
@@ -683,11 +675,11 @@ public sealed class ZlibCompressionStream : Stream
 
         if (ended)
         {
-            if (_pooledEncoder is { } key)
+            if (_encoder is not null)
             {
-                CodecPool<EncoderKey, ZlibStreamEncoder>.Return(key, _encoder!);
+                CodecPool<EncoderKey, ZlibStreamEncoder>.Return(EncoderKey.Of(_encoder), _encoder);
             }
-            else if (_pooledDecoder)
+            else
             {
                 CodecPool<ZlibFormat, ZlibStreamDecoder>.Return(_decoder!.Format, _decoder);
             }
@@ -696,18 +688,32 @@ public sealed class ZlibCompressionStream : Stream
         return _leaveOpen ? null : stream;
     }
 
-    /// <summary>The settings of the encoders the pool keeps for streams: a level and a format, the defaults otherwise.</summary>
-    private readonly record struct EncoderKey(int Level, ZlibFormat Format);
-
-    private static ZlibStreamEncoder RentEncoder(EncoderKey key)
+    /// <summary>An encoder's settings, those of <see cref="ZlibCompressionOptions"/> and the format: the key of the encoders kept for streams.</summary>
+    private readonly record struct EncoderKey(int Level, int WindowLog, int MemoryLevel, ZlibStrategy Strategy, ZlibFormat Format)
     {
-        if ((uint)key.Format > (uint)ZlibFormat.Gzip)
-        {
-            throw new ArgumentOutOfRangeException(nameof(key), key.Format, "Not a ZlibFormat.");
-        }
+        private static readonly ZlibCompressionOptions Defaults = new();
 
-        return CodecPool<EncoderKey, ZlibStreamEncoder>.Rent(key) ?? new ZlibStreamEncoder(key.Level, key.Format);
+        /// <summary>The key of a level, the defaults otherwise, without an options object for each stream.</summary>
+        public static EncoderKey Of(int level, ZlibFormat format) => Of(Defaults, format) with { Level = level };
+
+        public static EncoderKey Of(ZlibCompressionOptions options, ZlibFormat format) =>
+            new(options.Level, options.WindowLog, options.EffectiveMemoryLevel, options.Strategy, format);
+
+        public static EncoderKey Of(ZlibStreamEncoder encoder) =>
+            new(encoder.Level, encoder.WindowLog, encoder.MemoryLevel, encoder.Strategy, encoder.Format);
+
+        public ZlibCompressionOptions Options() => new()
+        {
+            Level = Level,
+            WindowLog = WindowLog,
+            MemoryLevel = MemoryLevel,
+            Strategy = Strategy,
+        };
     }
+
+    /// <summary>The pool's encoder of these settings, or a new one, which refuses what is not a format: the pool keeps none of it.</summary>
+    private static ZlibStreamEncoder RentEncoder(EncoderKey key) =>
+        CodecPool<EncoderKey, ZlibStreamEncoder>.Rent(key) ?? new ZlibStreamEncoder(key.Options(), key.Format);
 
     private static ZlibStreamDecoder RentDecoder(ZlibFormat format)
     {
