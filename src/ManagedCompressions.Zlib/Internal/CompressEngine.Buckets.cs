@@ -250,6 +250,11 @@ internal sealed unsafe partial class CompressEngine
     /// <paramref name="length"/>: its length, and where it is in <paramref name="match"/>; or
     /// <paramref name="length"/>. <paramref name="ip"/> goes into the bucket.
     /// </summary>
+    /// <remarks>
+    /// A position of an earlier stream stands for the source's start, whose bytes can be compared: in a small
+    /// input, half the entries are such, and a branch on it was the costliest instruction of the search. The
+    /// maximum is a vector's, for all the bucket at once, as that of integers is a branch in a loop.
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int SearchBucket<TBucket>(int* table, int shift, byte* ip, in BucketWindow window, int length, ref byte* match)
         where TBucket : IBucket
@@ -261,7 +266,7 @@ internal sealed unsafe partial class CompressEngine
         int* bucket = BucketAt<TBucket>(table, shift, eight);
         if (TBucket.Log == 0)
         {
-            uint candidate = (uint)*bucket;
+            uint candidate = Vector128.Max(Vector128.CreateScalarUnsafe((uint)*bucket), Vector128.CreateScalarUnsafe(window.Lowest)).ToScalar();
             *bucket = (int)current;
             return Candidate(candidate, bytes, ip, current, in window, length, tail: false, ref match);
         }
@@ -272,12 +277,14 @@ internal sealed unsafe partial class CompressEngine
         {
             ulong pair = Unsafe.ReadUnaligned<ulong>(bucket);
             Unsafe.WriteUnaligned(bucket, (pair << 32) | current);
+            pair = Vector128.Max(Vector128.CreateScalarUnsafe(pair).AsUInt32(), Vector128.Create(window.Lowest)).AsUInt64().ToScalar();
             length = Candidate((uint)pair, bytes, ip, current, in window, length, tail: TBucket.Lazy, ref match);
             return length >= enough ? length : Candidate((uint)(pair >> 32), bytes, ip, current, in window, length, tail: true, ref match);
         }
 
         Vector128<uint> four = Vector128.Load((uint*)bucket);
         Pushed(four, current).Store((uint*)bucket);
+        four = Vector128.Max(four, Vector128.Create(window.Lowest));
         ulong latest = four.AsUInt64().ToScalar();
         ulong oldest = four.AsUInt64().GetElement(1);
         length = Candidate((uint)latest, bytes, ip, current, in window, length, tail: TBucket.Lazy, ref match);
@@ -300,20 +307,20 @@ internal sealed unsafe partial class CompressEngine
     /// <remarks>
     /// With <paramref name="tail"/>, the four bytes that end a match one longer are compared first, which
     /// most candidates no longer than the match found lack. It is worth nothing before a match is found.
-    /// A candidate of an earlier stream is read at the source's start instead, so that its bytes can be
-    /// compared before its distance is: most candidates differ, and the distance alone, about as often
-    /// past the window as in it, is a branch no processor predicts.
+    /// Its bytes are compared before its distance is: most candidates differ, and the distance alone, about
+    /// as often past the window as in it, is a branch no processor predicts. A distance of 0, of the source's
+    /// start to itself, is past the window too.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int Candidate(uint candidate, uint bytes, byte* ip, uint current, in BucketWindow window, int length, bool tail, ref byte* match)
     {
-        byte* at = window.Start + Math.Max(candidate, window.Lowest);
+        byte* at = window.Start + candidate;
 
         // SAFETY: a match one longer than length ends within the input at ip, and before that at its candidate.
         Bounds.Within(ip + length - 3, 4, window.Start + window.Lowest, window.End);
         Bounds.Within(at + length - 3, 4, window.Start + window.Lowest, window.End);
         if ((tail && Unsafe.ReadUnaligned<uint>(at + length - 3) != Unsafe.ReadUnaligned<uint>(ip + length - 3))
-            || Unsafe.ReadUnaligned<uint>(at) != bytes || current - candidate > window.MaxDistance)
+            || Unsafe.ReadUnaligned<uint>(at) != bytes || current - candidate - 1 >= window.MaxDistance)
         {
             return length;
         }
