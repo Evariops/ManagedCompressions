@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using ManagedCompressions.Lz4;
 using ManagedCompressions.Lz4.Tests;
 using ManagedCompressions.Zstd.Tests.Support;
@@ -20,6 +21,8 @@ internal static class Lz4FrameTargets
     private static readonly Lz4FrameDecoder Decoder = new();
     private static readonly Lz4FrameDecoder Unchecked = new(new Lz4FrameDecompressionOptions { VerifyBlockChecksums = false, VerifyContentChecksum = false });
     private static readonly Lz4FrameDecoder Legacy = new(new Lz4FrameDecompressionOptions { LegacyFrames = true });
+    private static readonly Lz4FrameDecoder Threads = new(new Lz4FrameDecompressionOptions { MaxDegreeOfParallelism = 3 });
+    private static readonly Lz4FrameDecoder UncheckedThreads = new(new Lz4FrameDecompressionOptions { VerifyBlockChecksums = false, VerifyContentChecksum = false, MaxDegreeOfParallelism = 3 });
     private static readonly List<byte> Content = [];
 
     /// <summary>
@@ -36,7 +39,8 @@ internal static class Lz4FrameTargets
     /// content, or the same refusal with the same error; or, where they differ by design, refuse a match
     /// at offset zero, or decode a block lz4 refuses for its end-of-block rules (see
     /// <see cref="Lz4FrameDecoder"/>). Frame after frame, a decoder that kept anything of the frame
-    /// before (its history, its count of content given out) reads the next one otherwise.
+    /// before (its history, its count of content given out) reads the next one otherwise. A stream given
+    /// whole, into 8 MiB, is decoded on three threads too, to the same status, content and error.
     /// </remarks>
     public static void Decompress(ReadOnlySpan<byte> input)
     {
@@ -85,6 +89,11 @@ internal static class Lz4FrameTargets
             }
 
             NativeLz4.FrameResult expected = Compare(stream[start..], status, decoder, skipChecksums);
+            if (chunk == int.MaxValue && room == MaxContent && !legacy)
+            {
+                SameOnThreads(src[start..], dst, status, position - start, decoder.LastError, skipChecksums ? UncheckedThreads : Threads);
+            }
+
             if (!everyFrame || status != OperationStatus.Done || position == src.Length)
             {
                 return;
@@ -143,6 +152,22 @@ internal static class Lz4FrameTargets
             {
                 return true;
             }
+        }
+    }
+
+    /// <summary>The first frame of <paramref name="src"/>, <see cref="Content"/> on one thread, decoded by <paramref name="threads"/>.</summary>
+    private static void SameOnThreads(ReadOnlySpan<byte> src, Span<byte> dst, OperationStatus status, int length, Lz4Error error, Lz4FrameDecoder threads)
+    {
+        threads.Reset();
+        OperationStatus threaded = threads.Decompress(src, dst, out int consumed, out int written);
+        if (threaded != status || consumed != length || written != Content.Count || threads.LastError != error)
+        {
+            throw new FuzzFailure($"on threads: {threaded} {threads.LastError}, {consumed} bytes read, {written} written; on one: {status} {error}, {length}, {Content.Count}");
+        }
+
+        if (!dst[..written].SequenceEqual(CollectionsMarshal.AsSpan(Content)))
+        {
+            throw new FuzzFailure($"on threads: {written} other bytes");
         }
     }
 
@@ -424,6 +449,25 @@ internal static class Lz4FrameTargets
             }
 
             yield return [(byte)(0xC0 | ((2 + (variant & 1)) << 2) | ((variant >> 1) * 3)), .. frames];
+        }
+
+        // Independent blocks enough for several threads, in a frame small enough to be damaged often;
+        // whole, then flushed after four blocks and a half.
+        for (int variant = 0; variant < 6; variant++)
+        {
+            byte[] data = new byte[(5 + variant) * 70_000];
+            byte[] piece = DataKinds.Generate(DataKinds.All[variant % DataKinds.All.Length], 1500, 60 + variant);
+            for (int at = 0; at < data.Length; at += piece.Length)
+            {
+                piece.AsSpan(0, Math.Min(piece.Length, data.Length - at)).CopyTo(data.AsSpan(at));
+            }
+
+            NativeLz4.Preferences prefs = new()
+            {
+                FrameInfo = new NativeLz4.FrameInfo { BlockSizeId = 4, BlockMode = 1, ContentChecksumFlag = variant & 1, BlockChecksumFlag = (variant >> 1) & 1, ContentSize = variant < 3 ? 1UL : 0 },
+            };
+            yield return [0, .. NativeLz4.CompressFrame(data, prefs)];
+            yield return [0, .. NativeLz4.CompressStream(data, prefs, [(NativeLz4.FrameStep.Update, 290_000), (NativeLz4.FrameStep.Flush, 0), (NativeLz4.FrameStep.Update, data.Length - 290_000)])];
         }
 
         yield return [0, 0x50, 0x2A, 0x4D, 0x18, 3, 0, 0, 0, 1, 2, 3];

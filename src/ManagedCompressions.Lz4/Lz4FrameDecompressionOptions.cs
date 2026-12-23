@@ -33,11 +33,19 @@ public sealed class Lz4FrameDecompressionOptions
 
     /// <summary>
     /// The most threads a call of <see cref="Lz4FrameDecoder.Decompress"/> uses: 1 by default, the
-    /// calling thread alone; 0 or less for <see cref="Environment.ProcessorCount"/>. Above 1, the
-    /// checksum of a frame's content is computed on a thread of the pool while the blocks decode, in
-    /// calls that decode at least 4 MiB straight into their destination: the checksum costs as much as
-    /// the decoding, and moves off the decoding thread. The call waits for it before it returns, and the
-    /// calling thread hashes what no thread of the pool has taken up.
+    /// calling thread alone; 0 or less for <see cref="Environment.ProcessorCount"/>. Above 1, threads of
+    /// the pool take a part of the work, and the calling thread all that none has taken up: a busy pool
+    /// delays nothing. The call returns what it returns on one thread, its content and its verdict.
     /// </summary>
+    /// <remarks>
+    /// <list type="bullet">
+    /// <item>The blocks, when they are independent, whole in the source, and their content fits in the
+    /// destination: from 256 KiB of content. Past the content written, the destination may then hold bytes
+    /// of blocks that a refused or a short one came before.</item>
+    /// <item>The content checksum, on a thread of its own, in calls that decode at least 4 MiB straight
+    /// into their destination.</item>
+    /// </list>
+    /// <see cref="Lz4Stream"/> reads its source 64 KiB at a time: its blocks decode on the reading thread.
+    /// </remarks>
     public int MaxDegreeOfParallelism { get; set; } = 1;
 }

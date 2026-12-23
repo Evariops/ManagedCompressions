@@ -12,6 +12,8 @@ namespace ManagedCompressions.Lz4.Tests;
 /// updates. On contents of noise, some 4 GiB of memory: run only when
 /// <c>MANAGEDCOMPRESSIONS_LARGE_TESTS=1</c>.
 /// </summary>
+/// <remarks>Alone in the process: beside the other tests, an array this large could not always be had.</remarks>
+[Collection(nameof(AloneCollection))]
 public sealed class LargeSourceTests
 {
     /// <summary>

@@ -42,8 +42,11 @@ Not supported: libzstd's finer parameters (strategy, hash and chain logs, target
 - **Validation:** blocks refuse any literal or match past either end. Frames are accepted and refused as
   lz4frame does, with its error codes.
 
-Not supported: lz4frame's multithreaded compression, random access within a frame (`LZ4F_seek`), and
-writing legacy frames.
+- **Threads:** `Lz4FrameCompressor` and `Lz4FrameDecoder` share a frame's independent blocks out
+  (`MaxDegreeOfParallelism`), and compute its content checksum beside them. The frame's bytes are the same.
+
+Not supported: lz4frame's multithreaded compression of linked blocks, random access within a frame
+(`LZ4F_seek`), and writing legacy frames.
 
 ## Brotli
 

@@ -116,12 +116,52 @@ does not vectorize usefully. `Lz4FrameDecoder` takes its stripes as the blocks d
 destination instead, in the block decoder's loop, where its multiplications run beside the sequences'
 loads and stores: NDJSON in frames of 256 KiB with the checksum decodes at 6,330 MB/s, against 4,500 MB/s
 hashing each block after it and 7,900 MB/s without the checksum (one thread, Ryzen 9 7950X, JIT and
-Native AOT alike). With `MaxDegreeOfParallelism` above 1 (1 by default), `Lz4FrameDecoder` computes it
-on a thread of the pool while the blocks decode, in calls that decode at least 4 MiB straight into their
-destination, and `Lz4FrameCompressor` while the blocks of a frame of at least 4 MiB compress; each call
-waits for that thread before it returns, and hashes itself what no thread took up. Blocks of 4 MiB with a
-content checksum, the `lz4` program's default, on x64 (Ryzen 9 7950X), before the block decoder took the
-stripes: decompression 3,900 → 5,990 MB/s (1.53× lz4frame), compression 820 → 910 MB/s at level 1.
+Native AOT alike).
+
+### On several threads
+
+`MaxDegreeOfParallelism` (1 by default, 0 for the machine's processor count) lets a call of
+`Lz4FrameCompressor` or `Lz4FrameDecoder` take threads of the pool. The bytes, the content and the errors
+are those of one thread.
+
+```csharp
+var compressor = new Lz4FrameCompressor(new Lz4FrameCompressionOptions
+{
+    BlockSize = Lz4BlockSize.Max1MB,
+    IndependentBlocks = true,
+    ContentChecksum = true,
+    MaxDegreeOfParallelism = 0,
+});
+var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { MaxDegreeOfParallelism = 0 });
+```
+
+- **The blocks**, when they are independent, 256 KiB of content or a block at a time. lz4frame links blocks
+  by default, and a linked block needs those before it: set `IndependentBlocks` when compressing, and a
+  larger `BlockSize`, since a match no longer reaches into the block before. On silesia.tar, independent
+  blocks take 1.4 % more room than linked ones at level 1 and 9.9 % at level 9 in blocks of 64 KiB, the
+  default, but 0.2 % and 0.6 % in blocks of 1 MiB.
+- **The content checksum**, on a thread of its own, beside the blocks; with linked blocks too, from 4 MiB
+  of content. Linked blocks of 4 MiB with it, the `lz4` program's default, before the block decoder took the
+  stripes: decompression 3,900 → 5,990 MB/s, compression 820 → 910 MB/s at level 1 (Ryzen 9 7950X).
+- The compressor needs a destination of `GetMaxCompressedLength`, the decoder the frame in its source and
+  room for its content. Elsewhere, and in `Lz4Stream`, `Lz4FrameEncoder` and the frames of linked blocks,
+  the blocks stay on the calling thread.
+- The calling thread works too, and does all that no thread of the pool takes up: a busy pool delays
+  nothing.
+
+silesia.tar (212 MB) at level 1 in independent blocks of 1 MiB, on a virtual Xeon with 4 cores (.NET 11),
+against lz4frame 1.11.1 on one thread:
+
+| | 1 thread | 2 threads | 3 threads | 4 threads |
+|:--|--:|--:|--:|--:|
+| Compression | 0.94× | 1.64× | 2.41× | 3.15× (1,609 MB/s) |
+| Decompression | 0.99× | 1.89× | 2.73× | 3.63× (10,072 MB/s) |
+| Compression, content checksum | 1.15× | 1.14× | 2.25× | 3.06× (1,189 MB/s) |
+| Decompression, content checksum | 1.86× | 2.13× | 3.87× | 4.17× (4,867 MB/s) |
+
+With a content checksum, the second thread takes the checksum, and the blocks are shared from the third.
+Content of 1 MiB in blocks of 64 KiB gains less: 2.0 to 2.5× in compression, 1.9 to 2.1× in decompression,
+on 4 threads, without a checksum.
 
 ## Where it differs from lz4
 
@@ -140,7 +180,7 @@ Everything else in a frame (its header, block sizes, checksums, content size, en
 hold more than its declared content size is refused at the first block past it, as lz4 does since its
 commit 1fe360b (1.11.1 refuses it at the end mark, all its content given out).
 
-Not supported: lz4frame's multithreaded compression (`nbWorkers`), random access within a frame
+Not supported: lz4frame's multithreaded compression of linked blocks (`nbWorkers`), random access within a frame
 (`LZ4F_seek`), and writing legacy frames.
 
 ## Security
