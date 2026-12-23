@@ -148,7 +148,7 @@ internal sealed unsafe partial class CompressEngine
         _pendingEnd = 0;
         _bits = 0;
         _bitCount = 0;
-        _check = Format == ZlibFormat.Zlib ? Adler32.Initial : Crc32.Initial;
+        _check = InitialCheck;
         _size = 0;
         _state = StreamState.Header;
         _flushed = false;
@@ -217,7 +217,8 @@ internal sealed unsafe partial class CompressEngine
                 int take = Math.Min(source.Length - consumed, _input.Length - _filled);
                 ReadOnlySpan<byte> piece = source.Slice(consumed, take);
                 piece.CopyTo(_input.AsSpan(_filled));
-                Checksum(piece);
+                _check = Checksum(_check, piece);
+                _size += (uint)take;
                 _filled += take;
                 consumed += take;
                 _flushed = false;
@@ -263,11 +264,8 @@ internal sealed unsafe partial class CompressEngine
                         EmitBlock(final: false);
                     }
 
-                    // An empty stored block: its header, the padding to the next byte, LEN 0 and NLEN.
                     BitOutput marker = OpenPending();
-                    Put(ref marker, 0, 3);
-                    marker.Align();
-                    Invariant.Require(marker.TryWriteBytes([0, 0, 0xFF, 0xFF]));
+                    WriteSyncMarker(ref marker);
                     ClosePending(ref marker);
                     _flushed = true;
                     continue;
@@ -298,6 +296,14 @@ internal sealed unsafe partial class CompressEngine
         _bitCount = o.Count;
         _pendingEnd = (int)(o.Next - Pointer(_pending!));
         MostPending = Math.Max(MostPending, _pendingEnd);
+    }
+
+    /// <summary>What ends a sync flush, on a byte: an empty stored block, its header, the padding to the next byte, LEN 0 and NLEN.</summary>
+    private static void WriteSyncMarker(ref BitOutput o)
+    {
+        Put(ref o, 0, 3);
+        o.Align();
+        Invariant.Require(o.TryWriteBytes([0, 0, 0xFF, 0xFF]));
     }
 
     /// <summary>
@@ -371,19 +377,5 @@ internal sealed unsafe partial class CompressEngine
         {
             positions[i] = Math.Max(positions[i] - delta, 0);
         }
-    }
-
-    private void Checksum(ReadOnlySpan<byte> piece)
-    {
-        if (Format == ZlibFormat.Zlib)
-        {
-            _check = Adler32.Update(_check, piece);
-        }
-        else if (Format == ZlibFormat.Gzip)
-        {
-            _check = Crc32.Update(_check, piece);
-        }
-
-        _size += (uint)piece.Length;
     }
 }

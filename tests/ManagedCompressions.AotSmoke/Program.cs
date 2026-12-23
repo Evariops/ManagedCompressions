@@ -65,6 +65,7 @@ internal static class Program
         ["zlib Deflate L9"] = "5af399d06d729933",
         ["zlib Zlib L9"] = "957da38ab3a8ae31",
         ["zlib Gzip L9"] = "2f9c03143797a5f6",
+        ["zlib Gzip L6 threads"] = "5dfbf06063f46583",
         ["zlib stream Fastest"] = "e1844d7eb54438c9",
         ["zlib stream Optimal"] = "1d872c18dc8c5b80",
     };
@@ -179,6 +180,17 @@ internal static class Program
             }
         }
 
+
+        // A gzip stream compressed on several threads, read back by .NET's GZipStream.
+        byte[] zlibThreaded = new byte[ZlibCompressor.GetMaxCompressedLength(large.Length, ZlibFormat.Gzip)];
+        int zlibThreadedLength = Task.Run(async () => await new ZlibCompressor(6, ZlibFormat.Gzip).CompressAsync(large, zlibThreaded, 4)).GetAwaiter().GetResult();
+        Check("zlib Gzip L6 threads", zlibThreaded.AsSpan(0, zlibThreadedLength).ToArray());
+        using (var reader = new GZipStream(new MemoryStream(zlibThreaded, 0, zlibThreadedLength), CompressionMode.Decompress))
+        {
+            var content = new MemoryStream();
+            reader.CopyTo(content);
+            Expect(failures, "zlib Gzip L6 threads", large, content.ToArray());
+        }
 
         // The zlib streams: written through ZlibCompressionStream with a flush, read back through it and .NET's GZipStream.
         foreach (CompressionLevel level in (CompressionLevel[])[CompressionLevel.Fastest, CompressionLevel.Optimal])

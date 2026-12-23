@@ -21,7 +21,7 @@ namespace ManagedCompressions.Zlib;
 /// that the bytes do not depend on the machine.
 /// </para>
 /// </remarks>
-public sealed class ZlibCompressor
+public sealed partial class ZlibCompressor
 {
     /// <summary>The lowest level: stored, uncompressed.</summary>
     public const int MinLevel = 0;

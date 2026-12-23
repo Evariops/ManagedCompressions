@@ -12,6 +12,8 @@ and gzip ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for .NET, in fully
   ship, and reports why it refuses one with zlib-ng's own reason.
 - It decodes 1.0 to 1.2 times as fast as zlib-ng on large streams, and 1.25 to 1.6 times on small ones
   ([Speed](#speed)).
+- `CompressAsync` compresses one content on several threads, into one ordinary stream: 2.5 to 4.1 times
+  as fast as zlib-ng on four threads.
 - Its stream decoder takes a stream in pieces of any size, into destinations of any size, with the same
   content and verdict as the whole stream; its stream encoder and `ZlibCompressionStream` write and read
   what .NET's `DeflateStream`, `ZLibStream` and `GZipStream` read and write.
@@ -73,6 +75,21 @@ grows; from level 6 on, they also take matches of three bytes, from a table of t
 three bytes, when they are near enough for their distance to cost less than three literals. Each block of 16,384 symbols is written in the shortest of DEFLATE's three forms, to the bit.
 
 A compressor is not thread-safe: use one per thread.
+
+`CompressAsync` compresses one content on several threads, into one ordinary stream:
+
+```csharp
+int length = await compressor.CompressAsync(content, stream, maxDegreeOfParallelism: 4);   // without a degree, one thread per processor
+```
+
+It cuts the content into sections of 256 KiB and compresses them on the thread pool. A section's matches
+reach back into the one before it, and each section but the last ends on a byte, as a flush does: every
+decoder reads the stream as it reads those of `Compress`. The stream is the same whatever the degree and
+the machine, but not the bytes `Compress` writes; it is as small within 0.2 % on large content, and up to
+1 % larger on some contents of a few sections. A destination of `GetMaxCompressedLength` bytes always
+holds it; one too small throws `ArgumentException`.
+Up to 256 KiB of content, and at level 0, it does what `Compress` does, on the calling thread. Each thread
+takes the memory of a compressor, 460 KiB at most, which the compressor keeps for its next call.
 
 ### Decompression
 
@@ -240,6 +257,20 @@ large content, and 1.5 to 1.8 times on small records, which zlib-ng sets up its 
 Level 1 searches more than zlib-ng's, which writes the fixed codes only: 18 to 21 % smaller, 17 to 28 %
 slower. The same machine under Windows gave 0.94 to 1.08 times zlib-ng's speed on large content from
 level 2 on ([results](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/zlib-levels.md)).
+
+On several threads, `CompressAsync` against zlib-ng, which compresses a stream on one: the files of
+silesia as one content of 212 MB, on a virtual Xeon at 2.8 GHz with 4 cores, .NET 11.0.1, Linux. ×, over
+`ZLibStream`'s speed, is the median of four rounds, of two at level 9; the last column compares the ratios,
+zlib-ng's first.
+
+| Level | `Compress` | 2 threads | 3 threads | 4 threads | Ratio |
+|:--|--:|--:|--:|--:|--:|
+| 1 | 0.82× | 1.22× | 1.89× | 2.54× | 2.252 → 2.660 |
+| 6 | 1.19× | 2.16× | 3.28× | 4.12× | 3.075 → 3.073 |
+| 9 | 0.97× | 1.86× | 2.76× | 3.68× | 3.136 → 3.131 |
+
+A content of 1 MiB, four sections, goes 1.7 times as fast at level 1 and 2.4 times at levels 6 and 9 on
+four threads.
 
 ### Decompression
 

@@ -92,6 +92,7 @@ Not supported: lzip's `.lz` files.
   not begin another.
 - **Levels:** 0 to 9, with every strategy, window and memory level. The streams are the package's own,
   not zlib's bytes; zlib, zlib-ng and .NET read them back.
+- **Parallel:** `CompressAsync` compresses one content on several threads, into one ordinary stream.
 - **Dictionaries:** none. Like .NET's decoders, it refuses a zlib stream that asks for a preset
   dictionary (`ZlibError.NeedDictionary`).
 - **Checksums:** a zlib stream's Adler-32 and a gzip member's CRC-32 are verified, and so is the gzip

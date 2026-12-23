@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using ManagedCompressions.Zlib;
+using ManagedCompressions.Zlib.Internal;
 using ManagedCompressions.Zlib.Tests.Support;
 using ManagedCompressions.Zstd.Tests.Support;
 
@@ -124,7 +125,8 @@ internal static class ZlibTargets
     /// decompressor decode back to the content, whose DEFLATE data has complete codes only and no match
     /// past the window (<see cref="DeflateAudit"/>); into any other destination, the same stream when it
     /// fits, and nothing, refused, when it does not. The compressors are reused from input to input, as an
-    /// application reuses them.
+    /// application reuses them. The content cut into sections, as <see cref="ZlibCompressor.CompressAsync"/>
+    /// cuts a larger one, must also make a stream that holds to the same.
     /// </remarks>
     public static void Compress(ReadOnlySpan<byte> input)
     {
@@ -182,6 +184,11 @@ internal static class ZlibTargets
         int trailer = format switch { ZlibFormat.Zlib => 4, ZlibFormat.Gzip => 8, _ => 0 };
         DeflateAudit.Check(stream.AsSpan(header, size - header - trailer), content, windowLog);
 
+        if (level != 0)
+        {
+            Sections(content, compressor, windowLog, 1 + (((flags * 257) + content.Length) % 40_000), what);
+        }
+
         int capacity = (flags & 3) switch
         {
             0 => bound,
@@ -203,6 +210,35 @@ internal static class ZlibTargets
         {
             throw new FuzzFailure($"{what}: into {capacity}, below the stream's {size}, {status} with {consumed} taken and {written} written");
         }
+    }
+
+    /// <summary>
+    /// The content cut into sections of <paramref name="size"/> bytes, compressed by two engines in turn as
+    /// <see cref="ZlibCompressor.CompressAsync"/> shares its larger ones out: a raw stream all the same.
+    /// </summary>
+    private static void Sections(ReadOnlySpan<byte> content, ZlibCompressor compressor, int windowLog, int size, string what)
+    {
+        var options = new ZlibCompressionOptions { Level = compressor.Level, WindowLog = windowLog, MemoryLevel = compressor.MemoryLevel, Strategy = compressor.Strategy };
+        CompressEngine[] engines = [new(options, ZlibFormat.Deflate), new(options, ZlibFormat.Deflate)];
+        var stream = new List<byte>();
+        byte[] output = new byte[CompressEngine.SectionCapacity(size, last: true) + 5];
+        int section = 0;
+        for (int start = 0; start == 0 || start < content.Length; start += size)
+        {
+            int length = Math.Min(size, content.Length - start);
+            int history = Math.Min(start, 1 << windowLog);
+            int written = engines[section++ & 1].CompressSection(content.Slice(start - history, history + length), history, output, start + length == content.Length);
+            stream.AddRange(output.AsSpan(0, written));
+        }
+
+        byte[] whole = [.. stream];
+        var expected = Oracle.Expected(whole, content.Length, ZlibFormat.Deflate);
+        if (expected.Status != OperationStatus.Done || expected.Consumed != whole.Length || !content.SequenceEqual(expected.Content))
+        {
+            throw new FuzzFailure($"{what}, in sections of {size}: zlib-ng reads {expected.Status} ({expected.Error})");
+        }
+
+        DeflateAudit.Check(whole, content, windowLog);
     }
 
     public static IEnumerable<byte[]> CompressSeeds()
