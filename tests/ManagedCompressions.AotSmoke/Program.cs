@@ -42,6 +42,7 @@ internal static class Program
         ["lz4 frame L1"] = "040849ab5260215d",
         ["lz4 stream L1"] = "83d1a2095393a4ab",
         ["lz4 frame L9"] = "406f78092d9c407b",
+        ["lz4 frame L1 threads"] = "da14fdc91453269d",
         ["lz4 stream L9"] = "81e0b29f4c710781",
         ["xz p1"] = "7a2a7267c68f05fc",
         ["xz p6"] = "64e909b3ff169578",
@@ -148,6 +149,17 @@ internal static class Program
             using var content = new MemoryStream();
             reader.CopyTo(content);
             Expect(failures, $"lz4 stream L{level}", text, content.ToArray());
+        }
+
+        // Independent blocks on the thread pool, both ways.
+        {
+            var compressor = new Lz4FrameCompressor(new Lz4FrameCompressionOptions { Level = 1, ContentChecksum = true, IndependentBlocks = true, MaxDegreeOfParallelism = 4 });
+            byte[] frame = new byte[compressor.GetMaxCompressedLength(large.Length)];
+            int size = compressor.Compress(large, frame);
+            Check("lz4 frame L1 threads", frame.AsSpan(0, size).ToArray());
+            byte[] content = new byte[large.Length];
+            new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { MaxDegreeOfParallelism = 4 }).Decompress(frame.AsSpan(0, size), content, out _, out int written);
+            Expect(failures, "lz4 frame L1 threads", large, content.AsSpan(0, written).ToArray());
         }
 
         // Brotli streams that brotli writes, through .NET's System.IO.Compression, decoded back.

@@ -15,7 +15,7 @@ namespace ManagedCompressions.Lz4;
 /// state, as <c>LZ4F_compressFrame</c> starts from a context of its own. It is not thread-safe. Once
 /// warm, it allocates nothing.
 /// </remarks>
-public sealed unsafe class Lz4FrameCompressor
+public sealed unsafe partial class Lz4FrameCompressor
 {
     private readonly Lz4FrameCompressionOptions _options;
     private readonly byte[] _dictionary;
@@ -60,10 +60,11 @@ public sealed unsafe class Lz4FrameCompressor
     /// <summary>Compresses <paramref name="source"/> into a frame at the start of <paramref name="destination"/>; false when it does not fit.</summary>
     /// <remarks>
     /// Into a destination of <see cref="GetMaxCompressedLength"/> or more, the frame is written in place,
-    /// in one pass. Into less, it is written a piece at a time (its header, each block, its end), each
-    /// in place while the room left holds the most it can take, else into a buffer of one block, copied
-    /// over when it fits: the same bytes, and false at the first piece that does not fit, the pieces
-    /// before it left in the destination. Either way the compressor holds no more than a block's worth.
+    /// in one pass, its independent blocks on several threads if the options say so. Into less, it is
+    /// written a piece at a time (its header, each block, its end), each in place while the room left
+    /// holds the most it can take, else into a buffer of one block, copied over when it fits: the same
+    /// bytes, and false at the first piece that does not fit, the pieces before it left in the
+    /// destination. Either way the compressor holds no more than a block's worth.
     /// </remarks>
     public bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
     {
@@ -85,11 +86,12 @@ public sealed unsafe class Lz4FrameCompressor
         {
             _writer.Fresh(smallBlock: source.Length <= 64 * 1024);
             int degree = o.MaxDegreeOfParallelism > 0 ? o.MaxDegreeOfParallelism : Environment.ProcessorCount;
-            bool parallelHash = o.ContentChecksum && degree > 1 && source.Length >= ParallelHashMin;
+            int helpers = whole && independent ? Helpers(source.Length, blockSize, degree) : 0;
+            bool parallelHash = o.ContentChecksum && degree > 1 && (source.Length >= ParallelHashMin || helpers > 0);
             try
             {
                 written = whole
-                    ? WriteWhole(src, source.Length, dst, blockSize, independent, parallelHash)
+                    ? WriteWhole(src, source.Length, dst, blockSize, independent, parallelHash, helpers)
                     : WriteInPieces(src, source.Length, dst, destination.Length, buffer, pieceBound, blockSize, independent, parallelHash);
             }
             finally
@@ -125,8 +127,11 @@ public sealed unsafe class Lz4FrameCompressor
         return _writer.Begin(dst, o.Level, blockSize, independent, o.BlockChecksum, o.ContentChecksum, autoFlush: true, o.FavorDecompressionSpeed, o.WriteContentSize ? (ulong)length : 0, o.DictionaryId, _dictionary);
     }
 
-    /// <summary>The frame in one pass into <paramref name="dst"/>, which holds its bound; its length.</summary>
-    private int WriteWhole(byte* src, int length, byte* dst, Lz4BlockSize blockSize, bool independent, bool parallelHash)
+    /// <summary>
+    /// The frame in one pass into <paramref name="dst"/>, which holds its bound, its blocks compressed with
+    /// <paramref name="helpers"/> other threads (<see cref="CompressOnThreads"/>); its length.
+    /// </summary>
+    private int WriteWhole(byte* src, int length, byte* dst, Lz4BlockSize blockSize, bool independent, bool parallelHash, int helpers)
     {
         byte* p = dst;
         p += Begin(p, length, blockSize, independent);
@@ -135,7 +140,11 @@ public sealed unsafe class Lz4FrameCompressor
             StartHash(src, length);
         }
 
-        if (length > 0)
+        if (helpers > 0)
+        {
+            p += CompressOnThreads(src, length, p, blockSize, helpers);
+        }
+        else if (length > 0)
         {
             p += _writer.Update(p, src, length, stableSrc: true, hashContent: !parallelHash);
         }

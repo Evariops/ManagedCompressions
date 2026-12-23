@@ -213,7 +213,7 @@ than their window; a smaller input takes less:
 | `Lz4Compressor` | 48 KiB up to level 1, 256 KiB at levels 2 to 9, 320 KiB from level 10 |
 | `XzCompressor`, `LzmaEncoder`, `LzmaRawEncoder` | at most what liblzma's encoder takes for the same options: about 94 MiB at presets 5 and 6, 674 MiB at preset 9. The hash tables (16 and 64 MiB) from the start, the rest as the input grows. |
 | `XzEncoder`, `XzStream`, `XzCompressor.CompressAsync` on several threads | the degree's compressors and up to twice the degree's blocks with their output: some 1.5 GiB at preset 6 on 8 threads. The degree bounds it, as it bounds liblzma's `lzma_stream_encoder_mt`; with 0 or less it is the machine's processor count. |
-| `Lz4FrameCompressor` | its level's tables and one block, whatever the source's size |
+| `Lz4FrameCompressor` | its level's tables and one block, whatever the source's size. On several threads, as much for each |
 | `Lz4FrameEncoder` | the same and the blocks it gathers: some 0.5 MiB with 64 KiB blocks, 8.4 MiB with 4 MiB blocks. A destination smaller than `GetMaxCompressedLength` leaves the call's output waiting in the encoder, as large as the call's source at most |
 | `ZlibCompressor` | 460 KiB with the default level, window and memory level, and at most: its hash table, its chains or rows, and a block's symbols. `CompressAsync` holds as much for each thread, up to its degree |
 | `ZlibStreamEncoder` | 580 KiB with the defaults, 590 KiB at most: the same, plus 64 KiB input and output buffers |

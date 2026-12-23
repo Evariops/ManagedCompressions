@@ -38,7 +38,7 @@ namespace ManagedCompressions.Lz4;
 /// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing.
 /// </para>
 /// </remarks>
-public sealed unsafe class Lz4FrameDecoder : IPooledCodec
+public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
 {
     private readonly bool _verifyBlockChecksums;
     private readonly bool _verifyContentChecksum;
@@ -50,7 +50,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
     private readonly Xxh32 _contentHash = new();
     private readonly Xxh32 _blockHash = new();
 
-    /// <summary>The most threads a call uses: above 1, the content checksum on another one.</summary>
+    /// <summary>The most threads a call uses: above 1, the content checksum on another one, and independent blocks shared out.</summary>
     private readonly int _degree;
 
     /// <summary>For the tests: the most threads a call uses.</summary>
@@ -299,6 +299,7 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
         _linked = false;
         _legacy = false;
         _checkSize = false;
+        _shortBlocks = false;
 
         // A legacy frame has neither: one after a frame that had them hashes nothing for them.
         _blockChecksum = false;
@@ -408,6 +409,13 @@ public sealed unsafe class Lz4FrameDecoder : IPooledCodec
 
                 case Stage.BlockHeader:
                 {
+                    if (_degree > 1 && !_linked && !_shortBlocks && _smallLength == 0)
+                    {
+                        // The whole blocks the source holds; the others below, one at a time, and those
+                        // that turned out not to be whole, or not valid.
+                        DecodeOnThreads(source, ref consumed, dst, capacity, ref written);
+                    }
+
                     if (!TryReadWord(source, ref consumed, out uint blockHeader))
                     {
                         return OperationStatus.NeedMoreData;

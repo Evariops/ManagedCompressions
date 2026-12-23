@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using static ManagedCompressions.Lz4.Internal.Lz4Common;
 using static ManagedCompressions.Lz4.Internal.Lz4FrameFormat;
 
@@ -456,6 +457,29 @@ internal sealed unsafe class Lz4FrameWriter
         GC.KeepAlive(this);
         return (int)(dstPtr - dst);
     }
+
+    /// <summary>
+    /// Independent blocks alone: the <paramref name="count"/> bytes at <paramref name="src"/>, whole blocks
+    /// but the frame's last, compressed as <see cref="Update"/> compresses them, by this writer for its own
+    /// frame or for another's begun with the same preferences, whose they are to count
+    /// (<see cref="Took"/>). The bytes written.
+    /// </summary>
+    public int CompressBlocks(byte* dst, byte* src, int count)
+    {
+        Debug.Assert(!_linked && _tmpInSize == 0, "blocks that need nothing before them");
+        byte* p = dst;
+        for (int offset = 0, size; offset < count; offset += size)
+        {
+            size = Math.Min(_maxBlockSize, count - offset);
+            p += MakeBlock(p, src + offset, size);
+        }
+
+        GC.KeepAlive(this);
+        return (int)(p - dst);
+    }
+
+    /// <summary>Counts <paramref name="count"/> bytes of content whose blocks <see cref="CompressBlocks"/> made, here or elsewhere.</summary>
+    public void Took(int count) => _totalIn += (ulong)count;
 
     /// <summary><c>LZ4F_flushBlock</c>: the buffered input compressed. The bytes written.</summary>
     public int Flush(byte* dst)
