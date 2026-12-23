@@ -12,7 +12,9 @@ public sealed class Xxh32Tests
     public void OneCallHashesAsSystemIOHashing()
     {
         Random random = new(32);
-        byte[] data = new byte[1100];
+
+        // Past the 2 KiB from which the lines ahead are prefetched, in a loop of its own.
+        byte[] data = new byte[2300];
         random.NextBytes(data);
         for (int length = 0; length <= data.Length; length++)
         {

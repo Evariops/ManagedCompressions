@@ -145,7 +145,7 @@ internal static unsafe class Lz4Decoder
                 return -1;
             }
 
-            if (op >= farStart && !FastLoop<FarFromStart, NoHistory, THash>(ref ip, ref op, ipLimit, opLimit, prefixStart, iend, oend, null, 0, ref stripes))
+            if (op >= farStart && !FarLoop<THash>(ref ip, ref op, ipLimit, opLimit, prefixStart, iend, oend, ref stripes))
             {
                 return -1;
             }
@@ -153,6 +153,17 @@ internal static unsafe class Lz4Decoder
 
         return Careful<THistory>(ip, iend, op, oend, destination, prefixStart, extEnd, extLength);
     }
+
+    /// <summary>
+    /// <see cref="FastLoop"/> past 64 KiB of output, in a method of its own: the JIT compiles a method for
+    /// what its first calls did, and those of a process that starts with blocks of 64 KiB or less never
+    /// come here. Inside <see cref="Decode{THistory, THash}"/>, this loop was then compiled as code that
+    /// does not run, and larger blocks decoded at two thirds of their speed for as long as the process ran.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool FarLoop<THash>(ref byte* ipRef, ref byte* opRef, byte* ipLimit, byte* opStop, byte* lowLimit, byte* iend, byte* oend, ref Stripes stripes)
+        where THash : struct, IHash =>
+        FastLoop<FarFromStart, NoHistory, THash>(ref ipRef, ref opRef, ipLimit, opStop, lowLimit, iend, oend, null, 0, ref stripes);
 
     private interface IOffsetCheck
     {
