@@ -53,12 +53,20 @@ internal sealed unsafe partial class EncoderState
     private const int TaggedH5 = 55;
     private const int TaggedH6 = 56;
 
+    // And the quick ones when they go on from the last input's table.
+    private const int SmallH2 = 102;
+    private const int SmallH3 = 103;
+    private const int SmallH4 = 104;
+
     private int _hasherType;
     private bool _hasherSetup;
     private bool _hasherPrepared;
     private HashLongestMatchQuickly<H2> _h2;
     private HashLongestMatchQuickly<H3> _h3;
     private HashLongestMatchQuickly<H4> _h4;
+    private HashLongestMatchQuickly<Small<H2>> _h2Small;
+    private HashLongestMatchQuickly<Small<H3>> _h3Small;
+    private HashLongestMatchQuickly<Small<H4>> _h4Small;
     private HashLongestMatchQuickly<H54> _h54;
     private HashLongestMatch<FourByteHash, NoBucketTags> _h5;
     private HashLongestMatch<FiveByteHash, NoBucketTags> _h6;
@@ -278,6 +286,9 @@ internal sealed unsafe partial class EncoderState
             case 2: ProcessBlock(ref _h2, data, mask, ref bytes, ref wrappedLastProcessedPos, isLast, commandsBase); break;
             case 3: ProcessBlock(ref _h3, data, mask, ref bytes, ref wrappedLastProcessedPos, isLast, commandsBase); break;
             case 4: ProcessBlock(ref _h4, data, mask, ref bytes, ref wrappedLastProcessedPos, isLast, commandsBase); break;
+            case SmallH2: ProcessBlock(ref _h2Small, data, mask, ref bytes, ref wrappedLastProcessedPos, isLast, commandsBase); break;
+            case SmallH3: ProcessBlock(ref _h3Small, data, mask, ref bytes, ref wrappedLastProcessedPos, isLast, commandsBase); break;
+            case SmallH4: ProcessBlock(ref _h4Small, data, mask, ref bytes, ref wrappedLastProcessedPos, isLast, commandsBase); break;
             case 54: ProcessBlock(ref _h54, data, mask, ref bytes, ref wrappedLastProcessedPos, isLast, commandsBase); break;
             case 5 when _hasherPrepared && _lastProcessedPos >= TagsFrom:
                 // The same buckets from here on, with tags.
@@ -400,7 +411,7 @@ internal sealed unsafe partial class EncoderState
         }
         else if (_quality < 5)
         {
-            type = _quality;
+            type = oneShot && inputSize <= Small<H2>.MaxInputSize ? SmallH2 + _quality - 2 : _quality;
         }
         else if (_lgwin <= 16)
         {
@@ -425,6 +436,9 @@ internal sealed unsafe partial class EncoderState
             case 2: _h2.Initialize(_hasherMemory); break;
             case 3: _h3.Initialize(_hasherMemory); break;
             case 4: _h4.Initialize(_hasherMemory); break;
+            case SmallH2: _h2Small.Initialize(_hasherMemory); break;
+            case SmallH3: _h3Small.Initialize(_hasherMemory); break;
+            case SmallH4: _h4Small.Initialize(_hasherMemory); break;
             case 54: _h54.Initialize(_hasherMemory); break;
             case 5: _h5.Initialize(_hasherMemory, _quality < 7 ? 14 : 15, _quality - 1, numLastDistancesToCheck); break;
             case 6: _h6.Initialize(_hasherMemory, 15, _quality - 1, numLastDistancesToCheck); break;
@@ -448,7 +462,7 @@ internal sealed unsafe partial class EncoderState
         if (!_hasherPrepared)
         {
             bool oneShot = wrappedLastProcessedPos == 0 && isLast;
-            hasher.Prepare(oneShot, bytes, data);
+            hasher.Prepare(_hasherMemory, oneShot, bytes, data);
             _hasherPrepared = true;
         }
 

@@ -113,7 +113,7 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private readonly nuint Bucket(byte* data) => THash.Bucket(Unsafe.ReadUnaligned<ulong>(data), _hashShift);
 
-    public void Prepare(bool oneShot, nuint inputSize, byte* data)
+    public void Prepare(HasherMemory memory, bool oneShot, nuint inputSize, byte* data)
     {
         ushort* num = _num;
         nuint partialPrepareThreshold = _bucketSize >> 6;
@@ -177,6 +177,7 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
         }
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public void StoreRange(byte* data, nuint mask, nuint ixStart, nuint ixEnd)
     {
         for (nuint i = ixStart; i < ixEnd; ++i)
@@ -228,6 +229,7 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
 
     // The best match is kept in locals and stored in the result once: a store through the result's pointer
     // could alias this hasher's fields and the data, so the JIT would reload them for every candidate.
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public void FindLongestMatch(byte* data, nuint ringBufferMask, int* distanceCache, nuint curIx, nuint maxLength, nuint maxBackward, nuint dictionaryDistance, nuint maxDistance, ref HasherSearchResult result)
     {
         ushort* num = _num;
@@ -259,7 +261,11 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
             }
 
             prevIx &= ringBufferMask;
-            if (curIxMasked + bestLen > ringBufferMask || prevIx + bestLen > ringBufferMask || cur[bestLen] != data[prevIx + bestLen])
+
+            // brotli compares the byte that would make the match longer than the best one; here with the one
+            // before, as a match shorter than the best one never scores more.
+            nuint last = Math.Max(bestLen, 1) - 1;
+            if (Unsafe.ReadUnaligned<ushort>(cur + last) != Unsafe.ReadUnaligned<ushort>(data + prevIx + last) || curIxMasked + bestLen > ringBufferMask || prevIx + bestLen > ringBufferMask)
             {
                 continue;
             }
@@ -356,7 +362,13 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
             uint* bucket = _buckets + (key << _blockBits);
             nuint count = num[key];
             nuint down = count > _blockSize ? count - _blockSize : 0;
-            uint first4 = Unsafe.ReadUnaligned<uint>(cur);
+
+            // brotli compares the byte that would make the match longer than the best one, then the first four;
+            // here that byte with the three before, which rule out most candidates at once. A match shorter than
+            // the best one never scores more: the candidates come from the nearest on, and past the recent
+            // distances, whose scores are higher.
+            nuint last = Math.Max(bestLen, 3) - 3;
+            uint wanted = Unsafe.ReadUnaligned<uint>(cur + last);
             for (nuint i = count; i > down;)
             {
                 nuint prevIx = bucket[--i & blockMask];
@@ -367,17 +379,22 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
                 }
 
                 prevIx &= ringBufferMask;
-                if (curIxMasked + bestLen > ringBufferMask || prevIx + bestLen > ringBufferMask || cur[bestLen] != data[prevIx + bestLen])
+                if (Unsafe.ReadUnaligned<uint>(data + prevIx + last) != wanted)
                 {
                     continue;
                 }
 
-                if (first4 != Unsafe.ReadUnaligned<uint>(data + prevIx))
+                if (curIxMasked + bestLen > ringBufferMask || prevIx + bestLen > ringBufferMask)
                 {
                     continue;
                 }
 
-                nuint len = FindMatchLength.WithLimit(data + prevIx + 4, cur + 4, maxLength - 4) + 4;
+                nuint len = FindMatchLength.WithLimit(data + prevIx, cur, maxLength);
+                if (len < 4)
+                {
+                    continue;
+                }
+
                 nuint score = HasherCommon.BackwardReferenceScore(len, backward);
                 if (bestScore < score)
                 {
@@ -385,6 +402,8 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
                     bestLen = len;
                     foundLen = len;
                     foundDistance = backward;
+                    last = len - 3;
+                    wanted = Unsafe.ReadUnaligned<uint>(cur + last);
                 }
             }
 
@@ -398,11 +417,8 @@ internal unsafe struct HashLongestMatch<THash, TTags> : IHasher
         result.Score = bestScore;
         if (minScore == bestScore && _dictNumMatches >= (_dictNumLookups >> 7))
         {
-            // On a copy: the search is out of line, and the result must not be exposed by its address.
-            HasherSearchResult dictionaryMatch = result;
             _dictNumLookups += 2;
-            _dictNumMatches += HasherCommon.SearchInStaticDictionaryDeep(cur, maxLength, dictionaryDistance, maxDistance, &dictionaryMatch);
-            result = dictionaryMatch;
+            _dictNumMatches += HasherCommon.SearchInStaticDictionaryDeep(cur, maxLength, dictionaryDistance, maxDistance, ref result);
         }
     }
 }

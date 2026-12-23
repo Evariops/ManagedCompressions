@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -26,7 +27,7 @@ internal unsafe interface IHasher
     static abstract int StoreLookahead { get; }
 
     /// <summary>Clears the tables, or only the entries of the input's positions when it is small and whole.</summary>
-    void Prepare(bool oneShot, nuint inputSize, byte* data);
+    void Prepare(HasherMemory memory, bool oneShot, nuint inputSize, byte* data);
 
     void Store(byte* data, nuint mask, nuint ix);
 
@@ -107,6 +108,30 @@ internal static unsafe class HasherCommon
 
     private static byte* DictionaryData => (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(StaticDictionary.Data));
 
+    /// <summary>The bytes of the static dictionary's word at <paramref name="offset"/> that are at <paramref name="data"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static nuint WordMatch(byte* data, nuint offset, nuint len)
+    {
+        byte* word = DictionaryData + offset;
+        if (offset + len + 7 > (nuint)StaticDictionary.Data.Length)
+        {
+            return FindMatchLength.WithLimit(data, word, len);
+        }
+
+        // SAFETY: up to seven bytes past the word, in the dictionary as checked, and past the input, in the
+        // ring buffer's slack.
+        for (nuint i = 0; i < len; i += 8)
+        {
+            ulong x = Unsafe.ReadUnaligned<ulong>(data + i) ^ Unsafe.ReadUnaligned<ulong>(word + i);
+            if (x != 0)
+            {
+                return Math.Min(len, i + ((nuint)BitOperations.TrailingZeroCount(x) >> 3));
+            }
+        }
+
+        return len;
+    }
+
     /// <summary>
     /// brotli's <c>TestStaticDictionaryItem</c>: the word's match, when it scores at least
     /// <paramref name="bestScore"/>. It is out of line, so it takes and returns values: a reference to the
@@ -121,7 +146,7 @@ internal static unsafe class HasherCommon
             return false;
         }
 
-        nuint matchLen = FindMatchLength.WithLimit(data, DictionaryData + offset, len);
+        nuint matchLen = WordMatch(data, offset, len);
         if (matchLen + CutoffTransformsCount <= len || matchLen == 0)
         {
             return false;
@@ -182,7 +207,7 @@ internal static unsafe class HasherCommon
     /// exposed by a reference to them.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static nuint SearchInStaticDictionaryDeep(byte* data, nuint maxLength, nuint maxBackward, nuint maxDistance, HasherSearchResult* result)
+    public static nuint SearchInStaticDictionaryDeep(byte* data, nuint maxLength, nuint maxBackward, nuint maxDistance, ref HasherSearchResult result)
     {
         nuint key = (nuint)Hash14(data) << 1;
         ReadOnlySpan<byte> lengths = DictionaryHash.Lengths;
@@ -191,9 +216,9 @@ internal static unsafe class HasherCommon
         for (int i = 0; i < 2; ++i, ++key)
         {
             byte length = lengths[(int)key];
-            if (length != 0 && TestStaticDictionaryItem(length, words[(int)key], data, maxLength, maxBackward, maxDistance, result->Score, out HasherSearchResult match))
+            if (length != 0 && TestStaticDictionaryItem(length, words[(int)key], data, maxLength, maxBackward, maxDistance, result.Score, out HasherSearchResult match))
             {
-                *result = match;
+                result = match;
                 matches++;
             }
         }
@@ -207,11 +232,84 @@ internal sealed unsafe class HasherMemory
 {
     private readonly byte[][] _arrays = [[], [], [], []];
 
+    // The first array as a quick table's: the bytes from its start whose slots all hold positions below
+    // _quickEnd, 0 when it holds anything else.
+    private nuint _quickSize;
+    private nuint _quickEnd;
+    private nuint _clearedPositions;
+
     /// <summary>The bytes the hasher's arrays hold.</summary>
     public long RetainedBytes => (long)_arrays[0].Length + _arrays[1].Length + _arrays[2].Length + _arrays[3].Length;
 
     /// <summary>The array <paramref name="index"/>, of at least <paramref name="size"/> bytes, aligned to 8.</summary>
     public byte* Get(int index, nuint size)
+    {
+        if (index == 0)
+        {
+            _quickSize = 0;
+        }
+
+        return Array(index, size);
+    }
+
+    /// <summary>
+    /// The first array as the table of a <see cref="HashLongestMatchQuickly{TParams}"/>, of <paramref name="size"/>
+    /// bytes, which may go on from what the last one left.
+    /// </summary>
+    public byte* QuickTable(nuint size)
+    {
+        if ((nuint)_arrays[0].Length < size)
+        {
+            _quickSize = 0;
+        }
+
+        return Array(0, size);
+    }
+
+    /// <summary>
+    /// Whether the table can take <paramref name="positions"/> positions from <paramref name="origin"/> on, above
+    /// all those it holds, rather than be cleared. If not, it holds unknown positions from here on.
+    /// </summary>
+    public bool TryContinueQuickTable(nuint size, nuint positions, out nuint origin)
+    {
+        origin = _quickEnd;
+        if (size > _quickSize || positions > (uint.MaxValue / 2) - origin)
+        {
+            ForgetQuickTable();
+            return false;
+        }
+
+        _quickEnd = origin + positions;
+        return true;
+    }
+
+    /// <summary>The table is to hold positions that are not known ahead.</summary>
+    public void ForgetQuickTable() => _quickSize = 0;
+
+    /// <summary>The table was cleared, for an input of <paramref name="positions"/> positions.</summary>
+    public void StartQuickTable(nuint size, nuint positions)
+    {
+        _quickSize = size;
+        _quickEnd = positions;
+    }
+
+    /// <summary>
+    /// Whether to clear the table for a small input, so that the next ones need not: once clearing only the slots
+    /// of inputs, this one's included, has cost about as much. An encoder used once never does.
+    /// </summary>
+    public bool IsWorthClearing(nuint size, nuint positions)
+    {
+        _clearedPositions += positions;
+        if (_clearedPositions < size >> 5)
+        {
+            return false;
+        }
+
+        _clearedPositions = 0;
+        return true;
+    }
+
+    private byte* Array(int index, nuint size)
     {
         if ((nuint)_arrays[index].Length < size)
         {
