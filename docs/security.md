@@ -97,7 +97,7 @@ What each decoder holds, at most:
 
 | Decoder | Memory |
 |:--|:--|
-| `ZstdDecompressor` | a block's literals and sequences, under 2 MiB, and a copy of a dictionary passed as bytes; the destination is its window |
+| `ZstdDecompressor` | a block's literals and sequences, under 2 MiB, and a copy of a dictionary passed as bytes; the destination is its window. `DecompressAsync` on several threads holds as much for each frame decoded at once, and 15 MiB at most for a frame decoded on several |
 | `ZstdDecoder` | the same, a block, and the frame's window, up to `ZstdDecompressionOptions.MaxWindowLog` (128 MiB by default), allocated as soon as the header is read, as libzstd does: a frame of ten bytes may declare the largest |
 | `BrotliDecompressor` | its prefix codes: at most 256 of each kind, a few megabytes whatever the stream's size; the destination is its window |
 | `BrotliStreamDecoder` | the same, a few pieces of 64 KiB of input, and a history that grows with the content: at most 64 MiB for the largest window (16 MiB), 32 MiB for the others. The meta-block being read has its room at once, up to 16 MiB for the length it declares. RFC 7932 has no larger window, and no option lowers this |

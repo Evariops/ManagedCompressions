@@ -18,7 +18,7 @@ an access may use, which the pages around the buffer cannot tell apart.
 
 | Target | Input | Guarantee |
 |:--|:--|:--|
-| `zstd-decompress` | `[flags][frame]` | a status, nothing consumed or written unless decoded; libzstd one-shot's verdict and content, with its documented leniency, and the formats before v0.8 left out (see below); `DecompressPrefix` gives the start of libzstd's content |
+| `zstd-decompress` | `[flags][frame]` | a status, nothing consumed or written unless decoded; libzstd one-shot's verdict and content, with its documented leniency, and the formats before v0.8 left out (see below); `DecompressPrefix` gives the start of libzstd's content; `DecompressAsync`, reading blocks ahead, `Decompress`'s verdict and content |
 | `zstd-stream-decompress` | `[flags][seed][stream]` | `ZstdDecoder` handed the stream in pieces, into destinations, of the sizes the seed draws, the decoders reused after `Reset`: every call within its spans and making progress; the verdict and content of libzstd's streaming decoder handed the whole stream, with the exceptions below |
 | `zstd-compress` | `[level][flags][content]` | libzstd's frame byte for byte, levels -7 to 22, with or without a checksum or a dictionary; it decodes back |
 | `zstd-stream-compress` | `[level][flags][seed][content]` | `ZstdEncoder` and `ZSTD_compressStream2` given the same calls, which the seed draws (pieces, flushes, frames ended mid-way, destinations from nothing to a megabyte), in windows of 1 KiB to 128 KiB the input buffer wraps in, with or without a checksum, a dictionary or a pledged size: each call takes and writes libzstd's bytes, the encoders reused after `Reset`; the frames decode back |

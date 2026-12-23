@@ -11,8 +11,9 @@ internal readonly record struct Seq(int LiteralLength, int MatchLength, uint Off
 
 /// <summary>
 /// Writes zstd frames by hand, field by field, so that a test can state exactly which construct of
-/// the format it exercises. Sequences are encoded with the RLE mode of the three tables, which needs
-/// no FSE encoder: every sequence of a block then shares its three codes, and only the extra bits vary.
+/// the format it exercises. Sequences are encoded with the RLE mode of the three tables, where every
+/// sequence of a block shares its three codes and only the extra bits vary, or with their predefined
+/// tables, which take any.
 /// </summary>
 internal sealed class FrameBuilder
 {
@@ -169,6 +170,121 @@ internal sealed class FrameBuilder
 
         section.AddRange(bits.Close());
         return [.. section];
+    }
+
+    /// <summary>
+    /// A sequences section in which every table is the predefined one: any sequences together, whose
+    /// offsets are below 2^29.
+    /// </summary>
+    public static byte[] PredefinedSequences(params Seq[] sequences)
+    {
+        if (sequences.Length == 0)
+        {
+            return NoSequences();
+        }
+
+        // Written from the last sequence to the first: a state is one that decodes the sequence's code
+        // and whose bits lead to the state of the sequence after it.
+        var bits = new BitWriter();
+        int literalLengthState = -1;
+        int offsetState = -1;
+        int matchLengthState = -1;
+        for (int i = sequences.Length - 1; i >= 0; i--)
+        {
+            Seq s = sequences[i];
+            int ll = LiteralLengthCode(s.LiteralLength);
+            int ml = MatchLengthCode(s.MatchLength);
+            int of = OffsetCode(s.OffsetValue);
+            offsetState = OffsetStates.Before(offsetState, of, bits);
+            matchLengthState = MatchLengthStates.Before(matchLengthState, ml, bits);
+            literalLengthState = LiteralLengthStates.Before(literalLengthState, ll, bits);
+            bits.Add((ulong)(s.LiteralLength - LiteralLengthBase[ll]), LiteralLengthBits[ll]);
+            bits.Add((ulong)(s.MatchLength - MatchLengthBase[ml]), MatchLengthBits[ml]);
+            bits.Add(s.OffsetValue - (1u << of), of);
+        }
+
+        bits.Add((ulong)matchLengthState, MatchLengthStates.Log);
+        bits.Add((ulong)offsetState, OffsetStates.Log);
+        bits.Add((ulong)literalLengthState, LiteralLengthStates.Log);
+        return [.. SequenceCount(sequences.Length), 0, .. bits.Close()];
+    }
+
+    private static readonly FseStates LiteralLengthStates = new(6,
+        [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]);
+
+    private static readonly FseStates OffsetStates = new(5,
+        [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]);
+
+    private static readonly FseStates MatchLengthStates = new(6,
+        [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+         1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]);
+
+    /// <summary>The states of an FSE table, as RFC 8878 (4.1.1) builds it from a distribution: what each decodes, and the states it leads to.</summary>
+    private sealed class FseStates
+    {
+        private readonly int[] _symbol;
+        private readonly int[] _bits;
+        private readonly int[] _first;
+
+        public FseStates(int log, int[] distribution)
+        {
+            Log = log;
+            int size = 1 << log;
+            _symbol = new int[size];
+            _bits = new int[size];
+            _first = new int[size];
+            int high = size - 1;
+            for (int s = 0; s < distribution.Length; s++)
+            {
+                if (distribution[s] < 0)
+                {
+                    _symbol[high--] = s;
+                }
+            }
+
+            int position = 0;
+            for (int s = 0; s < distribution.Length; s++)
+            {
+                for (int i = 0; i < distribution[s]; i++)
+                {
+                    _symbol[position] = s;
+                    do
+                    {
+                        position = (position + (size >> 1) + (size >> 3) + 3) & (size - 1);
+                    }
+                    while (position > high);
+                }
+            }
+
+            int[] next = distribution.Select(Math.Abs).ToArray();
+            for (int state = 0; state < size; state++)
+            {
+                int x = next[_symbol[state]]++;
+                _bits[state] = log - System.Numerics.BitOperations.Log2((uint)x);
+                _first[state] = (x << _bits[state]) - size;
+            }
+        }
+
+        public int Log { get; }
+
+        /// <summary>A state that decodes <paramref name="symbol"/> and leads to <paramref name="after"/>, by the bits it adds; -1 for the last.</summary>
+        public int Before(int after, int symbol, BitWriter bits)
+        {
+            for (int state = 0; state < _symbol.Length; state++)
+            {
+                if (_symbol[state] == symbol && (after < 0 || (after >= _first[state] && after < _first[state] + (1 << _bits[state]))))
+                {
+                    if (after >= 0)
+                    {
+                        bits.Add((ulong)(after - _first[state]), _bits[state]);
+                    }
+
+                    return state;
+                }
+            }
+
+            throw new ArgumentOutOfRangeException(nameof(symbol), symbol, "not in the predefined table");
+        }
     }
 
     /// <summary>The Number_of_Sequences field in its shortest form.</summary>

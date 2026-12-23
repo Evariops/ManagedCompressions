@@ -19,7 +19,8 @@ that 32-bit addresses could wrap around, and nothing tests them there.
 - **Options** (`ZstdCompressionOptions`): the level, the window, the long-distance matcher, and the
   header's flags.
 - **Checksum:** XXH64, written on request and always verified.
-- **Parallel compression:** `CompressAsync` writes libzstd's multithreaded frames.
+- **Parallel:** `CompressAsync` writes libzstd's multithreaded frames. `DecompressAsync` decodes several
+  frames at once, and a large frame on up to four threads.
 - **Streaming:** `ZstdEncoder` writes libzstd's streamed frames. `ZstdDecoder` reads frames of any size,
   in memory bounded by the window. `ZstdStream` does both.
 - **Validation:** accepts and refuses what libzstd does.

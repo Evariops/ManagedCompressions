@@ -587,9 +587,14 @@ public sealed partial class ZstdDecompressor
                         return Fail(ZstdError.Truncated);
                     }
 
-                    // With the next block compressed too, both at once (see ZstdDecompressor.Pairs.cs).
+                    // On several threads, read by one of them maybe (see ZstdDecompressor.ReadAhead.cs);
+                    // with the next block compressed too, both at once (see ZstdDecompressor.Pairs.cs).
                     int next = ip + blockSize;
-                    if (!lastBlock && !_prefix && _lastBlockSequences >= MinPairSequences && PairsBlocks
+                    if (_activeReadAhead is { } ahead)
+                    {
+                        op += DecodeBlockReadAhead(ahead, source, ip, blockSize, destination, op, header.BlockSizeMax, history);
+                    }
+                    else if (!lastBlock && !_prefix && _lastBlockSequences >= MinPairSequences && PairsBlocks
                         && TryPeekCompressedBlock(source, next, header.BlockSizeMax, out int nextSize, out bool nextLast)
                         && WorthPairing(source, ip, blockSize, next + FrameFormat.BlockHeaderSize, nextSize))
                     {
