@@ -36,10 +36,10 @@ namespace ManagedCompressions.Brotli;
 /// before it rather than allocate its own: some 10 MiB for an encoder at the default quality. A reused
 /// codec writes and reads the same bytes as a new one. The pool keeps a few codecs per quality, window
 /// and mode, no more of all of them together than of one, those returned longest ago let go of first,
-/// and lets go of those no stream took between two gen 2 collections. It keeps at most 24 MiB
-/// of an encoder: one that holds more, after a few megabytes of content at the default quality and
-/// window or from the start at quality 9, lets go of its tables, which its next stream builds again. The
-/// buffer between the codec and the underlying stream is rented from the shared array pool.
+/// and lets go of those no stream took between two gen 2 collections. It keeps at most 48 MiB
+/// of an encoder, and one at the default quality and window holds 10 to 45 MiB: one that holds more,
+/// after some 4 MiB of content at quality 9 for one, lets go of its tables, which its next stream builds
+/// again. The buffer between the codec and the underlying stream is rented from the shared array pool.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another
