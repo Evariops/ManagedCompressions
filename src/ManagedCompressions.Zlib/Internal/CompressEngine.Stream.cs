@@ -123,7 +123,7 @@ internal sealed unsafe partial class CompressEngine
     public long StreamBytes => (_input?.Length ?? 0) + (_pending?.Length ?? 0);
 
     /// <summary>The memory the engine holds: its tables, its block's symbols and its streaming buffers.</summary>
-    public long RetainedBytes => (4L * _head.Length) + (4L * _rowPositions.Length) + _rowTags.Length + _rowHeads.Length + (2L * _chain.Length) + (4L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
+    public long RetainedBytes => (4L * _head.Length) + (4L * _rowPositions.Length) + _rowTags.Length + _rowHeads.Length + (2L * _chain.Length) + (9L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
 
     /// <summary>Forgets the stream, written or not: the engine of a new one, which writes what a new engine writes.</summary>
     public void ResetStream()
@@ -235,7 +235,7 @@ internal sealed unsafe partial class CompressEngine
                     _position = Gather(input, _position, stop, _filled);
                 }
 
-                if (_symbols == BlockSymbols)
+                if (Symbols == BlockSymbols)
                 {
                     EmitBlock(final: false);
                 }
@@ -259,7 +259,7 @@ internal sealed unsafe partial class CompressEngine
                         return OperationStatus.Done;
                     }
 
-                    if (_symbols != 0 || _position != _blockStart)
+                    if (Symbols != 0 || _position != _blockStart)
                     {
                         EmitBlock(final: false);
                     }

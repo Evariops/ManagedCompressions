@@ -71,20 +71,19 @@ internal sealed unsafe partial class CompressEngine
     private int _base;
 
     /// <summary>
-    /// The symbols of the block being gathered, pinned: a literal's byte, below 256, or a match's distance
-    /// above its length minus 3.
+    /// The block being gathered, pinned: its literals one after the other, and a word a match
+    /// (<see cref="Gathered.Match"/>), the literals before it among its bits. Eight bytes past the literals
+    /// take the excess of <see cref="CopyLiterals"/>'s last store.
     /// </summary>
-    private readonly uint[] _symbolBuffer = GC.AllocateUninitializedArray<uint>(BlockSymbols, pinned: true);
-    private int _symbols;
+    private readonly byte[] _literals = GC.AllocateUninitializedArray<byte>(BlockSymbols + sizeof(ulong), pinned: true);
+    private readonly ulong[] _matches = GC.AllocateUninitializedArray<ulong>(BlockSymbols, pinned: true);
+    private int _literalCount;
+    private int _matchCount;
 
-    /// <summary>
-    /// How often each byte occurs as a literal in the block, counted in four tables, a symbol's by its
-    /// place modulo 4, so that a byte repeated does not wait on its own count; and the length and distance
-    /// symbols.
-    /// </summary>
-    private readonly int[] _literalCounts = new int[4 * 256];
-    private readonly int[] _lengthCounts = new int[29];
-    private readonly int[] _distanceCounts = new int[30];
+    /// <summary>The literals after the last match.</summary>
+    private int _run;
+
+    private int Symbols => _literalCount + _matchCount;
 
     public CompressEngine(ZlibCompressionOptions options, ZlibFormat format)
         : this(options.Level, options.WindowLog, options.EffectiveMemoryLevel, options.Strategy, format)
@@ -105,7 +104,7 @@ internal sealed unsafe partial class CompressEngine
         MemoryLevel = memoryLevel;
         Strategy = strategy;
         Config = Configs[Level];
-        int hashBits = Math.Min(MemoryLevel + 7, 16);
+        int hashBits = Math.Min(MemoryLevel + 7, Config.Ways == 1 ? 15 : 16);
         _rowBits = Math.Min(MemoryLevel + 4, 12);
         if (Config.Rows)
         {
@@ -117,7 +116,7 @@ internal sealed unsafe partial class CompressEngine
         _head = Config.Rows ? [] : new int[1 << hashBits];
         _hashShift = 32 - hashBits;
         _three = Config.ThreeBytes ? new int[1 << ThreeTableBits] : null;
-        _chain = Config.Rows ? [] : new ushort[1 << WindowLog];
+        _chain = Config.Rows || Config.Ways != 0 ? [] : new ushort[1 << WindowLog];
         _windowMask = (1 << WindowLog) - 1;
         _maxDistance = (1 << WindowLog) - 1;
         _base = FirstBase;
@@ -268,8 +267,9 @@ internal sealed unsafe partial class CompressEngine
     {
         ZlibStrategy.HuffmanOnly => Literals(src, position, stop, end),
         ZlibStrategy.RunLengthEncoding => Runs(src, position, stop, end),
-        _ when Config.Rows => LazyRows(src, position, stop, end),
-        _ => Config.Lazy ? LazyMatches(src, position, stop, end) : GreedyMatches(src, position, stop, end),
+        _ when Config.Ways != 0 => Buckets(src, position, stop, end),
+        _ when Config.Rows => Rows(src, position, stop, end),
+        _ => LazyMatches(src, position, stop, end),
     };
 
     /// <summary>The zlib header (CMF, FLG) or the gzip header; nothing for raw DEFLATE.</summary>
@@ -315,10 +315,9 @@ internal sealed unsafe partial class CompressEngine
 
     private void ClearBlock()
     {
-        _symbols = 0;
-        _literalCounts.AsSpan().Clear();
-        _lengthCounts.AsSpan().Clear();
-        _distanceCounts.AsSpan().Clear();
+        _literalCount = 0;
+        _matchCount = 0;
+        _run = 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -336,6 +335,34 @@ internal sealed unsafe partial class CompressEngine
         public readonly byte* End = end;
         public ulong Bits;
         public int Count;
+
+        /// <summary>
+        /// Writes <paramref name="count"/> bits, 56 at most, after those begun, below 8: eight bytes stored
+        /// while they fit; near the end, a byte at a time, each checked: the room is the block's exact cost,
+        /// which <see cref="WriteBlock"/> checked against the bits it counted.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Write(ulong value, int count)
+        {
+            Bits |= value << Count;
+            Count += count;
+            if (End - Next >= sizeof(ulong))
+            {
+                Unsafe.WriteUnaligned(Next, Bits);
+                Next += Count >> 3;
+                Bits >>= Count & 56;
+                Count &= 7;
+                return;
+            }
+
+            while (Count >= 8)
+            {
+                Invariant.Require(Next < End);
+                *Next++ = (byte)Bits;
+                Bits >>= 8;
+                Count -= 8;
+            }
+        }
 
         /// <summary>Whole bytes, after the bits written: at a byte boundary.</summary>
         public bool TryWriteBytes(ReadOnlySpan<byte> bytes)

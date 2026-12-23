@@ -104,17 +104,21 @@ internal sealed unsafe partial class CompressEngine
         int baseShift = _base;
         fixed (int* three = _three)
         {
-            if (Config.Rows)
+            if (Config.Ways != 0)
+            {
+                RecordInBuckets(src, limit);
+            }
+            else if (Config.Rows)
             {
                 fixed (int* positions = _rowPositions)
                 fixed (byte* tags = _rowTags)
                 fixed (byte* rowHeads = _rowHeads)
                 {
-                    int shift = 32 - _rowBits - RowTagBits;
-                    for (int q = 0; q < limit; q++)
+                    RowTables tables = new()
                     {
-                        RowInsert(RowHash(src + q, shift), q + baseShift, positions, tags, rowHeads);
-                    }
+                        Positions = positions, Tags = tags, Heads = rowHeads, Start = src - baseShift, Shift = 32 - _rowBits - RowTagBits,
+                    };
+                    tables.Insert(src, src + limit);
                 }
             }
             else
