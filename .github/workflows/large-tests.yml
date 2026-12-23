@@ -51,7 +51,7 @@ jobs:
           cache: true
 
       # The classes that hold them: a test that skips although it was asked to run would pass unseen, so
-      # their number is checked by the option that fails a run with too few.
+      # a skip fails the run (--fail-skips).
       - name: Test
         env:
           LIBRARY: ${{ matrix.library }}
