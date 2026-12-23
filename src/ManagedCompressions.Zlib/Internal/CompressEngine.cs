@@ -87,12 +87,23 @@ internal sealed unsafe partial class CompressEngine
     private readonly int[] _distanceCounts = new int[30];
 
     public CompressEngine(ZlibCompressionOptions options, ZlibFormat format)
+        : this(options.Level, options.WindowLog, options.EffectiveMemoryLevel, options.Strategy, format)
+    {
+    }
+
+    /// <summary>An engine that writes what <paramref name="other"/> writes.</summary>
+    public CompressEngine(CompressEngine other)
+        : this(other.Level, other.WindowLog, other.MemoryLevel, other.Strategy, other.Format)
+    {
+    }
+
+    private CompressEngine(int level, int windowLog, int memoryLevel, ZlibStrategy strategy, ZlibFormat format)
     {
         Format = format;
-        Level = options.Level;
-        WindowLog = options.WindowLog;
-        MemoryLevel = options.EffectiveMemoryLevel;
-        Strategy = options.Strategy;
+        Level = level;
+        WindowLog = windowLog;
+        MemoryLevel = memoryLevel;
+        Strategy = strategy;
         Config = Configs[Level];
         int hashBits = Math.Min(MemoryLevel + 7, 16);
         _rowBits = Math.Min(MemoryLevel + 4, 12);
@@ -139,19 +150,7 @@ internal sealed unsafe partial class CompressEngine
     /// </summary>
     public int CompressAll(ReadOnlySpan<byte> source, Span<byte> destination)
     {
-        // Positions shifted past the last stream's by more than the window; cleared before they overflow.
-        if (_base > int.MaxValue - source.Length - (2 << WindowLog))
-        {
-            Array.Clear(_head);
-            Array.Clear(_rowPositions);
-            if (_three is not null)
-            {
-                Array.Clear(_three);
-            }
-
-            _base = FirstBase;
-        }
-
+        MakeRoom(source.Length);
         int written;
         fixed (byte* src = &MemoryMarshal.GetReference(source))
         fixed (byte* dst = &MemoryMarshal.GetReference(destination))
@@ -163,6 +162,27 @@ internal sealed unsafe partial class CompressEngine
         _base += source.Length + (1 << WindowLog) + 1;
         GC.KeepAlive(this);
         return written;
+    }
+
+    /// <summary>
+    /// The positions of <paramref name="length"/> bytes follow the last stream's by more than the window:
+    /// the tables are cleared when they would overflow.
+    /// </summary>
+    private void MakeRoom(int length)
+    {
+        if (_base <= int.MaxValue - length - (2 << WindowLog))
+        {
+            return;
+        }
+
+        Array.Clear(_head);
+        Array.Clear(_rowPositions);
+        if (_three is not null)
+        {
+            Array.Clear(_three);
+        }
+
+        _base = FirstBase;
     }
 
     private bool Compress(byte* src, int length, ref BitOutput o)
@@ -179,45 +199,64 @@ internal sealed unsafe partial class CompressEngine
                 return false;
             }
         }
-        else
+        else if (!WriteBlocks(ref o, src, 0, length, last: true))
         {
-            int position = 0;
-            for (;;)
-            {
-                int start = position;
-                ClearBlock();
-                int stop;
-                do
-                {
-                    // A source near int.MaxValue bytes long takes the positions past PositionLimit: they
-                    // are brought down on the way, and the block goes on where the search stopped.
-                    if ((long)position + _base > PositionLimit)
-                    {
-                        Rebase(position + _base);
-                    }
-
-                    stop = (int)Math.Min(length, (long)PositionLimit - _base);
-                    position = Gather(src, position, stop, length);
-                }
-                while (position >= stop && stop < length);
-
-                bool final = position == length;
-                if (!WriteBlock(ref o, src + start, position - start, final))
-                {
-                    return false;
-                }
-
-                if (final)
-                {
-                    break;
-                }
-            }
+            return false;
         }
 
         o.Align();
         var content = new ReadOnlySpan<byte>(src, length);
-        uint check = Format == ZlibFormat.Zlib ? Adler32.Update(Adler32.Initial, content) : Format == ZlibFormat.Gzip ? Crc32.Update(Crc32.Initial, content) : 0;
-        return WriteTrailer(ref o, check, (uint)length);
+        return WriteTrailer(ref o, Checksum(InitialCheck, content), (uint)length);
+    }
+
+    /// <summary>The checksum of no content, in the stream's format.</summary>
+    public uint InitialCheck => Format == ZlibFormat.Zlib ? Adler32.Initial : Crc32.Initial;
+
+    /// <summary><paramref name="check"/> continued over <paramref name="piece"/>: a zlib stream's Adler-32, a gzip stream's CRC-32; raw DEFLATE has none.</summary>
+    public uint Checksum(uint check, ReadOnlySpan<byte> piece) => Format switch
+    {
+        ZlibFormat.Zlib => Adler32.Update(check, piece),
+        ZlibFormat.Gzip => Crc32.Update(check, piece),
+        _ => check,
+    };
+
+    /// <summary>
+    /// The blocks of the bytes from <paramref name="position"/> to <paramref name="length"/>, whose matches
+    /// reach back to <paramref name="src"/>, the last block final when <paramref name="last"/> is. False when
+    /// they do not fit.
+    /// </summary>
+    private bool WriteBlocks(ref BitOutput o, byte* src, int position, int length, bool last)
+    {
+        for (;;)
+        {
+            int start = position;
+            ClearBlock();
+            int stop;
+            do
+            {
+                // A source near int.MaxValue bytes long takes the positions past PositionLimit: they
+                // are brought down on the way, and the block goes on where the search stopped.
+                if ((long)position + _base > PositionLimit)
+                {
+                    Rebase(position + _base);
+                }
+
+                stop = (int)Math.Min(length, (long)PositionLimit - _base);
+                position = Gather(src, position, stop, length);
+            }
+            while (position >= stop && stop < length);
+
+            bool end = position == length;
+            if (!WriteBlock(ref o, src + start, position - start, end && last))
+            {
+                return false;
+            }
+
+            if (end)
+            {
+                return true;
+            }
+        }
     }
 
     /// <summary>
