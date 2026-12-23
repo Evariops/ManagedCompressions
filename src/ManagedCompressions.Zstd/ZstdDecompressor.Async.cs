@@ -71,20 +71,23 @@ public sealed partial class ZstdDecompressor
     /// When every frame declares its content size, as libzstd's and this library's one-shot frames do,
     /// each one's place in the destination is known and the frames are decoded at once, each by a
     /// decompressor of its own, into its place: a source of several frames decodes as many times faster
-    /// as there are threads and frames to share, up to what the memory can carry. The frames of a
-    /// source compressed as one frame, by <see cref="ZstdCompressor.Compress"/> or
-    /// <see cref="ZstdCompressor.CompressAsync"/> in its default format, cannot be shared out that way;
-    /// <see cref="ZstdCompressor.CompressAsync"/> can write independent frames instead.
+    /// as there are threads and frames to share, up to what the memory can carry.
     /// </para>
     /// <para>
-    /// A frame decoded alone, whose content is large and has a checksum, has that checksum (XXH64)
-    /// verified on a second thread as the frame decodes, which takes it off the decoding thread.
+    /// A single frame of 512 KiB of content or more, as <see cref="ZstdCompressor.Compress"/> or
+    /// <see cref="ZstdCompressor.CompressAsync"/> in its default format write, is decoded on up to four
+    /// threads: up to three read its blocks ahead, literals and sequences, which takes most of the time,
+    /// while the calling thread executes the sequences in order. Its checksum (XXH64), if it has one, is
+    /// verified on one more. It decodes some 2 times as fast on two threads as on one and 2.5 to 3 times on
+    /// three, and more add little: <see cref="ZstdCompressor.CompressAsync"/> can write independent
+    /// frames for them.
     /// </para>
     /// <para>
     /// Frames decoded one after the other, a single frame among them, are decoded on the calling thread,
     /// before the call returns its task, completed: a caller that must not block runs the call on the
-    /// thread pool. The decompressor keeps the decompressors its frames ran on for its next calls, as many
-    /// as the threads it used, each holding some hundred kilobytes at most: a block's literals, a pair of blocks' sequences.
+    /// thread pool. The threads that help it are the pool's, and it never waits for one to start. The
+    /// decompressor keeps what its frames ran on for its next calls: a decompressor for each thread, some
+    /// hundred kilobytes each, and the blocks read ahead, 15 MiB at most.
     /// </para>
     /// <para>
     /// The result is that of decoding the frames one after the other: the same content, and on invalid
@@ -122,7 +125,7 @@ public sealed partial class ZstdDecompressor
         // error in the source's order, whatever it is.
         if (degree < 2 || !complete || zstdFrames < 2 || sized != zstdFrames || total > destination.Length)
         {
-            return DecompressInOrder(source, destination, parallelChecksum: degree >= 2, cancellationToken);
+            return DecompressInOrder(source, destination, degree, cancellationToken);
         }
 
         // The decompressors share the dictionary: its double-symbol Huffman table built once here, they
@@ -172,7 +175,7 @@ public sealed partial class ZstdDecompressor
         if (shared.FirstFailed is int failed)
         {
             int done = (int)places[failed];
-            return done + DecompressInOrder(source.Slice(frames[failed].Offset), destination.Slice(done), parallelChecksum: false, cancellationToken);
+            return done + DecompressInOrder(source.Slice(frames[failed].Offset), destination.Slice(done), degree: 1, cancellationToken);
         }
 
         if (shared.Decoded < zstdFrames)
@@ -186,10 +189,11 @@ public sealed partial class ZstdDecompressor
 
     /// <summary>
     /// The frames one after the other on the calling thread, each with <see cref="Decompress(ReadOnlySpan{byte}, Span{byte}, out int, out int)"/>'s
-    /// result; a large frame's checksum verified on a second thread when <paramref name="parallelChecksum"/>.
+    /// result, helped on a large frame by up to <paramref name="degree"/> - 1 other threads.
     /// </summary>
-    private unsafe int DecompressInOrder(ReadOnlyMemory<byte> source, Memory<byte> destination, bool parallelChecksum, CancellationToken cancellationToken)
+    private unsafe int DecompressInOrder(ReadOnlyMemory<byte> source, Memory<byte> destination, int degree, CancellationToken cancellationToken)
     {
+        using MemoryHandle sourcePin = source.Pin();
         using MemoryHandle pin = destination.Pin();
         int ip = 0;
         int op = 0;
@@ -197,25 +201,43 @@ public sealed partial class ZstdDecompressor
         {
             cancellationToken.ThrowIfCancellationRequested();
             ReadOnlySpan<byte> frame = source.Span.Slice(ip);
-            ParallelChecksum? helper = null;
-            if (parallelChecksum && ChecksumWorthHelping(frame, destination.Length - op))
-            {
-                helper = _parallelChecksum ??= new ParallelChecksum();
-                helper.Start((byte*)pin.Pointer + op);
-            }
-
             OperationStatus status;
             int consumed;
             int written;
-            _checksumHelper = helper;
             try
             {
+                if (degree >= 2 && TryGetFrameSize(frame, destination.Length - op, out FrameHeader header, out ulong size)
+                    && (size >= ReadAheadMin || ForcedReaders >= 0))
+                {
+                    // Two threads read blocks before another verifies the checksum: each saves more. But it
+                    // is the checksum that takes the time of a content whose blocks are not worth it.
+                    int others = degree - 1;
+                    bool hashes = header.HasChecksum && size >= ParallelChecksumMin;
+                    bool readsAndHashes = hashes && others > 2;
+                    int readers = ForcedReaders >= 0 ? ForcedReaders : readsAndHashes ? others - 1 : others;
+                    _heldTables = BlockTables.None;
+                    _activeReadAhead = _readAhead ??= new ReadAhead(this);
+                    bool reads = _activeReadAhead.Start(
+                        (byte*)sourcePin.Pointer + ip, frame.Length, header, _dictionary?.Entropy, readers, always: ForcedReaders >= 0);
+                    if (hashes && (readsAndHashes || !reads))
+                    {
+                        _checksumHelper = _parallelChecksum ??= new ParallelChecksum();
+                        _checksumHelper.Start((byte*)pin.Pointer + op);
+                        if (!readsAndHashes)
+                        {
+                            _activeReadAhead.SpareOne();
+                        }
+                    }
+                }
+
                 status = Decompress(frame, destination.Span.Slice(op), out consumed, out written);
             }
             finally
             {
+                _checksumHelper?.Abandon();
                 _checksumHelper = null;
-                helper?.Abandon();
+                _activeReadAhead?.End();
+                _activeReadAhead = null;
             }
 
             if (status != OperationStatus.Done)
@@ -231,17 +253,22 @@ public sealed partial class ZstdDecompressor
         return op;
     }
 
-    /// <summary>Whether the frame starting <paramref name="source"/> has a checksum and a content large enough for a second thread to verify it.</summary>
-    private static bool ChecksumWorthHelping(ReadOnlySpan<byte> source, int room)
+    /// <summary>
+    /// The size of the content of the zstd frame <paramref name="source"/> starts with, as its header
+    /// declares it, or else at most the room left for it; false for anything but a valid header.
+    /// </summary>
+    private static bool TryGetFrameSize(ReadOnlySpan<byte> source, int room, out FrameHeader header, out ulong size)
     {
+        size = 0;
+        header = default;
         if (source.Length < 4 || BinaryPrimitives.ReadUInt32LittleEndian(source) != FrameFormat.Magic
-            || FrameHeader.Parse(source, out FrameHeader header) != ZstdError.None || !header.HasChecksum)
+            || FrameHeader.Parse(source, out header) != ZstdError.None)
         {
             return false;
         }
 
-        ulong size = header.HasContentSize ? header.ContentSize : (ulong)room;
-        return size >= ParallelChecksumMin;
+        size = header.HasContentSize ? header.ContentSize : (ulong)room;
+        return true;
     }
 
     /// <summary>The address of pinned memory, for the workers (an async method takes no pointer).</summary>

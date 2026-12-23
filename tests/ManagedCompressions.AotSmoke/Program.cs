@@ -110,6 +110,11 @@ internal static class Program
         Check("zstd L1 jobs", jobs.AsSpan(0, length).ToArray());
         Expect(failures, "zstd L1 jobs", large, Unzstd(new ZstdDecompressor(), jobs.AsSpan(0, length).ToArray(), large.Length));
 
+        // The same frame decoded on several threads, its blocks read ahead.
+        byte[] jobsBack = new byte[large.Length];
+        int jobsWritten = Task.Run(async () => await new ZstdDecompressor().DecompressAsync(jobs.AsMemory(0, length), jobsBack, 4)).GetAwaiter().GetResult();
+        Expect(failures, "zstd L1 threads", large, jobsWritten == large.Length ? jobsBack : []);
+
         foreach (int level in (int[])[-1, 1, 2, 9, 12])
         {
             byte[] block = new byte[Lz4Compressor.GetMaxCompressedLength(text.Length)];

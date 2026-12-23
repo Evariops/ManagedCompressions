@@ -239,7 +239,31 @@ int length = await compressor.CompressAsync(content, frame, maxDegreeOfParalleli
 frame as libzstd with worker threads (`ZSTD_c_nbWorkers`), so the frame does not depend on the degree
 of parallelism. Up to 512 KiB, it writes the same frame as `Compress`.
 
-That single frame decodes on one thread. To decode on several, compress a frame per job instead:
+At the end of each call, `CompressAsync` lets go of the job compressors that hold more than 16 MiB
+(some 84 MiB each at level 19, against 12 MiB at level 9), and keeps the others for the next call.
+
+### Parallel decompression
+
+```csharp
+int size = await decompressor.DecompressAsync(compressed, content, maxDegreeOfParallelism: 4);
+```
+
+`DecompressAsync` decodes one large frame, whatever wrote it, on up to four threads: the calling thread
+executes its blocks in order, and the others read them ahead, literals and sequences. More threads add
+nothing. Nor do two, for a content of less than 512 KiB or one made of long matches, which decodes at
+several GB/s as it is. A checksum is verified on one more thread.
+
+The files of silesia in one frame, 212 MB, at levels 1, 3 and 9 (x64, a Xeon at 2.8 GHz with 4 cores,
+.NET 11.0.1), against one thread and against libzstd, which decodes a frame on one. Each figure is the
+median of four runs, on a virtual machine where they differ by up to 20%:
+
+| Threads | Against one thread | Against libzstd 1.6.0 |
+|--:|--:|--:|
+| 2 | 1.9–2.4× | 1.7–2.2× |
+| 3 | 2.6–2.9× | 2.4–2.6× |
+| 4 | 2.5–2.9× | 2.4–2.5× |
+
+To decode on more threads, compress a frame per job:
 
 ```csharp
 var compressor = new ZstdCompressor(3) { JobFrames = ZstdJobFrames.Independent };
@@ -250,15 +274,12 @@ int size = await decompressor.DecompressAsync(compressed.AsMemory(0, length), co
 ```
 
 Each job is then the frame `Compress` writes of its section, with its content size: a standard
-Zstandard stream that any decoder reads, 0.1% to 0.3% larger on silesia at levels 1 to 9.
-`DecompressAsync` decodes every frame of a source, and when each declares its size, as libzstd's
-one-shot frames do, it decodes them at once, each into its place. On a Ryzen 9 7950X, independent
-frames of silesia decode 7.5x faster on 8 threads than on one at level 1, and 6.9x at level 3. A
-single large frame with a checksum has the checksum verified on a second thread as it decodes, 13% to
-16% faster. Errors are those of decoding the frames one after the other.
+Zstandard stream that any decoder reads, 0.1% to 0.3% larger on silesia at levels 1 to 9. When every
+frame of a source declares its size, as libzstd's one-shot frames do, `DecompressAsync` decodes them at
+once, each into its place. On a Ryzen 9 7950X, independent frames of silesia decode 7.5x faster on 8
+threads than on one at level 1, and 6.9x at level 3.
 
-At the end of each call, `CompressAsync` lets go of the job compressors that hold more than 16 MiB
-(some 84 MiB each at level 19, against 12 MiB at level 9), and keeps the others for the next call.
+Errors are those of decoding the frames one after the other, on one thread.
 
 ### Threading
 

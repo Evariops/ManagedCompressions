@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -58,6 +59,22 @@ public sealed partial class ZstdDecompressor
     private const int RecordStride = 4;
 
     /// <summary>
+    /// How a block's records lie, for the code that executes them: constants, as the type parameter of
+    /// methods the JIT compiles for each.
+    /// </summary>
+    private interface IRecords
+    {
+        /// <summary>The ulongs from a record to the next.</summary>
+        static abstract int Stride { get; }
+    }
+
+    /// <summary>The records <see cref="DecodeSequencePair"/> writes: those of the other block between a block's.</summary>
+    private readonly struct PairedRecords : IRecords
+    {
+        public static int Stride => RecordStride;
+    }
+
+    /// <summary>
     /// Whether blocks are decoded in pairs; tests set it to compare with one at a time. Not on x64,
     /// whose 15 registers cannot hold two chains: the JIT spills them, and the fused loop (see
     /// <see cref="ExecuteSequencesFastX64"/>) decodes the same blocks one at a time 1.2 to 1.3 times as fast.
@@ -113,16 +130,30 @@ public sealed partial class ZstdDecompressor
     private static int PeekSequenceCount(ReadOnlySpan<byte> source, int blockStart, int blockSize)
     {
         ReadOnlySpan<byte> block = source.Slice(blockStart, blockSize);
-        if (block.Length < 5)
+        return TryPeekLiteralsSection(block, out int sectionSize) ? PeekSequenceCount(block.Slice(sectionSize), out _) : -1;
+    }
+
+    /// <summary>
+    /// The size of a compressed block's literals section, read from its header alone; false when the
+    /// header, or the section and a sequences section after it, do not fit the block.
+    /// </summary>
+    private static bool TryPeekLiteralsSection(ReadOnlySpan<byte> block, out int sectionSize)
+    {
+        sectionSize = 0;
+        if (block.Length < 2)
         {
-            return -1;
+            return false;
         }
 
         int literalsType = block[0] & 3;
         int sizeFormat = (block[0] >> 2) & 3;
-        int sectionSize;
         if (literalsType <= 1)
         {
+            if (sizeFormat == 3 && block.Length < 3)
+            {
+                return false;
+            }
+
             int headerSize = sizeFormat == 1 ? 2 : sizeFormat == 3 ? 3 : 1;
             int size = sizeFormat == 1 ? (block[0] | (block[1] << 8)) >> 4
                 : sizeFormat == 3 ? (block[0] | (block[1] << 8) | (block[2] << 16)) >> 4
@@ -131,32 +162,57 @@ public sealed partial class ZstdDecompressor
         }
         else
         {
-            uint lhc = (uint)(block[0] | (block[1] << 8) | (block[2] << 16) | (block[3] << 24));
-            sectionSize = sizeFormat switch
+            if (block.Length < 5)
             {
-                2 => 4 + (int)(lhc >> 18),
-                3 => 5 + (int)(lhc >> 22) + (block[4] << 10),
-                _ => 3 + (int)((lhc >> 14) & 0x3FF),
+                return false;
+            }
+
+            uint lhc = BinaryPrimitives.ReadUInt32LittleEndian(block);
+            sectionSize = HuffmanHeaderSize(block[0]) + sizeFormat switch
+            {
+                2 => (int)(lhc >> 18),
+                3 => (int)(lhc >> 22) + (block[4] << 10),
+                _ => (int)((lhc >> 14) & 0x3FF),
             };
         }
 
-        if (sectionSize >= block.Length)
+        return sectionSize < block.Length;
+    }
+
+    /// <summary>The size of the header of a Huffman-compressed literals section, from its first byte.</summary>
+    private static int HuffmanHeaderSize(byte first) => ((first >> 2) & 3) switch
+    {
+        2 => 4,
+        3 => 5,
+        _ => 3,
+    };
+
+    /// <summary>
+    /// The number of sequences a sequences section declares, and the bytes that take it; -1 when the
+    /// section ends inside them.
+    /// </summary>
+    private static int PeekSequenceCount(ReadOnlySpan<byte> section, out int countSize)
+    {
+        countSize = 0;
+        if (section.IsEmpty)
         {
             return -1;
         }
 
-        int nbSeq = block[sectionSize];
+        int nbSeq = section[0];
         if (nbSeq < 0x80)
         {
+            countSize = 1;
             return nbSeq;
         }
 
-        if (nbSeq < 0xFF)
+        countSize = nbSeq < 0xFF ? 2 : 3;
+        if (section.Length < countSize)
         {
-            return sectionSize + 1 < block.Length ? ((nbSeq - 0x80) << 8) + block[sectionSize + 1] : -1;
+            return -1;
         }
 
-        return sectionSize + 2 < block.Length ? block[sectionSize + 1] + (block[sectionSize + 2] << 8) + 0x7F00 : -1;
+        return nbSeq < 0xFF ? ((nbSeq - 0x80) << 8) + section[1] : section[1] + (section[2] << 8) + 0x7F00;
     }
 
     /// <summary>
@@ -259,7 +315,7 @@ public sealed partial class ZstdDecompressor
         a.Lit = ref MemoryMarshal.GetReference(literalsA);
         if (decoded > 0)
         {
-            ExecuteRecords(ref a, ref records, decoded, literalsA, literalCountA, destination, op, blockSizeMax, history);
+            ExecuteRecords<PairedRecords>(ref a, ref records, decoded, literalsA, literalCountA, destination, op, blockSizeMax, history);
         }
 
         int writtenA = RunSequences(ref a, literalsA, literalCountA, destination, op, blockSizeMax, history);
@@ -291,7 +347,7 @@ public sealed partial class ZstdDecompressor
         b.HistoryGuard = _historyGuard;
         b.Dst = ref Unsafe.Add(ref frameStart, opB);
         b.Lit = ref MemoryMarshal.GetReference(literalsB);
-        ExecuteRecords(ref b, ref Unsafe.Add(ref records, RecordStride / 2), decoded, literalsB, literalCountB, destination, opB, blockSizeMax, history);
+        ExecuteRecords<PairedRecords>(ref b, ref Unsafe.Add(ref records, RecordStride / 2), decoded, literalsB, literalCountB, destination, opB, blockSizeMax, history);
         return writtenA + RunSequences(ref b, literalsB, literalCountB, destination, opB, blockSizeMax, history);
     }
 
@@ -512,13 +568,14 @@ public sealed partial class ZstdDecompressor
     private static ulong OffBase(ulong bits, ulong ofEntry) => ((bits >> 1) | (1UL << 63)) >> ((int)ofEntry ^ 63);
 
     /// <summary>
-    /// Executes <paramref name="count"/> records of a block, every <see cref="RecordStride"/> ulongs
-    /// from <paramref name="records"/>, from where <paramref name="state"/> is in the output and the
+    /// Executes <paramref name="count"/> records of a block, laid from <paramref name="records"/> as
+    /// <typeparamref name="TRecords"/> says, from where <paramref name="state"/> is in the output and the
     /// literals, with its repeat offsets: the fast loop while the copies fit, then the careful path.
     /// </summary>
-    private static void ExecuteRecords(
+    private static void ExecuteRecords<TRecords>(
         ref SequenceState state, ref ulong records, nint count, ReadOnlySpan<byte> literals, int literalCount,
         Span<byte> destination, int blockStart, int blockSizeMax, ReadOnlySpan<byte> history)
+        where TRecords : struct, IRecords
     {
         ref byte frameStart = ref MemoryMarshal.GetReference(destination);
         nint fastRoom = Math.Min((nint)blockStart + blockSizeMax, destination.Length - WildCopyOverlength);
@@ -530,14 +587,14 @@ public sealed partial class ZstdDecompressor
             Unsafe.ByteOffset(ref frameStart, ref state.Dst) >= fastRoom || fastRoom + WildCopyOverlength <= destination.Length,
             "the fast limit's slack within the destination");
         Debug.Assert(literals.Length - literalCount >= LiteralsMargin, "the literals' margin within their buffer");
-        nint done = ExecuteRecordsFast(
+        nint done = ExecuteRecordsFast<TRecords>(
             ref state, ref records, count, ref frameStart,
             ref Unsafe.Add(ref frameStart, Math.Max(fastRoom, Unsafe.ByteOffset(ref frameStart, ref state.Dst))),
             ref Unsafe.Add(ref MemoryMarshal.GetReference(literals), literalCount));
         if (done < count || state.Pending)
         {
-            ExecuteRecordsCareful(
-                ref state, ref Unsafe.Add(ref records, RecordStride * done), count - done, literals, literalCount,
+            ExecuteRecordsCareful<TRecords>(
+                ref state, ref Unsafe.Add(ref records, TRecords.Stride * done), count - done, literals, literalCount,
                 destination, blockStart, blockSizeMax, history);
         }
     }
@@ -556,8 +613,9 @@ public sealed partial class ZstdDecompressor
     /// batch being proven only once it is spent.
     /// </remarks>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static nint ExecuteRecordsFast(
+    private static nint ExecuteRecordsFast<TRecords>(
         ref SequenceState s, ref ulong records, nint count, ref byte frameStart, ref byte fastLimit, ref byte litEnd)
+        where TRecords : struct, IRecords
     {
         Debug.Assert(count > 0);
         nuint rep0 = s.Rep0;
@@ -566,7 +624,8 @@ public sealed partial class ZstdDecompressor
         ref byte dst = ref s.Dst;
         ref byte lit = ref s.Lit;
         ref ulong record = ref records;
-        ref ulong end = ref Unsafe.Add(ref records, RecordStride * count);
+        ref ulong end = ref Unsafe.Add(ref records, TRecords.Stride * count);
+
         nint batch;
         nint litLength;
         nint matchLength;
@@ -574,7 +633,9 @@ public sealed partial class ZstdDecompressor
         nuint offBase;
 
     Batch:
-        batch = Math.Min(Unsafe.ByteOffset(ref record, ref end) >> 5, Unsafe.ByteOffset(ref dst, ref fastLimit) >> 5);
+        batch = Math.Min(
+            (nint)((nuint)Unsafe.ByteOffset(ref record, ref end) / (nuint)(TRecords.Stride * sizeof(ulong))),
+            Unsafe.ByteOffset(ref dst, ref fastLimit) >> 5);
         if (batch <= 0)
         {
             goto Stop;
@@ -587,7 +648,7 @@ public sealed partial class ZstdDecompressor
         litLength = (nint)Unsafe.As<ulong, uint>(ref record);
         matchLength = (nint)Unsafe.Add(ref Unsafe.As<ulong, uint>(ref record), 1);
         offBase = (nuint)Unsafe.Add(ref record, 1);
-        record = ref Unsafe.Add(ref record, RecordStride);
+        record = ref Unsafe.Add(ref record, TRecords.Stride);
         if (offBase > 3)
         {
             goto NewOffset;
@@ -733,11 +794,11 @@ public sealed partial class ZstdDecompressor
         s.Rep2 = rep2;
         s.Dst = ref dst;
         s.Lit = ref lit;
-        return (nint)((nuint)Unsafe.ByteOffset(ref records, ref record) / (RecordStride * sizeof(ulong)));
+        return (nint)((nuint)Unsafe.ByteOffset(ref records, ref record) / (nuint)(TRecords.Stride * sizeof(ulong)));
     }
 
     /// <summary>
-    /// Whether a record within a batch (see <see cref="ExecuteRecordsFast"/>) takes one 16-byte copy of
+    /// Whether a record within a batch (see <see cref="ExecuteRecordsFast{TRecords}"/>) takes one 16-byte copy of
     /// literals there are, and one of match, 16 or more apart, the match within the output: one
     /// condition.
     /// </summary>
@@ -751,12 +812,13 @@ public sealed partial class ZstdDecompressor
         & (offset >= 16);
 
     /// <summary>
-    /// The pending sequence <see cref="ExecuteRecordsFast"/> left, if any, then <paramref name="count"/>
+    /// The pending sequence <see cref="ExecuteRecordsFast{TRecords}"/> left, if any, then <paramref name="count"/>
     /// records from <paramref name="record"/>, each checked as the careful path checks a sequence.
     /// </summary>
-    private static void ExecuteRecordsCareful(
+    private static void ExecuteRecordsCareful<TRecords>(
         ref SequenceState s, ref ulong record, nint count, ReadOnlySpan<byte> literals, int literalCount,
         Span<byte> destination, int blockStart, int blockSizeMax, ReadOnlySpan<byte> history)
+        where TRecords : struct, IRecords
     {
         ref byte frameStart = ref MemoryMarshal.GetReference(destination);
         ref byte lit = ref MemoryMarshal.GetReference(literals);
@@ -778,7 +840,7 @@ public sealed partial class ZstdDecompressor
             nint litLength = (nint)(uint)record;
             nint matchLength = (nint)(record >> 32);
             nuint offBase = (nuint)Unsafe.Add(ref record, 1);
-            record = ref Unsafe.Add(ref record, RecordStride);
+            record = ref Unsafe.Add(ref record, TRecords.Stride);
             nuint offset;
             if (offBase > 3)
             {

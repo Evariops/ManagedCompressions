@@ -2,6 +2,8 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using ManagedCompressions.Lz4;
 using ManagedCompressions.Lz4.Tests;
 using ManagedCompressions.Zstd;
@@ -77,6 +79,13 @@ internal static unsafe class ZstdTargets
 
     private static readonly ZstdDecompressor Plain = new();
     private static readonly ZstdDecompressor Prepared = new(Dictionary);
+
+    /// <summary>
+    /// The same decoders reading blocks ahead of their execution, as on several threads, but all on this
+    /// one: the coverage libFuzzer follows is this thread's, and the same input always takes the same path.
+    /// </summary>
+    private static readonly ZstdDecompressor PlainReadAhead = new() { ForcedReaders = 0 };
+    private static readonly ZstdDecompressor PreparedReadAhead = new(Dictionary) { ForcedReaders = 0 };
     private static readonly ZSTD_DDict_s* NativeDictionary = Native.ZstdDecompressionDictionary(Dictionary);
     private static readonly Dictionary<(int Level, bool Dictionary), ZstdCompressor> Compressors = [];
     private static readonly Dictionary<int, nint> NativeCompressionDictionaries = [];
@@ -172,9 +181,60 @@ internal static unsafe class ZstdTargets
             }
         }
 
+        ReadAhead(dictionary ? PreparedReadAhead : PlainReadAhead, status == OperationStatus.Done ? src[..consumed] : src, dst, decoder.LastError, written);
         if ((flags & 0x20) != 0)
         {
             Prefix(src, dst, dictionary, native);
+        }
+    }
+
+    /// <summary>
+    /// <see cref="ZstdDecompressor.DecompressAsync"/>, the blocks of its frame read ahead: the verdict of
+    /// <see cref="ZstdDecompressor.Decompress(ReadOnlySpan{byte}, Span{byte}, out int, out int)"/>, and its
+    /// content, which <paramref name="dst"/> holds and is decoded again over.
+    /// </summary>
+    private static void ReadAhead(ZstdDecompressor decoder, ReadOnlySpan<byte> src, Span<byte> dst, ZstdError error, int written)
+    {
+        if (src.IsEmpty)
+        {
+            // No frame at all, which decoding every frame of the source accepts.
+            return;
+        }
+
+        dst[..written].CopyTo(Expected);
+        using var source = new SpanMemory(src);
+        using var destination = new SpanMemory(dst);
+        int result = 0;
+        try
+        {
+            result = decoder.DecompressAsync(source.Memory, destination.Memory, 4).AsTask().GetAwaiter().GetResult();
+        }
+        catch (Exception e) when (e is System.IO.InvalidDataException or ArgumentException)
+        {
+        }
+
+        if (decoder.LastError != error || result != written || !Expected.AsSpan(0, written).SequenceEqual(dst[..written]))
+        {
+            throw new FuzzFailure($"read ahead: {result} bytes ({decoder.LastError}); decoded alone: {written} ({error})");
+        }
+    }
+
+    /// <summary>The memory of a span that does not move, as those against the inaccessible pages.</summary>
+    private sealed class SpanMemory(ReadOnlySpan<byte> span) : MemoryManager<byte>
+    {
+        private readonly byte* _start = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetReference(span));
+        private readonly int _length = span.Length;
+
+        public override Span<byte> GetSpan() => new(_start, _length);
+
+        public override MemoryHandle Pin(int elementIndex = 0) => new(_start + elementIndex);
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing)
+        {
         }
     }
 
