@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.X86;
 
 namespace ManagedCompressions.Brotli.Internal;
 
@@ -43,6 +44,15 @@ internal struct BackwardMatch
 internal unsafe struct HashToBinaryTree
 {
     private const int BucketBits = 17;
+
+    /// <summary>
+    /// How many positions ahead a bucket is prefetched, then, once it is there to be read, the node and
+    /// the bytes its root points to.
+    /// </summary>
+    private const int PrefetchBucketAhead = 6;
+
+    private const int PrefetchRootAhead = 2;
+
     private const int BucketSize = 1 << BucketBits;
     private const int MaxTreeSearchDepth = 64;
 
@@ -88,6 +98,18 @@ internal unsafe struct HashToBinaryTree
     private readonly nuint RightChildIndex(nuint pos) => (2 * (pos & _windowMask)) + 1;
 
     /// <summary>
+    /// Brings on their way a position's node and its bytes, before the walk that may go through it. The
+    /// buckets and the forest are larger than the L1 cache for any input, and past a few hundred KiB than
+    /// the L2 one. Any position will do: a prefetch reads nothing and never faults.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private readonly void PrefetchNode(byte* data, uint* forest, nuint ringBufferMask, nuint pos)
+    {
+        Sse.Prefetch0(forest + LeftChildIndex(pos));
+        Sse.Prefetch0(data + (pos & ringBufferMask));
+    }
+
+    /// <summary>
     /// brotli's <c>StoreAndFindMatches</c>: the position into its bucket's tree, which is re-rooted there,
     /// and the matches found on the way, each longer than the last; with fewer than 128 bytes left, the
     /// tree is searched and kept as it is.
@@ -108,6 +130,12 @@ internal unsafe struct HashToBinaryTree
         if (shouldRerootTree)
         {
             buckets[key] = (uint)curIx;
+            if (Sse.IsSupported)
+            {
+                // SAFETY: the tree is only re-rooted 128 bytes before the end of the data at least.
+                Sse.Prefetch0(buckets + HashBytes(data + curIxMasked + PrefetchBucketAhead));
+                PrefetchNode(data, forest, ringBufferMask, buckets[HashBytes(data + curIxMasked + PrefetchRootAhead)]);
+            }
         }
 
         for (nuint depthRemaining = MaxTreeSearchDepth; ; --depthRemaining)
@@ -123,6 +151,13 @@ internal unsafe struct HashToBinaryTree
                 }
 
                 break;
+            }
+
+            if (Sse.IsSupported)
+            {
+                // Both children: which one the walk takes, the bytes compared below tell.
+                PrefetchNode(data, forest, ringBufferMask, forest[LeftChildIndex(prevIx)]);
+                PrefetchNode(data, forest, ringBufferMask, forest[RightChildIndex(prevIx)]);
             }
 
             nuint curLen = Math.Min(bestLenLeft, bestLenRight);
