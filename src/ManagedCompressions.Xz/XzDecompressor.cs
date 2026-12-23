@@ -74,6 +74,15 @@ public sealed partial class XzDecompressor
     /// </summary>
     internal bool LastBlockHasBranchFilter { get; private set; }
 
+    /// <summary>
+    /// Where the last block the last call reached starts in its source, and the check of its stream:
+    /// for the tests, which hand liblzma's block decoder that block.
+    /// </summary>
+    internal int LastBlockStart { get; private set; }
+
+    /// <inheritdoc cref="LastBlockStart"/>
+    internal int LastBlockCheck { get; private set; }
+
     /// <summary>Decompresses the <c>.xz</c> file <paramref name="source"/> into the start of <paramref name="destination"/>.</summary>
     /// <param name="source">The file: one or more streams, and the padding after each.</param>
     /// <param name="destination">Where the content is written, the streams' one after the other.</param>
@@ -277,6 +286,8 @@ public sealed partial class XzDecompressor
                     break;
                 }
 
+                LastBlockStart = pos;
+                LastBlockCheck = check;
                 error = jobs is not null && TryPlanBlock(source, ref pos, destination.Length, ref outPos, check, jobs)
                     ? XzError.None
                     : DecodeBlock(source, ref pos, destination, ref outPos, check);
