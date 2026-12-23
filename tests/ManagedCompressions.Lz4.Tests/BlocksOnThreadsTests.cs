@@ -99,7 +99,8 @@ public sealed class BlocksOnThreadsTests
 
     /// <summary>
     /// Frame after frame, a last block of 2 KiB or less in a group of its own: small enough for lz4 to
-    /// compress it from the table the block before left, which is not the same on every thread.
+    /// compress it from the table the block before left, which is not the same on every thread. One frame
+    /// in eight leaves it to a thread of the pool, which a busy machine may start too late to take it otherwise.
     /// </summary>
     [Fact]
     public void A_small_last_block_is_that_of_one_thread()
@@ -108,13 +109,14 @@ public sealed class BlocksOnThreadsTests
         byte[] content = Lz4FrameEncoderTests.Record(random, 300_000);
         var one = new Lz4FrameCompressor(Compression(1, Lz4BlockSize.Max64KB, false, 1));
         var several = new Lz4FrameCompressor(Compression(1, Lz4BlockSize.Max64KB, false, 2));
-        for (int frame = 0; frame < 400 || (several.Shared.DoneByHelpers < 200 && frame < 20_000); frame++)
+        for (int frame = 0; frame < 400; frame++)
         {
+            several.Shared.FirstGroupOnly = frame % 8 == 0;
             byte[] data = [.. content[..(256 << 10)], .. Content(random, random.Next(20, 2000))];
             AssertSame(Compress(one, data), Compress(several, data), $"frame {frame}, {data.Length} bytes");
         }
 
-        Assert.True(several.Shared.DoneByHelpers >= 200);
+        Assert.True(several.Shared.DoneByHelpers >= 50);
     }
 
     /// <summary>More groups than the work takes at once: opened again, from where the blocks before end.</summary>
@@ -368,18 +370,27 @@ public sealed class BlocksOnThreadsTests
         Assert.All(work.Done, done => Assert.Equal(1, done));
     }
 
-    /// <summary>A caller that leaves before the end: once the work is closed, no thread is in it, nor enters it.</summary>
+    /// <summary>
+    /// A caller that leaves before the end, whenever the threads come, then once one has: when the work is
+    /// closed, no thread is in it, nor enters it.
+    /// </summary>
     [Fact]
     public void No_thread_is_in_the_work_once_closed()
     {
         var work = new Counting();
-        for (int round = 0; round < 3_000 || (work.DoneByHelpers < 500 && round < 100_000); round++)
+        for (int round = 0; round < 3_000; round++)
         {
             work.RunSome(groups: 8, helpers: 3);
             Assert.Equal(0, work.Inside);
         }
 
-        Assert.True(work.DoneByHelpers >= 500);
+        for (int round = 0; round < 50; round++)
+        {
+            int before = work.DoneByHelpers;
+            work.LeaveOnceShared(groups: 8, helpers: 3);
+            Assert.Equal(0, work.Inside);
+            Assert.True(work.DoneByHelpers > before);
+        }
     }
 
     private sealed class Counting : SharedWork
@@ -401,6 +412,25 @@ public sealed class BlocksOnThreadsTests
                 Open(groups, helpers);
                 RunNext();
                 RunNext();
+            }
+            finally
+            {
+                Close();
+            }
+        }
+
+        /// <summary>Leaves every group to the threads of the pool, and closes the work as soon as one is in it.</summary>
+        public void LeaveOnceShared(int groups, int helpers)
+        {
+            int before = DoneByHelpers;
+            try
+            {
+                Open(groups, helpers);
+                var spinner = default(SpinWait);
+                while (Inside == 0 && DoneByHelpers == before)
+                {
+                    spinner.SpinOnce();
+                }
             }
             finally
             {
