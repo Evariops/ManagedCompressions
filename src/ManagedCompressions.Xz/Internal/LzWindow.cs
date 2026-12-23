@@ -152,6 +152,11 @@ internal sealed unsafe class LzWindow
         // Held to the input, the window keeps the room after it that liblzma's keeps, so that it never moves.
         uint size = (uint)Math.Min(Size, (long)windowSize + KeepSizeAfter);
 
+        // So is the cyclic size: no match lies farther back than the input is long. The positions, which
+        // start past the last stream's by that much, then take little of their range for a small input, and
+        // the tables are cleared after as many bytes of content rather than every few dozen streams.
+        CyclicSize = (uint)Math.Min(CyclicSize, (long)windowSize + 1);
+
         // The hash tables keep the last stream's positions. Rather than clear them, the positions start
         // past them by the cyclic size: every old one is then as far as an empty one, a zero, is from
         // the first position, the cyclic size, and is passed over as it is. Normalizing (MovePos) only
@@ -221,7 +226,8 @@ internal sealed unsafe class LzWindow
             _buffer = buffer;
         }
 
-        uint perPosition = SonsCount / CyclicSize;
+        // A binary tree's node has two links, a chain's one.
+        uint perPosition = ((uint)_kind & 0x10) != 0 ? 2u : 1u;
         long positions = (long)Math.Min(_filled + count + 1, CyclicSize);
         long entries = positions * perPosition;
         if (_son.Length < entries)
