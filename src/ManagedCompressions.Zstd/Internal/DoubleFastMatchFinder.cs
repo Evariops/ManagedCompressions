@@ -18,16 +18,30 @@ internal static unsafe partial class DoubleFastMatchFinder
     /// </summary>
     public static void FillHashTables(ref MatchState state, byte* end)
     {
-        switch (state.Parameters.MinMatch)
+        if (state.Tagged)
         {
-            case 5: Fill<Hash5>(ref state, end); break;
-            case 6: Fill<Hash6>(ref state, end); break;
-            case 7: Fill<Hash7>(ref state, end); break;
-            default: Fill<Hash4>(ref state, end); break;
+            FillAll<EntryTags>(ref state, end);
+        }
+        else
+        {
+            FillAll<NoEntryTags>(ref state, end);
         }
 
-        static void Fill<THash>(ref MatchState state, byte* end)
+        static void FillAll<TTags>(ref MatchState state, byte* end)
+            where TTags : IEntryTags
+        {
+            switch (state.Parameters.MinMatch)
+            {
+                case 5: Fill<Hash5, TTags>(ref state, end); break;
+                case 6: Fill<Hash6, TTags>(ref state, end); break;
+                case 7: Fill<Hash7, TTags>(ref state, end); break;
+                default: Fill<Hash4, TTags>(ref state, end); break;
+            }
+        }
+
+        static void Fill<THash, TTags>(ref MatchState state, byte* end)
             where THash : IMatchHash
+            where TTags : IEntryTags
         {
             uint* hashLarge = state.HashTable;
             int hashLogLarge = state.Parameters.HashLog;
@@ -41,8 +55,8 @@ internal static unsafe partial class DoubleFastMatchFinder
             {
                 uint current = (uint)(ip - @base);
                 ulong bytes = Read64(ip);
-                hashSmall[THash.Hash(bytes, hashLogSmall)] = current;
-                hashLarge[Hash8.Hash(bytes, hashLogLarge)] = current;
+                InsertShort<THash, TTags>(hashSmall, hashLogSmall, bytes, current);
+                InsertLong<TTags>(hashLarge, 64 - hashLogLarge, bytes, current);
             }
         }
     }
@@ -50,7 +64,15 @@ internal static unsafe partial class DoubleFastMatchFinder
     /// <summary>The block's sequences into <paramref name="store"/>, by minimum match length.</summary>
     /// <returns>The size of the literals after the last sequence.</returns>
     public static nuint CompressBlock(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size, bool filter = false) =>
-        (state.Parameters.MinMatch, filter) switch
+        state.Tagged
+            ? state.Parameters.MinMatch switch
+            {
+                5 => CompressBlockTagged<Hash5>(ref state, store, rep, source, size),
+                6 => CompressBlockTagged<Hash6>(ref state, store, rep, source, size),
+                7 => CompressBlockTagged<Hash7>(ref state, store, rep, source, size),
+                _ => CompressBlockTagged<Hash4>(ref state, store, rep, source, size),
+            }
+            : (state.Parameters.MinMatch, filter) switch
         {
             (5, false) => CompressBlock<Hash5, NoMatchFilter>(ref state, store, rep, source, size),
             (6, false) => CompressBlock<Hash6, NoMatchFilter>(ref state, store, rep, source, size),

@@ -332,12 +332,18 @@ internal static unsafe partial class DoubleFastMatchFinder
     /// <summary>The block's sequences, with an extDict below the prefix, by minimum match length.</summary>
     /// <returns>The size of the literals after the last sequence.</returns>
     public static nuint CompressBlockExtDict(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size) =>
+        state.Tagged
+            ? CompressBlockExtDict<EntryTags>(ref state, store, rep, source, size)
+            : CompressBlockExtDict<NoEntryTags>(ref state, store, rep, source, size);
+
+    private static nuint CompressBlockExtDict<TTags>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size)
+        where TTags : IEntryTags =>
         state.Parameters.MinMatch switch
         {
-            5 => CompressBlockExtDict<Hash5>(ref state, store, rep, source, size),
-            6 => CompressBlockExtDict<Hash6>(ref state, store, rep, source, size),
-            7 => CompressBlockExtDict<Hash7>(ref state, store, rep, source, size),
-            _ => CompressBlockExtDict<Hash4>(ref state, store, rep, source, size),
+            5 => CompressBlockExtDict<Hash5, TTags>(ref state, store, rep, source, size),
+            6 => CompressBlockExtDict<Hash6, TTags>(ref state, store, rep, source, size),
+            7 => CompressBlockExtDict<Hash7, TTags>(ref state, store, rep, source, size),
+            _ => CompressBlockExtDict<Hash4, TTags>(ref state, store, rep, source, size),
         };
 
     /// <summary>
@@ -348,14 +354,16 @@ internal static unsafe partial class DoubleFastMatchFinder
     /// The search of a streamed frame, whose blocks see the window wrapped in the encoder's buffer: the
     /// candidates fall in either segment at random, so the segment of each is chosen without a branch
     /// (<see cref="MatchFinder.InSegment"/>), and only once the candidate is valid; the store's cursors
-    /// are locals, a repeat that follows a match is stored without literals to copy.
+    /// are locals, a repeat that follows a match is stored without literals to copy. An entry is taken as
+    /// its distance, with its tag when it has one (<see cref="EntryTags"/>).
     /// </remarks>
-    private static nuint CompressBlockExtDict<THash>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size)
+    private static nuint CompressBlockExtDict<THash, TTags>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size)
         where THash : IMatchHash
+        where TTags : IEntryTags
     {
         CompressionParameters parameters = state.Parameters;
         uint* hashLong = state.HashTable;
-        int hashLogLong = parameters.HashLog;
+        int shiftLong = 64 - parameters.HashLog;
         uint* hashSmall = state.ChainTable;
         int hashLogSmall = parameters.ChainLog;
         byte* istart = source;
@@ -390,15 +398,18 @@ internal static unsafe partial class DoubleFastMatchFinder
         {
             ulong bytes = Read64(ip);
             nuint hashSmallIndex = THash.Hash(bytes, hashLogSmall);
-            uint matchIndex = hashSmall[hashSmallIndex];
-
-            nuint hashLongIndex = Hash8.Hash(bytes, hashLogLong);
-            uint matchLongIndex = hashLong[hashLongIndex];
+            ulong product = bytes * Hash8.Multiplier;
+            nuint hashLongIndex = (nuint)(product >> shiftLong);
 
             uint current = (uint)(ip - @base);
+            uint entry = current + TTags.Short((uint)bytes);
+            uint entryLong = current + TTags.Long(product);
+            uint distance = entry - hashSmall[hashSmallIndex];
+            uint distanceLong = entryLong - hashLong[hashLongIndex];
             uint repIndex = current + 1 - offset1;
             nuint matchLength;
-            hashSmall[hashSmallIndex] = hashLong[hashLongIndex] = current;
+            hashSmall[hashSmallIndex] = entry;
+            hashLong[hashLongIndex] = entryLong;
 
             if ((IndexOverlapCheck(prefixStartIndex, repIndex) & (offset1 <= current + 1 - dictStartIndex))
                 && Read32(InSegment(@base, dictDelta, repIndex, prefixStartIndex)) == Read32(ip + 1))
@@ -409,13 +420,13 @@ internal static unsafe partial class DoubleFastMatchFinder
                 ip++;
                 SequenceStore.Store(ref lit, ref sequence, counts, (nuint)(ip - anchor), anchor, iend, RepeatCode1, matchLength);
             }
-            else if (matchLongIndex > dictStartIndex && Read64(InSegment(@base, dictDelta, matchLongIndex, prefixStartIndex)) == bytes)
+            else if (distanceLong < current - dictStartIndex && Read64(InSegment(@base, dictDelta, current - distanceLong, prefixStartIndex)) == bytes)
             {
+                uint matchLongIndex = current - distanceLong;
                 byte* matchLong = InSegment(@base, dictDelta, matchLongIndex, prefixStartIndex);
                 byte* matchEnd = matchLongIndex < prefixStartIndex ? dictEnd : iend;
                 byte* lowMatchPointer = matchLongIndex < prefixStartIndex ? dictStart : prefixStart;
                 matchLength = CountAcross(ip + 8, matchLong + 8, iend, matchEnd, prefixStart) + 8;
-                uint offset = current - matchLongIndex;
                 while (((ip > anchor) & (matchLong > lowMatchPointer)) && ip[-1] == matchLong[-1])
                 {
                     ip--;
@@ -424,25 +435,28 @@ internal static unsafe partial class DoubleFastMatchFinder
                 }
 
                 offset2 = offset1;
-                offset1 = offset;
-                SequenceStore.Store(ref lit, ref sequence, counts, (nuint)(ip - anchor), anchor, iend, OffsetToOffBase(offset), matchLength);
+                offset1 = distanceLong;
+                SequenceStore.Store(ref lit, ref sequence, counts, (nuint)(ip - anchor), anchor, iend, OffsetToOffBase(distanceLong), matchLength);
             }
-            else if (matchIndex > dictStartIndex && Read32(InSegment(@base, dictDelta, matchIndex, prefixStartIndex)) == (uint)bytes)
+            else if (distance < current - dictStartIndex && Read32(InSegment(@base, dictDelta, current - distance, prefixStartIndex)) == (uint)bytes)
             {
+                uint matchIndex = current - distance;
                 byte* match = InSegment(@base, dictDelta, matchIndex, prefixStartIndex);
                 ulong nextBytes = Read64(ip + 1);
-                nuint h3 = Hash8.Hash(nextBytes, hashLogLong);
-                uint matchIndex3 = hashLong[h3];
-                byte* match3 = InSegment(@base, dictDelta, matchIndex3, prefixStartIndex);
-                uint offset;
-                hashLong[h3] = current + 1;
-                if (matchIndex3 > dictStartIndex && Read64(match3) == nextBytes)
+                ulong product3 = nextBytes * Hash8.Multiplier;
+                nuint h3 = (nuint)(product3 >> shiftLong);
+                uint entry3 = current + 1 + TTags.Long(product3);
+                uint distance3 = entry3 - hashLong[h3];
+                hashLong[h3] = entry3;
+                if (distance3 < current + 1 - dictStartIndex && Read64(InSegment(@base, dictDelta, current + 1 - distance3, prefixStartIndex)) == nextBytes)
                 {
+                    uint matchIndex3 = current + 1 - distance3;
+                    byte* match3 = InSegment(@base, dictDelta, matchIndex3, prefixStartIndex);
                     byte* matchEnd = matchIndex3 < prefixStartIndex ? dictEnd : iend;
                     byte* lowMatchPointer = matchIndex3 < prefixStartIndex ? dictStart : prefixStart;
                     matchLength = CountAcross(ip + 9, match3 + 8, iend, matchEnd, prefixStart) + 8;
                     ip++;
-                    offset = current + 1 - matchIndex3;
+                    distance = distance3;
                     while (((ip > anchor) & (match3 > lowMatchPointer)) && ip[-1] == match3[-1])
                     {
                         ip--;
@@ -455,7 +469,6 @@ internal static unsafe partial class DoubleFastMatchFinder
                     byte* matchEnd = matchIndex < prefixStartIndex ? dictEnd : iend;
                     byte* lowMatchPointer = matchIndex < prefixStartIndex ? dictStart : prefixStart;
                     matchLength = CountAcross(ip + 4, match + 4, iend, matchEnd, prefixStart) + 4;
-                    offset = current - matchIndex;
                     while (((ip > anchor) & (match > lowMatchPointer)) && ip[-1] == match[-1])
                     {
                         ip--;
@@ -465,8 +478,8 @@ internal static unsafe partial class DoubleFastMatchFinder
                 }
 
                 offset2 = offset1;
-                offset1 = offset;
-                SequenceStore.Store(ref lit, ref sequence, counts, (nuint)(ip - anchor), anchor, iend, OffsetToOffBase(offset), matchLength);
+                offset1 = distance;
+                SequenceStore.Store(ref lit, ref sequence, counts, (nuint)(ip - anchor), anchor, iend, OffsetToOffBase(distance), matchLength);
             }
             else
             {
@@ -481,10 +494,11 @@ internal static unsafe partial class DoubleFastMatchFinder
             {
                 // Complementary insertion, after the limit test: the positions could pass the end - 8.
                 uint indexToInsert = current + 2;
-                hashLong[Hash8.Hash(Read64(@base + indexToInsert), hashLogLong)] = indexToInsert;
-                hashLong[Hash8.Hash(Read64(ip - 2), hashLogLong)] = (uint)(ip - 2 - @base);
-                hashSmall[THash.Hash(Read64(@base + indexToInsert), hashLogSmall)] = indexToInsert;
-                hashSmall[THash.Hash(Read64(ip - 1), hashLogSmall)] = (uint)(ip - 1 - @base);
+                ulong insertBytes = Read64(@base + indexToInsert);
+                InsertLong<TTags>(hashLong, shiftLong, insertBytes, indexToInsert);
+                InsertLong<TTags>(hashLong, shiftLong, Read64(ip - 2), (uint)(ip - 2 - @base));
+                InsertShort<THash, TTags>(hashSmall, hashLogSmall, insertBytes, indexToInsert);
+                InsertShort<THash, TTags>(hashSmall, hashLogSmall, Read64(ip - 1), (uint)(ip - 1 - @base));
 
                 // The second repeat offset, at once.
                 while (ip <= ilimit)
@@ -500,8 +514,8 @@ internal static unsafe partial class DoubleFastMatchFinder
                         (offset1, offset2) = (offset2, offset1);
                         SequenceStore.StoreOnly(ref sequence, counts, 0, RepeatCode1, repLength2);
                         ulong repBytes = Read64(ip);
-                        hashSmall[THash.Hash(repBytes, hashLogSmall)] = current2;
-                        hashLong[Hash8.Hash(repBytes, hashLogLong)] = current2;
+                        InsertShort<THash, TTags>(hashSmall, hashLogSmall, repBytes, current2);
+                        InsertLong<TTags>(hashLong, shiftLong, repBytes, current2);
                         ip += repLength2;
                         anchor = ip;
                         continue;

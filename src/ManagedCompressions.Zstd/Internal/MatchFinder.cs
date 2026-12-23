@@ -103,6 +103,9 @@ internal unsafe struct MatchState
     /// <summary>The last position the linked chains link, whose eight bytes end the block (<see cref="LinkedChainSearch{THash}"/>).</summary>
     public uint LinkLimit;
 
+    /// <summary>Whether the double-fast strategy's entries carry a tag of the bytes they were stored for (<see cref="EntryTags"/>).</summary>
+    public bool Tagged;
+
     /// <summary>The position of the last search in the linked chains: libzstd's <c>nextToUpdate</c>, theirs being ahead.</summary>
     public uint Searched;
 

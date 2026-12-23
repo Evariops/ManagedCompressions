@@ -40,6 +40,11 @@ public sealed unsafe partial class ZstdCompressor
         }
 
         uint correction = OverflowCorrection.Correction(current, cycleLog, maxDistance);
+        if (window.Tagged)
+        {
+            ReduceTaggedEntries(current, correction);
+        }
+
         window.Base += correction;
         window.DictionaryBase += correction;
         window.LowLimit = OverflowCorrection.Limit(window.LowLimit, correction);
@@ -47,8 +52,12 @@ public sealed unsafe partial class ZstdCompressor
         window.End = window.End < correction ? 0 : window.End - correction;
         _overflowCorrections++;
 
-        OverflowCorrection.Reduce(window.HashTable, 1 << parameters.HashLog, correction, preserveMark: false);
-        if (parameters.Strategy != Strategy.Fast && !parameters.UsesRowMatchFinder)
+        if (!window.Tagged)
+        {
+            OverflowCorrection.Reduce(window.HashTable, 1 << parameters.HashLog, correction, preserveMark: false);
+        }
+
+        if (parameters.Strategy != Strategy.Fast && !parameters.UsesRowMatchFinder && !window.Tagged)
         {
             OverflowCorrection.Reduce(window.ChainTable, 1 << parameters.ChainLog, correction, parameters.Strategy == Strategy.BinaryTreeLazy2);
         }

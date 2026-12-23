@@ -143,7 +143,7 @@ public sealed unsafe partial class ZstdCompressor
         {
             uint dictionaryEnd = dictionary.State->End;
             bool hasContent = dictionary.ContentLength != 0;
-            BeginFrame(tables, source, sourceSize, longDistance, hasContent ? dictionaryEnd : WindowStartIndex, stream: stream);
+            BeginFrame(tables, source, sourceSize, longDistance, hasContent ? dictionaryEnd : WindowStartIndex, stream: stream, plainEntries: true);
             if (hasContent)
             {
                 _matchState.LoadedDictEnd = _matchState.DictLimit;
@@ -152,7 +152,7 @@ public sealed unsafe partial class ZstdCompressor
         }
         else if (usePreparedTables)
         {
-            BeginFrame(tables, source, sourceSize, longDistance, stream: stream);
+            BeginFrame(tables, source, sourceSize, longDistance, stream: stream, plainEntries: true);
             CopyDictionaryTables(dictionary);
 
             // The dictionary's window, then the source past its end: not contiguous.
@@ -179,7 +179,7 @@ public sealed unsafe partial class ZstdCompressor
         }
         else
         {
-            BeginFrame(frame, source, sourceSize, longDistance, loadedIndices: dictionary.FullContentLength, stream: stream);
+            BeginFrame(frame, source, sourceSize, longDistance, loadedIndices: dictionary.FullContentLength, stream: stream, plainEntries: true);
             if (longDistance && dictionary.IsRawContent)
             {
                 _longDistanceMatcher!.LoadDictionary(dictionary.FullContent, dictionary.FullContentLength, source);
