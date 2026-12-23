@@ -51,6 +51,8 @@ CRC32, SHA-256), and `Lzma2`, an `LzmaOptions` that replaces the preset: the dic
 sizes in its header, as `lzma_stream_buffer_encode` writes it. Compressing takes at most the memory
 liblzma's encoder takes, about 94 MiB at presets 5 and 6 and 674 MiB at preset 9, of which the window
 and the trees (76 and 608 MiB) grow with the input: a small one takes the hash tables, 16 and 64 MiB.
+Presets 1 to 3, whose searches keep more of their hash chains at hand, take up to twice liblzma's past
+256 KiB of input: 17, 33 and 64 MiB.
 `XzStream` and `LzmaStream` keep the codecs they create for the next streams, up to preset 6.
 
 ### On several threads

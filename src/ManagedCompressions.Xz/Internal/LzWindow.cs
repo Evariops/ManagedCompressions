@@ -1,6 +1,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Internal;
 
@@ -19,7 +20,7 @@ internal struct LzmaMatch
 /// the last dictionary's worth of them. The matches it finds are liblzma's, as are the positions where
 /// it finds none, whatever the input's pieces.
 /// </summary>
-internal sealed unsafe class LzWindow
+internal sealed unsafe partial class LzWindow
 {
     /// <summary>What the actions of <c>lzma_code</c> mean to the window: <c>LZMA_RUN</c>, <c>LZMA_SYNC_FLUSH</c>, <c>LZMA_FULL_FLUSH</c>, <c>LZMA_FINISH</c>.</summary>
     public const int ActionRun = 0;
@@ -165,11 +166,13 @@ internal sealed unsafe class LzWindow
         if (_hash.Length < HashCount)
         {
             _hash = GC.AllocateArray<uint>((int)HashCount, pinned: true);
+            _heads.AsSpan().Clear();
             next = CyclicSize;
         }
         else if (next > uint.MaxValue / 2)
         {
             _hash.AsSpan(0, (int)HashCount).Clear();
+            _heads.AsSpan().Clear();
             next = CyclicSize;
         }
 
@@ -181,17 +184,18 @@ internal sealed unsafe class LzWindow
         WritePos = 0;
         Pending = 0;
         _filled = 0;
+        _fourLanes = false;
         CyclicPos = 0;
         Action = ActionRun;
     }
 
     /// <summary>The memory the buffers hold.</summary>
-    public long RetainedBytes => _buffer.Length + (4L * _hash.Length) + (4L * _son.Length);
+    public long RetainedBytes => _buffer.Length + (4L * _hash.Length) + (4L * _son.Length) + (4L * _heads.Length);
 
     /// <summary>
     /// Between streams, lets go of the window and the trees when they hold more than
-    /// <paramref name="limit"/>: they grow again with the next input. The hash tables, whose size the
-    /// options fix and which a new encoder would clear, are kept.
+    /// <paramref name="limit"/>, and of the four lanes' heads likewise: the next input that needs them has them
+    /// again. The hash tables, whose size the options fix and which a new encoder would clear, are kept.
     /// </summary>
     public void Trim(long limit)
     {
@@ -199,6 +203,11 @@ internal sealed unsafe class LzWindow
         {
             _buffer = [];
             _son = [];
+        }
+
+        if (4L * _heads.Length > limit)
+        {
+            _heads = [];
         }
     }
 
@@ -257,6 +266,11 @@ internal sealed unsafe class LzWindow
         }
 
         int copy = (int)Math.Min((uint)(input.Length - inPos), Size - WritePos);
+        if (!_fourLanes && _kind == LzmaMatchFinder.Hc4 && HashMask < FourLanesHashes && _filled + (uint)copy >= FourLanesFrom && Pending == 0)
+        {
+            TakeFourLanes();
+        }
+
         Grow((uint)copy);
         input.Slice(inPos, copy).CopyTo(_buffer.AsSpan((int)WritePos));
         inPos += copy;
@@ -301,7 +315,7 @@ internal sealed unsafe class LzWindow
         count = _kind switch
         {
             LzmaMatchFinder.Hc3 => Hc3Find(matches),
-            LzmaMatchFinder.Hc4 => Hc4Find(matches),
+            LzmaMatchFinder.Hc4 => _fourLanes ? Hc4Find<FourLanes>(matches) : Hc4Find<OneLane>(matches),
             LzmaMatchFinder.Bt2 => Bt2Find(matches),
             LzmaMatchFinder.Bt3 => Bt3Find(matches),
             _ => Bt4Find(matches),
@@ -343,7 +357,15 @@ internal sealed unsafe class LzWindow
                 Hc3Skip(amount);
                 break;
             case LzmaMatchFinder.Hc4:
-                Hc4Skip(amount);
+                if (_fourLanes)
+                {
+                    Hc4Skip<FourLanes>(amount);
+                }
+                else
+                {
+                    Hc4Skip<OneLane>(amount);
+                }
+
                 break;
             case LzmaMatchFinder.Bt2:
                 BtSkip(amount, 2);
@@ -393,6 +415,11 @@ internal sealed unsafe class LzWindow
         for (int i = 0; i < Math.Min(SonsCount, _son.Length); i++)
         {
             _son[i] = _son[i] <= subvalue ? 0 : _son[i] - subvalue;
+        }
+
+        foreach (ref uint head in _heads.AsSpan())
+        {
+            head = head <= subvalue ? 0 : head - subvalue;
         }
 
         Offset -= subvalue;
@@ -462,6 +489,8 @@ internal sealed unsafe class LzWindow
             uint curMatch = hash[Fix3HashSize + hashValue];
             hash[hash2] = pos;
             hash[Fix3HashSize + hashValue] = pos;
+            Bounds.Index((nint)CyclicPos, _son.Length);
+            son[CyclicPos] = curMatch;
             uint lenBest = 2;
             uint count = 0;
             if (delta2 < CyclicSize && *(cur - delta2) == *cur)
@@ -472,8 +501,6 @@ internal sealed unsafe class LzWindow
                 count = 1;
                 if (lenBest == lenLimit)
                 {
-                    Bounds.Index((nint)CyclicPos, _son.Length);
-                    son[CyclicPos] = curMatch;
                     MovePos();
                     return 1;
                 }
@@ -516,7 +543,8 @@ internal sealed unsafe class LzWindow
         }
     }
 
-    private uint Hc4Find(Span<LzmaMatch> matches)
+    private uint Hc4Find<TLanes>(Span<LzmaMatch> matches)
+        where TLanes : struct, IChainLanes
     {
         if (!Header(false, 4, out uint lenLimit))
         {
@@ -525,20 +553,20 @@ internal sealed unsafe class LzWindow
 
         fixed (byte* buffer = _buffer)
         fixed (uint* hash = _hash)
+        fixed (uint* heads = _heads)
         fixed (uint* son = _son)
         fixed (LzmaMatch* m = matches)
         {
             byte* cur = buffer + ReadPos;
             uint pos = ReadPos + Offset;
             Hash4(cur, out uint hash2, out uint hash3, out uint hashValue);
-            HashedAt(hash2, Fix3HashSize + hash3, Fix4HashSize + hashValue);
+            HashedAt(hash2, Fix3HashSize + hash3);
             uint delta2 = pos - hash[hash2];
             uint delta3 = pos - hash[Fix3HashSize + hash3];
-            uint curMatch = hash[Fix4HashSize + hashValue];
             hash[hash2] = pos;
             hash[Fix3HashSize + hash3] = pos;
-            hash[Fix4HashSize + hashValue] = pos;
-            PrefetchNext(cur, pos, hash, son, tree: false);
+            Vector128<uint> last = Chain<TLanes>(hashValue, pos, hash, heads, son);
+            PrefetchChains<TLanes>(cur, pos, hash, heads, son, searched: true);
             uint lenBest = 1;
             uint count = 0;
             if (delta2 < CyclicSize && *(cur - delta2) == *cur)
@@ -562,8 +590,6 @@ internal sealed unsafe class LzWindow
                 m[count - 1].Len = lenBest;
                 if (lenBest == lenLimit)
                 {
-                    Bounds.Index((nint)CyclicPos, _son.Length);
-                    son[CyclicPos] = curMatch;
                     MovePos();
                     return count;
                 }
@@ -574,16 +600,18 @@ internal sealed unsafe class LzWindow
                 lenBest = 3;
             }
 
-            count = (uint)(HcFind(lenLimit, pos, cur, curMatch, son, m + count, lenBest) - m);
+            count = (uint)(Hc4Find<TLanes>(lenLimit, pos, cur, last, son, m + count, lenBest) - m);
             MovePos();
             return count;
         }
     }
 
-    private void Hc4Skip(uint amount)
+    private void Hc4Skip<TLanes>(uint amount)
+        where TLanes : struct, IChainLanes
     {
         fixed (byte* buffer = _buffer)
         fixed (uint* hash = _hash)
+        fixed (uint* heads = _heads)
         fixed (uint* son = _son)
         {
             do
@@ -597,14 +625,11 @@ internal sealed unsafe class LzWindow
                 byte* cur = buffer + ReadPos;
                 uint pos = ReadPos + Offset;
                 Hash4(cur, out uint hash2, out uint hash3, out uint hashValue);
-                HashedAt(hash2, Fix3HashSize + hash3, Fix4HashSize + hashValue);
-                uint curMatch = hash[Fix4HashSize + hashValue];
+                HashedAt(hash2, Fix3HashSize + hash3);
                 hash[hash2] = pos;
                 hash[Fix3HashSize + hash3] = pos;
-                hash[Fix4HashSize + hashValue] = pos;
-                PrefetchNext(cur, pos, hash, son, tree: false);
-                Bounds.Index((nint)CyclicPos, _son.Length);
-                son[CyclicPos] = curMatch;
+                Chain<TLanes>(hashValue, pos, hash, heads, son);
+                PrefetchChains<TLanes>(cur, pos, hash, heads, son, searched: amount == 1);
                 MovePos();
             }
             while (--amount != 0);
@@ -662,14 +687,12 @@ internal sealed unsafe class LzWindow
         }
     }
 
-    /// <summary>The hash chain's matches: <c>hc_find_func</c>.</summary>
+    /// <summary>The hash chain's matches: <c>hc_find_func</c>, the position linked already.</summary>
     private LzmaMatch* HcFind(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son, LzmaMatch* matches, uint lenBest)
     {
         uint depth = Depth;
         uint cyclicPos = CyclicPos;
         uint cyclicSize = CyclicSize;
-        Bounds.Index((nint)cyclicPos, _son.Length);
-        son[cyclicPos] = curMatch;
         while (true)
         {
             uint delta = pos - curMatch;

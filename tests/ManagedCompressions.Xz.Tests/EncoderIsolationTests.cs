@@ -130,9 +130,14 @@ public sealed class EncoderIsolationTests
             foreach (int shape in (int[])[2, 3, 5])
             {
                 byte[] data = Shapes.Make(random, 600_000, shape);
-                byte[] fresh = Streamed(Create(kind, set), kind, data, 250_000, null);
-                byte[] moved = Streamed(Create(kind, set), kind, data, 250_000, encoder => Window(encoder, kind).MoveTo(uint.MaxValue - 100_000));
-                AssertSame(fresh, moved, $"{kind}, options {set}, shape {shape}, renormalized in the middle");
+
+                // Preset 1's chains take four lanes in the second call, or in the first.
+                foreach (int split in (int[])[250_000, 400_000])
+                {
+                    byte[] fresh = Streamed(Create(kind, set), kind, data, split, null);
+                    byte[] moved = Streamed(Create(kind, set), kind, data, split, encoder => Window(encoder, kind).MoveTo(uint.MaxValue - 100_000));
+                    AssertSame(fresh, moved, $"{kind}, options {set}, shape {shape}, renormalized after {split} bytes");
+                }
             }
         }
     }
@@ -501,7 +506,7 @@ public sealed class EncoderIsolationTests
             Assert.True(position >= current, $"the numbering only moves up: {current} to {position}");
             uint delta = position - current;
             window.Offset += delta;
-            foreach (string name in (string[])["_hash", "_son"])
+            foreach (string name in (string[])["_hash", "_heads", "_son"])
             {
                 uint[] table = (uint[])(typeof(Xz.Internal.LzWindow).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)
                     ?? throw new InvalidOperationException($"{name} is gone: update the test")).GetValue(window)!;
