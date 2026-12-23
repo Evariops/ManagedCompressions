@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using Xunit;
 
 namespace ManagedCompressions.Lz4.Tests;
@@ -12,19 +13,39 @@ namespace ManagedCompressions.Lz4.Tests;
 /// updates. On contents of noise, some 4 GiB of memory: run only when
 /// <c>MANAGEDCOMPRESSIONS_LARGE_TESTS=1</c>.
 /// </summary>
+/// <remarks>Alone in the process: beside the other tests, an array this large could not always be had.</remarks>
+[Collection(nameof(AloneCollection))]
 public sealed class LargeSourceTests
 {
     /// <summary>
-    /// An array nothing has written to, read as zeros without its memory being resident: into a destination
-    /// that holds the whole output, and into one that holds a piece's at a time.
+    /// As many bytes as the largest array has, which nothing has written to, read as zeros without their
+    /// memory being resident: into a destination that holds the whole output, and into one that holds a
+    /// piece's at a time.
     /// </summary>
+    /// <remarks>
+    /// Out of the GC's heap: a collection that verifies the heap makes the whole of an array resident. So
+    /// does one that another test causes for the output the encoder keeps waiting, 1984 MiB in the smaller
+    /// destination. The CI's run that verifies the heap took up to 7 GiB for both, in each of two processes.
+    /// </remarks>
     [Theory]
     [InlineData(1, 64 << 20)]
     [InlineData(1, 100_000)]
     [InlineData(3, 64 << 20)]
-    public void An_encoder_takes_the_largest_array_into_a_destination_below_its_bound(int level, int room)
+    public unsafe void An_encoder_takes_the_largest_array_into_a_destination_below_its_bound(int level, int room)
     {
-        byte[] source = new byte[Array.MaxLength];
+        void* zeros = NativeMemory.AllocZeroed((nuint)Array.MaxLength);
+        try
+        {
+            Take(new ReadOnlySpan<byte>(zeros, Array.MaxLength), level, room);
+        }
+        finally
+        {
+            NativeMemory.Free(zeros);
+        }
+    }
+
+    private static void Take(ReadOnlySpan<byte> source, int level, int room)
+    {
         var options = new Lz4FrameCompressionOptions { Level = level, BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true, WriteContentSize = true };
         var encoder = new Lz4FrameEncoder(options);
         Assert.True(encoder.GetMaxCompressedLength(source.Length) > Array.MaxLength);
@@ -35,7 +56,7 @@ public sealed class LargeSourceTests
         System.Buffers.OperationStatus status;
         do
         {
-            status = encoder.Compress(source.AsSpan(read), destination, out int consumed, out int written, isFinalBlock: true);
+            status = encoder.Compress(source[read..], destination, out int consumed, out int written, isFinalBlock: true);
             read += consumed;
             frame.Write(destination, 0, written);
         }
