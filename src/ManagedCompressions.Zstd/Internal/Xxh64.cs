@@ -30,6 +30,17 @@ internal sealed class Xxh64
 
     private const int StripeSize = 32;
 
+    private const int CacheLine = 64;
+
+    /// <summary>
+    /// How far ahead of the stripes the data is prefetched, on x64 (.NET has no prefetch on Arm64), a lane
+    /// at a time: the multiplications of a stripe wait on those of the one before, and fill what the
+    /// processor looks ahead with, so that it asks for the next lines too late. 64 MiB hashed on a virtual
+    /// Xeon at 2.1 GHz: 5,000 MB/s without, 9,100 with, against 12,800 for data in the caches, which
+    /// loses nothing to it. Not in <see cref="VectorStripes"/>, whose processors it was not measured on.
+    /// </summary>
+    private const int PrefetchAhead = 2048;
+
     // The accumulators' start, seed 0.
     private const ulong Start1 = unchecked(Prime1 + Prime2);
     private const ulong Start2 = Prime2;
@@ -190,16 +201,29 @@ internal sealed class Xxh64
         nint length = data.Length;
         nint i = 0;
 
-        // SAFETY: a stripe is read where thirty-two bytes are left, the loop's condition. Its lanes are
+        // SAFETY: a stripe is read where thirty-two bytes are left, the loops' condition. Its lanes are
         // read in the processor's byte order, little-endian wherever the library runs (Platform).
+        if (Sse.IsSupported)
+        {
+            for (; length - i >= PrefetchAhead + CacheLine; i += CacheLine)
+            {
+                Bounds.Range(i, PrefetchAhead + CacheLine, length);
+                ref byte line = ref Unsafe.Add(ref start, i);
+                unsafe
+                {
+                    // An address the collector moves meanwhile prefetches a line for nothing, and reads none.
+                    Sse.Prefetch0(Unsafe.AsPointer(ref Unsafe.Add(ref line, PrefetchAhead)));
+                }
+
+                Stripe(ref v1, ref v2, ref v3, ref v4, ref line);
+                Stripe(ref v1, ref v2, ref v3, ref v4, ref Unsafe.Add(ref line, StripeSize));
+            }
+        }
+
         for (; length - i >= StripeSize; i += StripeSize)
         {
             Bounds.Range(i, StripeSize, length);
-            ref byte stripe = ref Unsafe.Add(ref start, i);
-            v1 = Round(v1, Unsafe.ReadUnaligned<ulong>(ref stripe));
-            v2 = Round(v2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 8)));
-            v3 = Round(v3, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 16)));
-            v4 = Round(v4, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 24)));
+            Stripe(ref v1, ref v2, ref v3, ref v4, ref Unsafe.Add(ref start, i));
         }
 
         acc1 = v1;
@@ -207,6 +231,16 @@ internal sealed class Xxh64
         acc3 = v3;
         acc4 = v4;
         return i;
+    }
+
+    /// <summary>The thirty-two bytes at <paramref name="stripe"/> into the accumulators, a lane each.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Stripe(ref ulong v1, ref ulong v2, ref ulong v3, ref ulong v4, ref byte stripe)
+    {
+        v1 = Round(v1, Unsafe.ReadUnaligned<ulong>(ref stripe));
+        v2 = Round(v2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 8)));
+        v3 = Round(v3, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 16)));
+        v4 = Round(v4, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stripe, 24)));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

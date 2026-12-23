@@ -13,7 +13,9 @@ public sealed class Xxh64Tests
     public void OneCallHashesAsSystemIOHashing()
     {
         Random random = new(64);
-        byte[] data = new byte[1100];
+
+        // Past the 2 KiB from which the lines ahead are prefetched, in a loop of its own.
+        byte[] data = new byte[2300];
         random.NextBytes(data);
         for (int length = 0; length <= data.Length; length++)
         {
@@ -28,7 +30,9 @@ public sealed class Xxh64Tests
     {
         Assert.SkipWhen(vector && !Avx512DQ.VL.IsSupported, "the stripes in one vector need AVX-512 DQ and VL");
         Random random = new(67);
-        byte[] data = new byte[1100];
+
+        // Past the 2 KiB from which the lines ahead are prefetched, in a loop of its own.
+        byte[] data = new byte[2300];
         random.NextBytes(data);
         for (int length = 0; length <= data.Length; length++)
         {
