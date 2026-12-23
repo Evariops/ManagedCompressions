@@ -9,15 +9,17 @@ internal static class PoolLimits
 {
     /// <summary>
     /// The most a codec may hold to be kept: an encoder at the default quality, 4, and window, 22, holds
-    /// some 10 MiB after 64 KiB of content, 14 MiB after 1 MiB, and 25 MiB after 4 MiB, the ring buffer
-    /// then full; a decoder, its tables alone, its buffers gone back to the shared array pool.
+    /// some 10 MiB after 64 KiB of content, 17 MiB after 1 MiB, 25 MiB after 4 MiB, the ring buffer then
+    /// full, and up to 45 MiB after more, 43 MiB on silesia.tar's files: its commands take the rest, more
+    /// or fewer with the content. A decoder holds its tables alone, its buffers gone back to the shared
+    /// array pool.
     /// </summary>
-    public const long MaxRetainedBytes = 24L << 20;
+    public const long MaxRetainedBytes = 48L << 20;
 
     /// <summary>
-    /// What an encoder may hold and keep its tables and buffers: one that holds more, after a few
-    /// megabytes of content at the default quality or from the start at quality 9 (32 MiB), lets go of
-    /// all of them, and its next stream builds them again.
+    /// What an encoder may hold and keep its tables and buffers: one that holds more, at quality 9 after
+    /// some 4 MiB of content for one, lets go of all of them, and its next stream builds them again, with a
+    /// full collection or two on the way.
     /// </summary>
-    public const long GrownLimit = 24L << 20;
+    public const long GrownLimit = 48L << 20;
 }
