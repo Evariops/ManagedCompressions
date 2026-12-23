@@ -8,7 +8,7 @@ using Xunit;
 namespace ManagedCompressions.Xz.Tests;
 
 /// <summary>
-/// <c>tests/ManagedCompressions.Xz.Tests/testdata/</c>: xz-utils' test files at v5.8.4 (tests/files, with its README), which the
+/// <c>tests/ManagedCompressions.Xz.Tests/testdata/</c>: xz-utils' test files at v5.8.5 (tests/files, with its README), which the
 /// repository does not keep and <c>tools/native-ref/xz-testdata.sh</c> writes.
 /// </summary>
 /// <remarks>

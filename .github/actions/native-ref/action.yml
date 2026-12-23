@@ -38,6 +38,16 @@ runs:
           tests/ManagedCompressions.Xz.Tests/testdata
         key: native-ref-${{ steps.image.outputs.name }}-${{ runner.arch }}-${{ hashFiles('tools/native-ref/*.sh', 'tools/native-ref/*.c', 'tools/native-ref/*.h') }}
 
+    # The scripts build with cc, and CMake on Windows would take Visual Studio, which leaves its output
+    # elsewhere than they look: MinGW's gcc and Ninja there. The bytes the tests compare depend on
+    # neither: lz4, liblzma and libzstd compute in integers.
+    - name: Name the compiler on Windows
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        echo "CC=gcc" >> "$GITHUB_ENV"
+        echo "CMAKE_GENERATOR=Ninja" >> "$GITHUB_ENV"
+
     # zstd's golden files and a decodecorpus corpus, written from zstd 1.6.0's release, checked
     # against its SHA-256. With CI=true, a test that misses them fails.
     - name: Write the Zstandard test data
@@ -52,7 +62,7 @@ runs:
       shell: bash
       run: bash tools/native-ref/brotli-testdata.sh
 
-    # xz-utils' test files: tests/files at the v5.8.4 tag, checked against its SHA-256. With CI=true,
+    # xz-utils' test files: tests/files at the v5.8.5 tag, checked against its SHA-256. With CI=true,
     # a test that misses them fails.
     - name: Write the XZ test data
       if: steps.restore.outputs.cache-hit != 'true'
@@ -60,9 +70,10 @@ runs:
       run: bash tools/native-ref/xz-testdata.sh
 
     # brotli 1.1.1 built as .NET builds the brotli it ships, with the whole of its API: the oracle of
-    # the Brotli tests, which need its error codes, and which .NET's library lacks on Linux.
+    # the Brotli tests, which need its error codes, and which .NET's library lacks on Linux. Not on
+    # Windows, where .NET's library has the whole API, and is the build whose logarithms count.
     - name: Build brotli
-      if: steps.restore.outputs.cache-hit != 'true'
+      if: steps.restore.outputs.cache-hit != 'true' && runner.os != 'Windows'
       shell: bash
       run: bash tools/native-ref/build-brotli.sh
 
@@ -72,7 +83,7 @@ runs:
       shell: bash
       run: bash tools/native-ref/build-lz4.sh
 
-    # liblzma 5.8.4 built by xz-utils' CMake build, with its whole API: the oracle of the XZ tests.
+    # liblzma 5.8.5 built by xz-utils' CMake build, with its whole API: the oracle of the XZ tests.
     - name: Build liblzma
       if: steps.restore.outputs.cache-hit != 'true'
       shell: bash

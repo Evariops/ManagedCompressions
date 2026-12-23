@@ -372,7 +372,7 @@ internal static unsafe class Candidates
 
 
     /// <summary>
-    /// liblzma 5.8.4 built from xz-utils' sources (<see cref="XzNative"/>), through the buffer calls
+    /// liblzma 5.8.5 built from xz-utils' sources (<see cref="XzNative"/>), through the buffer calls
     /// applications make, <c>lzma_easy_buffer_encode</c> at the preset with a CRC64 check and
     /// <c>lzma_stream_buffer_decode</c>, each building and freeing its coder; against an
     /// <see cref="XzCompressor"/> and an <see cref="XzDecompressor"/> kept from record to record.

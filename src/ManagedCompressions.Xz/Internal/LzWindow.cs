@@ -14,7 +14,7 @@ internal struct LzmaMatch
 }
 
 /// <summary>
-/// liblzma 5.8.4's LZ encoder window and match finders (<c>lz_encoder.c</c>, <c>lz_encoder_mf.c</c>):
+/// liblzma 5.8.5's LZ encoder window and match finders (<c>lz_encoder.c</c>, <c>lz_encoder_mf.c</c>):
 /// the buffer the input fills, the positions read and read ahead, and hash chains or binary trees over
 /// the last dictionary's worth of them. The matches it finds are liblzma's, as are the positions where
 /// it finds none, whatever the input's pieces.

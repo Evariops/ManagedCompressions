@@ -26,5 +26,7 @@ The decoders are built to read untrusted data. Any of these is a bug, and is tre
 
 ## Upstream fixes
 
-Fixes in libzstd, brotli, lz4 and liblzma are tracked with `tools/upstream-watch.sh`, which lists
-the commits of an upstream release that touch the code these libraries port.
+These libraries reproduce libzstd, brotli, lz4 and liblzma, so a bug fixed there may be a bug here. A
+workflow looks for their new releases every day (`tools/upstream-check.sh`) and opens an issue for each,
+with the commits that touch the code these libraries port, the ones that speak of a security concern
+first (`tools/upstream-watch.sh`).

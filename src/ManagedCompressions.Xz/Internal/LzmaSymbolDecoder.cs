@@ -51,7 +51,7 @@ internal enum LzmaFlags
 }
 
 /// <summary>
-/// LZMA's decoder, as liblzma 5.8.4 decodes the LZMA chunks of LZMA2 (<c>lzma_decoder.c</c>,
+/// LZMA's decoder, as liblzma 5.8.5 decodes the LZMA chunks of LZMA2 (<c>lzma_decoder.c</c>,
 /// <c>range_decoder.h</c>): the range decoder, the probabilities, the state machine and the four
 /// repeated distances, which last from one chunk to the next until a chunk resets them.
 /// </summary>

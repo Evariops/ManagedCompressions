@@ -91,6 +91,13 @@ public sealed class ZlibCompressionStream : Stream
     private int _operation;
 
     /// <summary>
+    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
+    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
+    /// end one that lacks some of its bytes.
+    /// </summary>
+    private bool _outputLost;
+
+    /// <summary>
     /// Compresses into <paramref name="stream"/> at the default level, or decompresses from it.
     /// </summary>
     /// <param name="stream">Where the compressed data goes, or comes from.</param>
@@ -421,7 +428,10 @@ public sealed class ZlibCompressionStream : Stream
                 buffer = buffer[consumed..];
                 if (written > 0)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     stream.Write(_buffer, 0, written);
+                    _outputLost = lost;
                 }
             }
         }
@@ -454,7 +464,10 @@ public sealed class ZlibCompressionStream : Stream
                 buffer = buffer[consumed..];
                 if (written > 0)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    _outputLost = lost;
                     ThrowIfDisposed();
                 }
             }
@@ -487,7 +500,10 @@ public sealed class ZlibCompressionStream : Stream
                 status = encoder.Flush(buffer.AsSpan(0, BufferSize), out int written);
                 if (written > 0)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     stream.Write(buffer, 0, written);
+                    _outputLost = lost;
                 }
             }
             while (status == OperationStatus.DestinationTooSmall);
@@ -519,7 +535,10 @@ public sealed class ZlibCompressionStream : Stream
                 status = _encoder.Flush(_buffer.AsSpan(0, BufferSize), out int written);
                 if (written > 0)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    _outputLost = lost;
                     ThrowIfDisposed();
                 }
             }
@@ -539,7 +558,9 @@ public sealed class ZlibCompressionStream : Stream
     /// operation its buffer and its codec, which the garbage collector then takes, rather than return
     /// them to their pools, where the underlying stream could still be filling or sending the buffer, and
     /// another stream would take the codec the operation still uses; nor does it end the stream, whose
-    /// bytes would go through the same buffer.
+    /// bytes would go through the same buffer. Nor does it end the stream once the underlying one threw
+    /// from a write, cancelled or failed: that write's bytes are lost, and the stream is left cut short,
+    /// which readers refuse, rather than whole without them.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
@@ -547,7 +568,7 @@ public sealed class ZlibCompressionStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && !_outputLost && _stream is { } stream && _encoder is not null)
             {
                 // The stream's end: its last block and its trailer.
                 _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
@@ -563,7 +584,7 @@ public sealed class ZlibCompressionStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = !_outputLost;
         }
         finally
         {
@@ -593,7 +614,7 @@ public sealed class ZlibCompressionStream : Stream
         bool ended = false;
         try
         {
-            if (holds && _stream is { } stream && _encoder is not null)
+            if (holds && !_outputLost && _stream is { } stream && _encoder is not null)
             {
                 _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
                 OperationStatus status;
@@ -608,7 +629,7 @@ public sealed class ZlibCompressionStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = true;
+            ended = !_outputLost;
         }
         finally
         {

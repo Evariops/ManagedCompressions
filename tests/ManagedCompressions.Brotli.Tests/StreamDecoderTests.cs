@@ -343,4 +343,48 @@ public sealed class StreamDecoderTests
         Assert.True(data.AsSpan().SequenceEqual(content));
         Assert.True(decoder.CopiedInput <= (2L * stream.Length) + (1 << 17), $"{decoder.CopiedInput} bytes copied for a stream of {stream.Length}");
     }
+
+    /// <summary>
+    /// The whole stream and room for its content in one call: the decoder keeps a few pieces of the source,
+    /// where it used to copy all of it, 128 MiB for a stream of 64.
+    /// </summary>
+    [Theory]
+    [InlineData("incompressible")]
+    [InlineData("text")]
+    public void A_call_keeps_a_few_pieces_of_its_source_whatever_its_length(string kind)
+    {
+        byte[] data = DataKinds.Generate(kind, 16 << 20);
+        byte[] stream = NativeBrotli.Compress(data, 1, 16);
+        var decoder = new BrotliStreamDecoder();
+        byte[] content = new byte[data.Length];
+        Assert.Equal(OperationStatus.Done, decoder.Decompress(stream, content, out int consumed, out int written));
+        Assert.Equal(stream.Length, consumed);
+        Assert.Equal(data.Length, written);
+        Assert.True(data.AsSpan().SequenceEqual(content));
+        Assert.True(decoder.RetainedBytes < 1 << 20, $"{decoder.RetainedBytes} bytes held for a window of 64 KiB");
+    }
+
+    /// <summary>
+    /// A stream declares its window in its first byte: a few bytes that declare the largest made the
+    /// decoder rent 32 MiB. Its history grows with the content.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 200)]
+    [InlineData(100, 200)]
+    [InlineData(10_000, 200)]
+    [InlineData(1_000_000, 2_500)]
+    public void A_small_stream_holds_little_whatever_window_it_declares(int size, int kibibytes)
+    {
+        byte[] data = DataKinds.Generate("text", size);
+        foreach (int window in new[] { 16, 22, 24 })
+        {
+            byte[] stream = NativeBrotli.CompressStream(data, (NativeBrotli.ParamQuality, 5u), (NativeBrotli.ParamLgwin, (uint)window));
+            var decoder = new BrotliStreamDecoder();
+            byte[] content = new byte[size];
+            Assert.Equal(OperationStatus.Done, decoder.Decompress(stream, content, out _, out int written));
+            Assert.Equal(size, written);
+            Assert.True(data.AsSpan().SequenceEqual(content));
+            Assert.True(decoder.RetainedBytes <= kibibytes << 10, $"{decoder.RetainedBytes} bytes held for {size} bytes in a window of 2^{window}");
+        }
+    }
 }

@@ -15,7 +15,8 @@ namespace ManagedCompressions.Lz4;
 /// <remarks>
 /// <para>
 /// Where a call's output does not fit in its destination, it waits in the encoder, and the next calls
-/// hand it out before taking more input: the bytes never depend on the destinations' sizes. A
+/// hand it out before taking more input: the bytes never depend on the destinations' sizes, but for a
+/// source of nearly 2 GiB, whose output might not wait in one array (see <see cref="Compress"/>). A
 /// destination of <see cref="GetMaxCompressedLength"/> for the call's source always holds it.
 /// </para>
 /// <para>
@@ -29,6 +30,9 @@ namespace ManagedCompressions.Lz4;
 public sealed unsafe class Lz4FrameEncoder : IPooledCodec
 {
     private const ulong Unknown = ulong.MaxValue;
+
+    /// <summary>The source each update takes when a call's output could not wait in one array: blocks of any size, whole.</summary>
+    private const int LargeSourcePiece = 1 << 26;
 
     private readonly Lz4FrameCompressionOptions _options;
     private readonly byte[] _dictionary;
@@ -147,7 +151,12 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     /// </summary>
     /// <param name="source">The content's next bytes. An empty source that is not final hands out the output that waits, if any, and does nothing else.</param>
     /// <param name="destination">Where the frame's next bytes go.</param>
-    /// <param name="bytesConsumed">The bytes of <paramref name="source"/> taken: all of it, or none while earlier output waits.</param>
+    /// <param name="bytesConsumed">
+    /// The bytes of <paramref name="source"/> taken: all of it, or none while earlier output waits. A
+    /// source of nearly 2 GiB, whose output might not wait in one array, may be taken in part: given a
+    /// destination smaller than <see cref="GetMaxCompressedLength"/> says, it is compressed as several
+    /// updates of 64 MiB, until one leaves output waiting.
+    /// </param>
     /// <param name="bytesWritten">The bytes written to <paramref name="destination"/>.</param>
     /// <param name="isFinalBlock">Whether the source ends the frame: the frame is then written to its end.</param>
     /// <returns>
@@ -193,7 +202,12 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
         bool direct = rest.Length >= need;
         if (!direct)
         {
-            EnsureOut(need);
+            if (need > Array.MaxLength)
+            {
+                return CompressInPieces(source, destination, out bytesConsumed, ref bytesWritten, isFinalBlock);
+            }
+
+            EnsureOut((int)need);
         }
 
         int written;
@@ -258,6 +272,33 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     }
 
     /// <summary>
+    /// <see cref="Compress"/> for a source whose output could be larger than the array it would wait in:
+    /// as many updates as leave none waiting, the last ending the frame if <paramref name="isFinalBlock"/>.
+    /// </summary>
+    private OperationStatus CompressInPieces(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, ref int bytesWritten, bool isFinalBlock)
+    {
+        if (isFinalBlock && !_begun && _pledged == Unknown && _options.WriteContentSize)
+        {
+            // A first call that ends the frame knows the content's size, which the first piece does not.
+            _pledged = (ulong)source.Length;
+        }
+
+        bytesConsumed = 0;
+        OperationStatus status;
+        do
+        {
+            int length = Math.Min(source.Length - bytesConsumed, LargeSourcePiece);
+            bool last = length == source.Length - bytesConsumed;
+            status = Compress(source.Slice(bytesConsumed, length), destination[bytesWritten..], out int consumed, out int written, isFinalBlock && last);
+            bytesConsumed += consumed;
+            bytesWritten += written;
+        }
+        while (status == OperationStatus.Done && bytesConsumed < source.Length);
+
+        return status;
+    }
+
+    /// <summary>
     /// Compresses the input gathered so far as a block, without ending the frame: <c>LZ4F_flush</c>.
     /// </summary>
     /// <returns>
@@ -301,7 +342,6 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
         return _writer.Begin(dst, o.Level, o.BlockSize, o.IndependentBlocks, o.BlockChecksum, o.ContentChecksum, o.AutoFlush, o.FavorDecompressionSpeed, contentSize, o.DictionaryId, _dictionary);
     }
 
-    /// <summary>The most a call writes for <paramref name="length"/> bytes of source, its end included.</summary>
     /// <summary>
     /// The most a call writes for <paramref name="length"/> bytes, its header aside: the blocks the input
     /// buffered and the source complete, each its size at most (a block lz4 cannot shrink is stored),
@@ -324,16 +364,11 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
         return bound + (isFinalBlock ? 8 : 0);
     }
 
-    private void EnsureOut(long need)
+    private void EnsureOut(int need)
     {
-        if (need > Array.MaxLength)
-        {
-            throw new NotSupportedException("A call's output larger than an array: give the encoder a destination of GetMaxCompressedLength.");
-        }
-
         if (_out.Length < need)
         {
-            _out = GC.AllocateUninitializedArray<byte>((int)need);
+            _out = GC.AllocateUninitializedArray<byte>(need);
         }
     }
 

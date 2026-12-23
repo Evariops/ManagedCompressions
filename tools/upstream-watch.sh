@@ -6,7 +6,7 @@
 #   tools/upstream-watch.sh zstd   v1.6.0 v1.6.1
 #   tools/upstream-watch.sh brotli v1.1.0 v1.2.0
 #   tools/upstream-watch.sh lz4    v1.11.1 dev
-#   tools/upstream-watch.sh xz     v5.8.4 master
+#   tools/upstream-watch.sh xz     v5.8.5 master
 #
 # Needs git; reads the upstream repository's history without its files (a blobless clone).
 set -euo pipefail

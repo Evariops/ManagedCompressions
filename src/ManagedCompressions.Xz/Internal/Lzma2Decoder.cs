@@ -20,7 +20,7 @@ internal enum Lzma2Status
 }
 
 /// <summary>
-/// The LZMA2 decoder of liblzma 5.8.4 (<c>lzma2_decoder.c</c>): chunks of LZMA data or stored bytes,
+/// The LZMA2 decoder of liblzma 5.8.5 (<c>lzma2_decoder.c</c>): chunks of LZMA data or stored bytes,
 /// each behind a control byte that says what it resets, until a control byte of zero.
 /// </summary>
 /// <remarks>

@@ -50,8 +50,8 @@ jobs:
       - name: zizmor (pedantic)
         run: pipx run zizmor==1.33.1 --persona=pedantic --no-online-audits .github/workflows/
 
-  # Also packs, so that the check the branch rule requires covers the packages: a release pushes what
-  # this job built and tested, and nothing built elsewhere.
+  # Also packs, so that a pull request checks the packages too, and a release pushes what this job
+  # built and tested, and nothing built elsewhere.
   test:
     name: Build & Test
     runs-on: ubuntu-26.04
@@ -264,6 +264,44 @@ jobs:
           fi
           dotnet test --solution ManagedCompressions.slnx --no-build -c "$CONFIGURATION"
 
+  # The same tests on the operating systems the other jobs do not run: the C library .NET's mathematics
+  # call is the system's, which decides Brotli's bytes at qualities 10 and 11 (on Windows, its brotli
+  # computes its logarithms otherwise too), and so are the guard pages. On .NET 11 alone: the runtimes
+  # are compared on Linux. The references are built here, their cache holding Linux's libraries.
+  platforms:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: windows-2025
+          - name: macOS arm64
+            runner: macos-26
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+
+      - name: Build
+        run: dotnet build ManagedCompressions.slnx -c Release
+
+      - uses: $/.github/actions/native-ref
+        with:
+          cache: false
+
+      - name: Test
+        run: dotnet test --solution ManagedCompressions.slnx --no-build -c Release -f net11.0
+
   # The five libraries in an application compiled with Native AOT, for each target and architecture:
   # trimming and ahead-of-time compilation would refuse what the JIT tolerates, and warnings are
   # errors. The application checks every frame and block against the hashes it carries, the same
@@ -299,13 +337,46 @@ jobs:
       - name: Run
         run: '"$RUNNER_TEMP/aot/ManagedCompressions.AotSmoke"'
 
+  # A release waits for the nightly fuzzing to be green: v0.5.0 went out between two red nights, whose
+  # findings turned out to be the fuzzers' own. Once each failure of the last night is explained, setting
+  # the repository variable RELEASE_DESPITE_FUZZING to the release's tag, and running the failed jobs
+  # again, lets that one release through.
+  nightly-fuzzing:
+    name: Nightly fuzzing
+    if: github.event_name == 'release'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # the runs of fuzz.yml
+    steps:
+      - name: Check the last night's run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ACCEPTED: ${{ vars.RELEASE_DESPITE_FUZZING }}
+        run: |
+          read -r conclusion commit url < <(gh run list --workflow fuzz.yml --event schedule --branch main \
+            --status completed --limit 1 --json conclusion,headSha,url --jq '.[0] | "\(.conclusion) \(.headSha) \(.url)"')
+          echo "the last night's run: $conclusion, on $commit, $url"
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::warning::the last night fuzzed $commit, not the commit released"
+          fi
+          if [ "$conclusion" != success ]; then
+            if [ "$ACCEPTED" = "$GITHUB_REF_NAME" ]; then
+              echo "::warning::released despite $url, as RELEASE_DESPITE_FUZZING says"
+            else
+              echo "::error::the last night's fuzzing is not green ($conclusion): $url"
+              exit 1
+            fi
+          fi
+
   # A published release's packages go to nuget.org, under the Evariops account. Trusted Publishing
   # trades the job's GitHub OIDC token for an API key that lives an hour, so no key is stored here; the
   # policy nuget.org holds names this repository, this file (ci.yml) and the release environment:
   # renaming either stops the push.
   publish:
     name: Publish to nuget.org
-    needs: [hooks, zizmor, test, instruction-sets, checks, native-aot]
+    needs: [hooks, zizmor, test, instruction-sets, checks, platforms, native-aot, nightly-fuzzing]
     if: github.event_name == 'release'
     runs-on: ubuntu-26.04
     timeout-minutes: 10

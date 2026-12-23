@@ -1,0 +1,35 @@
+name: Upstream
+
+# Opens an issue for each release of zstd, brotli, lz4 or xz newer than the reference the libraries
+# reproduce (tools/upstream-check.sh): a bug fixed there is a bug to look for here. Every day, since an
+# issue is opened once.
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+# Least privilege by default; the job raises only what it needs.
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  releases:
+    name: Releases of the libraries ported
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read # the reference versions, tools/native-ref
+      issues: write # open an issue for each newer release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare with the references
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: tools/upstream-check.sh --open-issues

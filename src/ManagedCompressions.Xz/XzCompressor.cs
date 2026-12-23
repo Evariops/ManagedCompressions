@@ -6,7 +6,7 @@ using ManagedCompressions.Xz.Internal;
 namespace ManagedCompressions.Xz;
 
 /// <summary>
-/// Compresses into <c>.xz</c> files in fully managed code, the bytes liblzma 5.8.4 writes:
+/// Compresses into <c>.xz</c> files in fully managed code, the bytes liblzma 5.8.5 writes:
 /// <see cref="Compress"/> those of <c>lzma_stream_buffer_encode</c>, one block with both sizes in its
 /// header; <see cref="CompressAsync"/> those of <c>lzma_stream_encoder_mt</c>, blocks of
 /// <see cref="BlockSize"/> compressed on several threads.

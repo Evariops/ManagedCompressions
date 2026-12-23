@@ -80,6 +80,13 @@ public sealed class ZstdStream : Stream
     private int _operation;
 
     /// <summary>
+    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
+    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
+    /// end one that lacks some of its bytes.
+    /// </summary>
+    private bool _outputLost;
+
+    /// <summary>
     /// Compresses into <paramref name="stream"/>, at the default level, or decompresses from it; the stream
     /// disposes of <paramref name="stream"/> with itself.
     /// </summary>
@@ -456,7 +463,10 @@ public sealed class ZstdStream : Stream
                 OperationStatus status = Encode(buffer.Span, out int consumed, out int written);
                 if (written > 0)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    _outputLost = lost;
                     ThrowIfDisposed();
                 }
 
@@ -526,7 +536,10 @@ public sealed class ZstdStream : Stream
                 status = Checked(_encoder.Flush(OutputBuffer(), out int written));
                 if (written > 0)
                 {
+                    bool lost = _outputLost;
+                    _outputLost = true;
                     await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
+                    _outputLost = lost;
                     ThrowIfDisposed();
                 }
             }
@@ -557,7 +570,10 @@ public sealed class ZstdStream : Stream
     /// return them to their pools, where the underlying stream could still be filling or sending the
     /// buffers, and another stream would take the codec the operation still uses; nor does it end the
     /// frame, whose bytes would go through the same codec and buffer. An asynchronous operation then fails
-    /// with an <see cref="ObjectDisposedException"/> once the underlying stream completes it.
+    /// with an <see cref="ObjectDisposedException"/> once the underlying stream completes it. Nor does it
+    /// end the frame once the underlying stream threw from a write, cancelled or failed: that write's
+    /// bytes are lost, and the frame is left cut short, which readers refuse, rather than whole without
+    /// them.
     /// </remarks>
     protected override void Dispose(bool disposing)
     {
@@ -565,7 +581,7 @@ public sealed class ZstdStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && !_outputLost && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -576,7 +592,7 @@ public sealed class ZstdStream : Stream
                 while (status != OperationStatus.Done);
             }
 
-            ended = true;
+            ended = !_outputLost;
         }
         finally
         {
@@ -606,7 +622,7 @@ public sealed class ZstdStream : Stream
         bool ended = false;
         try
         {
-            if (holds && _stream is { } stream && _encoder is not null)
+            if (holds && !_outputLost && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -620,7 +636,7 @@ public sealed class ZstdStream : Stream
                 while (status != OperationStatus.Done);
             }
 
-            ended = true;
+            ended = !_outputLost;
         }
         finally
         {
@@ -788,7 +804,10 @@ public sealed class ZstdStream : Stream
     {
         if (written > 0)
         {
+            bool lost = _outputLost;
+            _outputLost = true;
             stream.Write(_output.AsSpan(0, written));
+            _outputLost = lost;
         }
     }
 

@@ -14,7 +14,7 @@ namespace ManagedCompressions.Xz;
 /// <para>
 /// <see cref="Decompress"/> reads the whole source as one file: a header of 13 bytes, then one LZMA
 /// stream, ended by the content size the header declares or by the end of payload marker, or both. It
-/// accepts and refuses what liblzma 5.8.4's <c>lzma_alone_decoder</c> does, and data after the file's
+/// accepts and refuses what liblzma 5.8.5's <c>lzma_alone_decoder</c> does, and data after the file's
 /// end as the <c>xz</c> program does; <see cref="LastError"/> says why. The format has no check: corrupt
 /// data may decode to wrong content, which only the LZMA stream's own consistency can betray.
 /// </para>

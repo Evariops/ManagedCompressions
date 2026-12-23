@@ -7,7 +7,7 @@ using ManagedCompressions.Zstd.Tests.Support;
 
 namespace ManagedCompressions.Fuzz;
 
-/// <summary>ManagedCompressions.Xz's <c>.lzma</c> coders against liblzma 5.8.4's <c>lzma_alone_decoder</c> and <c>lzma_alone_encoder</c>.</summary>
+/// <summary>ManagedCompressions.Xz's <c>.lzma</c> coders against liblzma 5.8.5's <c>lzma_alone_decoder</c> and <c>lzma_alone_encoder</c>.</summary>
 internal static class LzmaTargets
 {
     private const int MaxContent = 1 << 23;

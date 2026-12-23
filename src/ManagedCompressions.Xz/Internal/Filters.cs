@@ -41,7 +41,7 @@ internal static class FilterId
 }
 
 /// <summary>
-/// A branch filter (BCJ), as liblzma 5.8.4 runs it (<c>simple/*.c</c>): the addresses of a processor's
+/// A branch filter (BCJ), as liblzma 5.8.5 runs it (<c>simple/*.c</c>): the addresses of a processor's
 /// calls and jumps, made absolute by the encoder so that they repeat, made relative again here. Run
 /// over a buffer, it converts every instruction that fits whole and leaves the last bytes as they are.
 /// </summary>
@@ -175,6 +175,7 @@ internal struct BranchFilter
 
     private static ReadOnlySpan<byte> MaskToBitNumber => [0, 1, 2, 2, 3];
 
+    // liblzma's x86_code up to 5.8.4: 5.8.5 wrote it anew, for the same bytes.
     private static int X86(Span<byte> buffer, uint position, ref uint prevMaskRef, ref uint prevPosRef, bool encode)
     {
         if (buffer.Length < 5)

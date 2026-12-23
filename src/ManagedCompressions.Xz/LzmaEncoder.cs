@@ -8,7 +8,7 @@ namespace ManagedCompressions.Xz;
 
 /// <summary>
 /// Compresses into <c>.lzma</c> files (LZMA_Alone, the format of LZMA Utils before <c>.xz</c>) as the
-/// content arrives and room comes for the output: the bytes liblzma 5.8.4's <c>lzma_alone_encoder</c>
+/// content arrives and room comes for the output: the bytes liblzma 5.8.5's <c>lzma_alone_encoder</c>
 /// writes, whatever the pieces and the room.
 /// </summary>
 /// <remarks>

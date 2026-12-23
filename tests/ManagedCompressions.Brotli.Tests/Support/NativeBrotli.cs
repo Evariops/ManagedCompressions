@@ -164,6 +164,51 @@ internal static unsafe class NativeBrotli
         }
     }
 
+    /// <summary>The streaming encoder, given its input a piece at a time: a content no array holds.</summary>
+    public sealed class StreamEncoder : IDisposable
+    {
+        private readonly byte[] _buffer = new byte[1 << 16];
+        private nint _state = EncoderCreateFn(0, 0, 0);
+
+        public StreamEncoder(int quality, int window)
+        {
+            if (EncoderSetParameterFn(_state, ParamQuality, (uint)quality) == 0 || EncoderSetParameterFn(_state, ParamLgwin, (uint)window) == 0)
+            {
+                throw new InvalidOperationException("BrotliEncoderSetParameter refused");
+            }
+        }
+
+        /// <summary>Takes <paramref name="data"/>, and hands what the encoder writes to <paramref name="output"/>.</summary>
+        public void Compress(ReadOnlySpan<byte> data, bool isFinalBlock, Action<ReadOnlySpan<byte>> output)
+        {
+            fixed (byte* src = data)
+            fixed (byte* dst = _buffer)
+            {
+                nuint availableIn = (nuint)data.Length;
+                byte* nextIn = src;
+                nuint availableOut;
+                do
+                {
+                    availableOut = (nuint)_buffer.Length;
+                    byte* nextOut = dst;
+                    if (EncoderCompressStreamFn(_state, isFinalBlock ? OperationFinish : OperationProcess, &availableIn, &nextIn, &availableOut, &nextOut, null) == 0)
+                    {
+                        throw new InvalidOperationException("BrotliEncoderCompressStream failed");
+                    }
+
+                    output(_buffer.AsSpan(0, _buffer.Length - (int)availableOut));
+                }
+                while (availableIn != 0 || EncoderHasMoreOutputFn(_state) != 0 || availableOut == 0);
+            }
+        }
+
+        public void Dispose()
+        {
+            EncoderDestroyFn(_state);
+            _state = 0;
+        }
+    }
+
     /// <summary>
     /// <c>BrotliDecoderDecompressStream</c> given the whole source and a destination of
     /// <paramref name="capacity"/> bytes: its result, its error code, and what it consumed and wrote.

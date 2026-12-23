@@ -15,7 +15,7 @@ tools/native-ref/brotli-testdata.sh  # brotli's test streams
 tools/native-ref/build-brotli.sh     # brotli 1.1.1 with its whole API
 tools/native-ref/build-lz4.sh        # lz4 1.11.1 with lz4frame
 tools/native-ref/xz-testdata.sh      # xz-utils' test files
-tools/native-ref/build-xz.sh         # liblzma 5.8.4
+tools/native-ref/build-xz.sh         # liblzma 5.8.5
 ```
 
 Then build and test:
@@ -40,14 +40,24 @@ Give the pull request a [Conventional Commits](https://www.conventionalcommits.o
 next version: a feature moves the minor version, and so does a breaking change until 1.0; anything else
 moves the patch. The `skip-changelog` label leaves a pull request out of the notes.
 
-CI builds everything, runs the tests on x64 and arm64 and in the configurations
-[docs/testing.md](docs/testing.md#what-runs-on-every-pull-request) lists, fuzzes each target, and packs
-the libraries. It does not run the benchmarks, whose figures mean nothing on a shared runner.
+CI builds everything, runs the tests on x64 and arm64, on Linux, Windows and macOS, and in the
+configurations [docs/testing.md](docs/testing.md#what-runs-on-every-pull-request) lists, fuzzes each
+target, and packs the libraries. It does not run the benchmarks, whose figures mean nothing on a
+shared runner.
 
 ## Releases
 
 Each merged pull request updates a draft GitHub release. Publishing that draft creates the tag, runs
 every check again on it, then pushes the packages to nuget.org through Trusted Publishing.
+
+The packages are not pushed while the last nightly fuzzing run is red. Look at each failure first: one the
+libraries are not at fault for is no reason to wait. Setting the repository variable
+`RELEASE_DESPITE_FUZZING` to the release's tag, then running the failed jobs again, lets that release
+through, and no other.
+
+Packing compares the public API with that of the last release, `PackageValidationBaselineVersion` in
+[src/Directory.Build.props](src/Directory.Build.props), and fails on a breaking change that no
+suppression file states. Move that version after each release.
 
 ## Repository layout
 
@@ -65,3 +75,4 @@ every check again on it, then pushes the packages to nuget.org through Trusted P
 | `tools/native-ref` | the native references built from source, and the scripts that fetch the test data |
 | `tools/brotli` | the generator of Brotli's tables, from brotli's sources |
 | `tools/upstream-watch.sh` | lists the upstream commits that touch the code the libraries port |
+| `tools/upstream-check.sh` | lists the upstream releases newer than the versions the libraries reproduce |

@@ -8,7 +8,7 @@ using ManagedCompressions.Zstd.Tests.Support;
 namespace ManagedCompressions.Fuzz;
 
 /// <summary>
-/// ManagedCompressions.Xz against liblzma 5.8.4 (liblzma_ref). The source and the destination lie
+/// ManagedCompressions.Xz against liblzma 5.8.5 (liblzma_ref). The source and the destination lie
 /// against inaccessible pages, so one byte read or written past either end faults.
 /// </summary>
 internal static class XzTargets
@@ -169,7 +169,7 @@ internal static class XzTargets
     }
 }
 
-/// <summary>ManagedCompressions.Xz's streaming decoder against liblzma 5.8.4's streaming decoder.</summary>
+/// <summary>ManagedCompressions.Xz's streaming decoder against liblzma 5.8.5's streaming decoder.</summary>
 internal static class XzStreamTargets
 {
     private const int MaxContent = 1 << 23;
@@ -295,7 +295,7 @@ internal static class XzStreamTargets
     }
 }
 
-/// <summary>ManagedCompressions.Xz's compressor against liblzma 5.8.4's.</summary>
+/// <summary>ManagedCompressions.Xz's compressor against liblzma 5.8.5's.</summary>
 internal static class XzCompressTargets
 {
     private static readonly XzCompressor?[] Compressors = new XzCompressor?[20];
@@ -403,7 +403,7 @@ internal static class XzCompressTargets
     }
 }
 
-/// <summary>ManagedCompressions.Xz's streaming encoder against liblzma 5.8.4's.</summary>
+/// <summary>ManagedCompressions.Xz's streaming encoder against liblzma 5.8.5's.</summary>
 internal static class XzStreamCompressTargets
 {
     private static readonly XzDecompressor Decompressor = new();
@@ -508,7 +508,7 @@ internal static class XzStreamCompressTargets
     }
 }
 
-/// <summary>ManagedCompressions.Xz's files in blocks against liblzma 5.8.4's multithreaded encoder.</summary>
+/// <summary>ManagedCompressions.Xz's files in blocks against liblzma 5.8.5's multithreaded encoder.</summary>
 internal static class XzBlocksCompressTargets
 {
     private static readonly XzDecompressor Decompressor = new() { InlineJobs = true };

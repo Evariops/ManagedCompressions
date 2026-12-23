@@ -6,7 +6,7 @@ using ManagedCompressions.Internal;
 namespace ManagedCompressions.Xz.Internal;
 
 /// <summary>
-/// liblzma 5.8.4's LZMA encoder as LZMA2 runs it (<c>lzma_encoder.c</c>, <c>range_encoder.h</c>,
+/// liblzma 5.8.5's LZMA encoder as LZMA2 runs it (<c>lzma_encoder.c</c>, <c>range_encoder.h</c>,
 /// <c>lzma_encoder_optimum_fast.c</c>, <c>lzma_encoder_optimum_normal.c</c>): the same decisions,
 /// symbol for symbol, so the same bytes.
 /// </summary>

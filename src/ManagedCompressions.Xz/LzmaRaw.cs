@@ -25,7 +25,7 @@ public enum LzmaRawFormat
 
 /// <summary>
 /// Compresses into raw LZMA1 or LZMA2 as the content arrives and room comes for the output: the bytes
-/// liblzma 5.8.4's <c>lzma_raw_encoder</c> writes for the same calls, for whoever writes the container,
+/// liblzma 5.8.5's <c>lzma_raw_encoder</c> writes for the same calls, for whoever writes the container,
 /// 7z or ZIP, around them.
 /// </summary>
 /// <remarks>
@@ -170,7 +170,7 @@ public sealed class LzmaRawEncoder
 /// <summary>
 /// Decompresses raw LZMA1 or LZMA2 as it arrives and room comes for the content, with
 /// <see cref="OperationStatus"/> calls shaped as System.IO.Compression's decoders: what liblzma
-/// 5.8.4's <c>lzma_raw_decoder</c> accepts and refuses, for whoever reads the container around them.
+/// 5.8.5's <c>lzma_raw_decoder</c> accepts and refuses, for whoever reads the container around them.
 /// </summary>
 /// <remarks>
 /// <para>

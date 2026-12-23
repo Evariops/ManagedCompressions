@@ -14,7 +14,7 @@ namespace ManagedCompressions.Xz;
 /// </summary>
 /// <remarks>
 /// <para>
-/// It accepts and refuses what liblzma 5.8.4's <c>lzma_alone_decoder</c> does, however the file
+/// It accepts and refuses what liblzma 5.8.5's <c>lzma_alone_decoder</c> does, however the file
 /// arrives, and data after the file's end as the <c>xz</c> program does. Its memory is bounded by the
 /// dictionary the header declares, at most <see cref="XzDecompressionOptions.MaxDictionarySize"/>: a
 /// window of the dictionary and half as much again (2 MiB at least), or of the declared content size

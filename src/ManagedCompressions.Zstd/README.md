@@ -8,11 +8,11 @@ in fully managed C#.
 - It writes the same frames as libzstd. At every compression level, ManagedCompressions.Zstd writes
   exactly the bytes that libzstd 1.6.0 writes, with dictionaries, with long-distance matching and in
   multithreaded compression.
-- It is fast. On arm64, decompression is 1.3–1.5× as fast as the libzstd that NativeCompressions and
-  .NET ship, and 1.11–1.21× as fast as libzstd built from source at `-O3` on the Silesia corpus. On
-  x64, where libzstd has a hand-written assembly Huffman decoder, it is 1.0–1.2× as fast as
-  NativeCompressions' libzstd. Compression of large inputs runs at libzstd's speed, from 6 % slower to
-  10 % faster (see [Performance](#performance)).
+- It is fast. On arm64, decompression is 1.3–1.5× as fast as the libzstd 1.5.7 that NativeCompressions
+  and .NET ship, and 1.11–1.21× as fast as libzstd 1.5.7 built from source at `-O3` on the Silesia
+  corpus. On x64, where libzstd has a hand-written assembly Huffman decoder, it runs at 0.9× the speed of
+  libzstd 1.6.0. Compression of large inputs runs at libzstd's speed, from 5 % slower to 9 % faster (see
+  [Performance](#performance)).
 - A warm compressor or decompressor allocates nothing.
 
 ManagedCompressions.Zstd is an independent implementation of the format. It is not affiliated with the
@@ -325,8 +325,10 @@ The limitations are these:
 
 The ranges span compression levels 1 to 19. The reference here is libzstd built from source with Apple
 clang 21 at `-O3`, which decompresses some 20 % faster than the libzstd NativeCompressions and .NET ship:
-against those, decompression is 1.3–1.5× as fast on arm64. On x64 it is 1.0–1.2× as fast as
-NativeCompressions' libzstd, as the repository's [performance page](https://github.com/Evariops/ManagedCompressions/blob/main/docs/performance.md#zstandard) shows.
+against those, decompression is 1.3–1.5× as fast on arm64. On x64, against the libzstd 1.6.0
+NativeCompressions 1.3.4 ships, it runs at 0.9× on silesia.tar, at 0.8–0.9× on small records with a
+dictionary and at 1.1× on small records without one, as the repository's
+[performance page](https://github.com/Evariops/ManagedCompressions/blob/main/docs/performance.md#zstandard) shows.
 
 The measurements use the data of zstd's own benchmarks, which `bench/zstd-corpus.sh` downloads:
 

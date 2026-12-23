@@ -31,6 +31,9 @@
          equivalent, so it is written down. -->
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
     <PackageProjectUrl>https://github.com/Evariops/ManagedCompressions</PackageProjectUrl>
+    <!-- The notes of each version are its GitHub release's: a package names its own, a local one the list. -->
+    <PackageReleaseNotes>https://github.com/Evariops/ManagedCompressions/releases</PackageReleaseNotes>
+    <PackageReleaseNotes Condition="'$(Version)' != ''">https://github.com/Evariops/ManagedCompressions/releases/tag/v$(Version)</PackageReleaseNotes>
     <EmbedUntrackedSources>true</EmbedUntrackedSources>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>

@@ -6,8 +6,8 @@
 out="$here/out"
 mkdir -p "$out"
 
-xz_version=5.8.4
-xz_sha256=b6b34c52e672e810d339db14e0c10b5b6f5f67a30d8d05cdac5d8cb4d82f78d5
+xz_version=5.8.5
+xz_sha256=bb8cd43164df8cc54ed3359a66a78e8805a1fed0d40c7bac04ba89fac837c4f1
 
 # The SHA-256 of a file: sha256sum where it exists (Linux), shasum elsewhere (macOS).
 sha256_of() {

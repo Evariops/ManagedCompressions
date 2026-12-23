@@ -11,9 +11,11 @@ fully managed C#.
   logarithm otherwise on Windows than on Linux and macOS, which changes a few streams, and so does this one.
 - Its decompressor accepts and refuses the streams brotli 1.1.1 does, and reports why it refuses one
   with brotli's own error codes.
-- Both are at least as fast as the brotli .NET ships at every quality (see [Performance](#performance)):
-  the compressor 1.00 to 1.29× on a sample of the Silesia corpus and 1.03 to 21× on JSON records of 800
-  bytes; the decompressor 1.07 to 1.37× on the Silesia corpus and 1.06 to 1.10× on the JSON records.
+- Both keep up with the brotli .NET ships (see [Performance](#performance)). On the Silesia corpus the
+  decompressor is up to 1.25× as fast under Linux and 1.37× under Windows, and the compressor runs at 0.9
+  to 1.2× of brotli's speed under Linux and at 1.0 to 1.3× under Windows. On JSON records of 800 bytes,
+  both run at 0.8 to 1.1× under Linux, but for quality 9, 38× as fast, and faster than brotli at every
+  quality under Windows.
 - A warm compressor or decompressor allocates nothing; a stream takes its codec from a pool.
 
 ManagedCompressions.Brotli is an independent implementation of the format. It is not affiliated with the
@@ -220,10 +222,33 @@ whole destination, and ManagedCompressions.Brotli takes advantage of both:
 
 ## Performance
 
-AMD Ryzen 9 7950X (x64), Windows 11, .NET 11.0.0, one thread. Native is the brotli 1.1.1 .NET ships.
-Each × is the managed throughput divided by the native one, paired round by round: above 1.00 is faster.
+AMD Ryzen 9 7950X (x64), .NET 11, one thread. Native is the brotli 1.1.1 .NET ships. Each × is the managed
+throughput divided by the native one, paired round by round: above 1.00 is faster.
 
-### Compression
+The ratios depend on the allocator. brotli allocates its tables at every call, which costs little when
+the C library hands back memory it already has, as glibc usually does, and most of the time when it does
+not: brotli compresses the JSON records at quality 5 at 5 MB/s under Windows and at some 60 under Linux. A
+`BrotliCompressor` keeps its tables.
+
+### Under Linux
+
+Medians of up to ten processes, whose ranges are in
+[`bench/results/x64/linux/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/linux/levels.md),
+with the speeds in MB/s. The Silesia sample is 1 MiB every 16 MiB of silesia.tar, 13.6 MB, in one stream; the
+records are 500 of 800 bytes, each a stream.
+
+| Compression | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Silesia sample | 0.97× | 1.04× | 0.96× | 0.93× | 0.94× | **1.14×** | 1.08× | 1.07× | **1.40×** | **1.12×** | **1.10×** | 1.08× |
+| JSON records | 1.08× | 1.03× | 1.02× | 1.06× | 0.85× | 0.83× | 0.82× | 0.81× | 0.81× | **37.9×** | 0.98× | 1.01× |
+
+| Decompression | 1 | 4 | 5 | 9 | 11 |
+|:--|--:|--:|--:|--:|--:|
+| silesia.tar, one stream | **1.24×** | **1.21×** | **1.11×** | **1.14×** | 1.01× |
+| silesia.tar, 64 KiB pages | **1.19×** | **1.12×** | **1.14×** | 1.09× | 1.02× |
+| JSON records | 0.94× | 0.94× | 0.92× | 0.91× | 0.95× |
+
+### Compression, under Windows 11
 
 Native is `BrotliEncoder.TryCompress` at window 22, managed a reused `BrotliCompressor`; both write the
 same bytes. The Silesia sample is 1 MiB every 16 MiB of silesia.tar, 13.6 MB, in one stream.
@@ -249,7 +274,7 @@ brotli spends qualities 5 to 9 allocating and clearing tables a `BrotliCompresso
 [`bench/results/x64/brotli-compression.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/brotli-compression.md)
 has the intervals.
 
-### Decompression
+### Decompression, under Windows 11
 
 Native is `BrotliDecoder.TryDecompress`, managed `BrotliDecompressor.Decompress`.
 
@@ -274,7 +299,7 @@ Native is `BrotliDecoder.TryDecompress`, managed `BrotliDecompressor.Decompress`
 Quality 4 is .NET's default (`BrotliEncoder.TryCompress`, `CompressionLevel.Optimal`), 11 the highest.
 `bench/ManagedCompressions.Bench --codecs brotli` measures it, against the brotli .NET ships.
 
-### Streams
+### Streams, under Windows 11
 
 `BrotliCompressionStream` against .NET's `BrotliStream` on the Silesia sample, 2 MiB of it at quality 11:
 written in pieces of 64 KiB, the same bytes out, and read back 80 KiB at a time from a stream brotli

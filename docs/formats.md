@@ -79,7 +79,7 @@ Not supported: the large window, and shared dictionaries (RFC 9841).
   on several threads.
 - **Streaming:** `XzEncoder` writes liblzma's streamed bytes. `XzDecoder` reads files of any size, in
   memory bounded by the dictionary each block declares. `XzStream` does both.
-- **Validation:** accepts and refuses what liblzma 5.8.4 does, and names the check that failed.
+- **Validation:** accepts and refuses what liblzma 5.8.5 does, and names the check that failed.
 
 Not supported: lzip's `.lz` files.
 
@@ -103,7 +103,8 @@ Not supported: lzip's `.lz` files.
 ## Everywhere
 
 One-shot calls take inputs of up to 2 GiB, the most a span holds. For more, use the streaming encoders:
-`ZstdEncoder`, `BrotliStreamEncoder`, `XzEncoder` and `ZlibStreamEncoder` take inputs of any size.
+`ZstdEncoder`, `BrotliStreamEncoder`, `Lz4FrameEncoder`, `XzEncoder`, `LzmaEncoder`, `LzmaRawEncoder` and
+`ZlibStreamEncoder` take inputs of any size, a piece at a time.
 
 For the places where these packages behave differently from `System.IO.Compression`, see
 [conventions](conventions.md).

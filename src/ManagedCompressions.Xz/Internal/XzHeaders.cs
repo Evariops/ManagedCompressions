@@ -60,7 +60,7 @@ internal struct BlockHeader
 }
 
 /// <summary>
-/// The <c>.xz</c> container's headers and footers, read whole and checked in the order liblzma 5.8.4
+/// The <c>.xz</c> container's headers and footers, read whole and checked in the order liblzma 5.8.5
 /// checks them: <c>lzma_stream_header_decode</c>, <c>lzma_block_header_decode</c> and the filter
 /// chain's checks, <c>lzma_stream_footer_decode</c> and what <c>stream_decode</c> compares.
 /// </summary>

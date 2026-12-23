@@ -33,7 +33,7 @@ public enum LzmaMatchFinder
 
 /// <summary>
 /// The LZMA2 filter's options, as liblzma's <c>lzma_options_lzma</c> holds them: start from a preset
-/// (<see cref="FromPreset"/>) and change what you need. The encoder writes liblzma 5.8.4's bytes for any
+/// (<see cref="FromPreset"/>) and change what you need. The encoder writes liblzma 5.8.5's bytes for any
 /// valid combination.
 /// </summary>
 public sealed class LzmaOptions

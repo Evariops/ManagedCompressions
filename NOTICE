@@ -94,12 +94,14 @@ lib/LICENSE file, follows:
 Brotli
 ------
 
-src/ManagedCompressions.Brotli is an independent implementation of the Brotli
-format (RFC 7932). Its decoder accepts and refuses the streams brotli 1.1.1's
-decoder does (https://github.com/google/brotli). Its tables, the static
-dictionary, the word transforms, the context lookup and the command codes, are
-generated from brotli 1.1.1's sources (tools/brotli/generate-tables.cs), and
-remain under brotli's license, quoted below.
+src/ManagedCompressions.Brotli implements the Brotli format (RFC 7932). Its
+decoding loops are its own; its decoder's validation follows that of brotli
+(https://github.com/google/brotli), so that both accept and refuse the same
+streams. Its compressors reproduce brotli's (c/enc), so that both write the same
+bytes, and its tables, the static dictionary, the word transforms, the context
+lookup and the command codes, are generated from brotli's sources
+(tools/brotli/generate-tables.cs): those parts are derived from brotli 1.1.1 and
+remain under its license, quoted below.
 
 ManagedCompressions.Brotli's tests read brotli's test data (tests/testdata at
 tag v1.1.1), which tools/native-ref/brotli-testdata.sh writes. The repository
@@ -131,15 +133,18 @@ LICENSE file, follows:
 XZ Utils
 --------
 
-src/ManagedCompressions.Xz is an independent implementation of the .xz format
-(xz-file-format.txt 1.2.1). Its decoder accepts and refuses the files liblzma
-5.8.4 does (https://github.com/tukaani-project/xz), and its LZMA and LZMA2
-decoding, its branch filters and its index verification follow liblzma's
-sources. liblzma is under the BSD Zero Clause License (0BSD), which asks for no
-notice; this one is given for courtesy and traceability.
+src/ManagedCompressions.Xz implements the .xz format (xz-file-format.txt 1.2.1),
+the .lzma format, and LZMA and LZMA2 data without a container. Its decoders
+accept and refuse the files liblzma 5.8.5 does
+(https://github.com/tukaani-project/xz); their LZMA and LZMA2 decoding, the
+branch filters and the index verification follow liblzma's sources. So do its
+encoders, their match finders, their choice of symbols, their range coder and
+their division into chunks and blocks, so that both write the same bytes.
+liblzma is under the BSD Zero Clause License (0BSD), which asks for no notice;
+this one is given for courtesy and traceability.
 
 ManagedCompressions.Xz's tests read xz-utils' test files (tests/files at tag
-v5.8.4), which tools/native-ref/xz-testdata.sh writes. The repository does not
+v5.8.5), which tools/native-ref/xz-testdata.sh writes. The repository does not
 distribute them; they remain under the 0BSD license.
 
 zlib-ng

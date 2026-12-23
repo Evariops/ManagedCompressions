@@ -37,6 +37,8 @@ else
       echo "$tarball does not have the SHA-256 of zstd $zstd_version" >&2
       exit 1
     fi
-    tar -xzf "$tarball" -C "$out"
+    # Without the tests of its command line, which nothing here runs: they hold two symbolic links to a
+    # file that comes after them, which Git Bash's tar cannot make.
+    tar -xzf "$tarball" --exclude='*/tests/cli-tests' -C "$out"
   fi
 fi

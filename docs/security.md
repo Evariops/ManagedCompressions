@@ -46,7 +46,7 @@ refusal is `InvalidData`.
 
 **XZ**
 
-- `XzDecompressor.Decompress` refuses every file liblzma 5.8.4's `lzma_stream_decoder` refuses, and
+- `XzDecompressor.Decompress` refuses every file liblzma 5.8.5's `lzma_stream_decoder` refuses, and
   names the failed check in `LastError`. If the content does not fit, it returns `DestinationTooSmall`
   without decoding past the destination's end.
 - `XzDecoder.Decompress` refuses every stream liblzma's streaming decoder refuses, however the stream
@@ -88,18 +88,22 @@ reads after it. The fuzzers check it on each streaming decoder after each refusa
 ## Memory stays bounded
 
 No codec, decoder or compressor, reads or writes outside the spans it is given, whatever their sizes.
-No decoder allocates what the input asks for: its memory is bounded by the format's block size and by
-the dictionary you pass, and its output by the destination you pass.
+What a decoder allocates is bounded whatever its input declares: by the format's block size, by the
+window, up to a limit you choose where the format allows windows larger than 16 MiB, and by the
+dictionary you pass. Its output is bounded by the destination you pass. A one-shot decoder has no window
+of its own: the destination is its window.
 
 What each decoder holds, at most:
 
 | Decoder | Memory |
 |:--|:--|
-| `ZstdDecoder` | the frame's window, up to `ZstdDecompressionOptions.MaxWindowLog` (128 MiB by default), and a block |
+| `ZstdDecompressor` | a block's literals and sequences, under 2 MiB, and a copy of a dictionary passed as bytes; the destination is its window |
+| `ZstdDecoder` | the same, a block, and the frame's window, up to `ZstdDecompressionOptions.MaxWindowLog` (128 MiB by default), allocated as soon as the header is read, as libzstd does: a frame of ten bytes may declare the largest |
 | `BrotliDecompressor` | its prefix codes: at most 256 of each kind, a few megabytes whatever the stream's size; the destination is its window |
+| `BrotliStreamDecoder` | the same, a few pieces of 64 KiB of input, and a history that grows with the content: at most 64 MiB for the largest window (16 MiB), 32 MiB for the others. The meta-block being read has its room at once, up to 16 MiB for the length it declares. RFC 7932 has no larger window, and no option lowers this |
 | `Lz4FrameDecoder` | a block, a 128 KiB window, and what a block decodes to, at most 255 times its compressed size: 8.2 MiB for frames of 4 MiB blocks, 16.2 MiB for legacy frames (read only on request) |
 | `XzDecompressor`, `LzmaDecompressor` | LZMA's probabilities, 28 KiB, whatever the file declares; the destination is their dictionary |
-| `XzDecoder`, `LzmaDecoder` | a window that grows with the content, up to the dictionary declared plus half as much again: at most 1.5 times `XzDecompressionOptions.MaxDictionarySize` (128 MiB by default); a larger declaration is refused |
+| `XzDecoder`, `LzmaDecoder`, `LzmaRawDecoder` | a window that grows with the content, up to the dictionary declared plus half as much again, or plus 2 MiB if that is more: at most 192 MiB with the default `XzDecompressionOptions.MaxDictionarySize` (128 MiB); a larger declaration is refused |
 | `ZlibDecompressor` | its decode tables, 32 KiB, whatever the stream; the destination is its window |
 | `ZlibStreamDecoder` | its decode tables, 64 KiB of history for DEFLATE's farthest distance of 32 KiB, and up to 320 bytes of a block header split across calls |
 
@@ -129,9 +133,9 @@ then, and so does the content it gives out before a refusal found at the end of 
 depends on what came before.
 
 Nothing a codec produces comes from memory it did not write in the same call: arrays rented from the
-shared array pool, arrays allocated without clearing, the stack (the libraries skip clearing their
-locals), or what your destination held before. Past `bytesWritten`, a decoder may leave bytes in your
-destination, but only bytes from the input and the content.
+shared array pool, arrays allocated without clearing, the stack (every library but LZ4's, which keeps no
+buffer there, skips clearing its locals), or what your destination held before. Past `bytesWritten`, a
+decoder may leave bytes in your destination, but only bytes from the input and the content.
 
 A dictionary's history is its content. An offset that reaches into the header of a zstd-format
 dictionary is corrupt.
@@ -175,7 +179,7 @@ Three inputs break a specification and are decoded anyway:
 Everywhere else the decoders are at least as strict as their references, and stricter in places: an
 LZ4 match at offset zero, which lz4 copies from whatever its output holds, is refused. The tests compare
 the decoders with libzstd 1.6.0, with zstd's educational decoder, which follows RFC 8878 rather than
-libzstd, with brotli 1.1.1, lz4 1.11.1, liblzma 5.8.4, and zlib-ng.
+libzstd, with brotli 1.1.1, lz4 1.11.1, liblzma 5.8.5, and zlib-ng.
 
 ## What is not guaranteed
 
@@ -198,13 +202,19 @@ BREACH). Only separate calls and streams are isolated from each other. Nothing h
 time.
 
 **Compression costs grow with the level and the input.** A service that lets an untrusted party choose
-either has to bound them itself. What the compressors hold:
+either has to bound them itself. What the compressors hold, once they have compressed an input larger
+than their window; a smaller input takes less:
 
 | Compressor | Memory |
 |:--|:--|
-| `XzCompressor` | at most what liblzma's encoder takes for the same options: about 94 MiB at presets 5 and 6, 674 MiB at preset 9. The hash tables (16 and 64 MiB) from the start, the rest as the input grows. |
+| `ZstdCompressor` | its level's tables: 1 MiB at level 1, 2 MiB at level 3, 11 MiB at level 9, 82 MiB at level 19, 706 MiB at level 22. A larger `WindowLog` and long-distance matching add to it. `CompressAsync` on several threads holds as much for each worker, and the jobs in flight |
+| `ZstdEncoder` | the same and its window: 2 MiB at level 1, 4 MiB at level 3, 15 MiB at level 9, 90 MiB at level 19, 834 MiB at level 22 |
+| `BrotliCompressor`, `BrotliStreamEncoder` | with the default window, 4 MiB: under 2 MiB at qualities 0 and 1, 43 MiB at 4, 73 MiB at 9, 153 MiB at 11. With the largest, 16 MiB: 106 MiB at quality 4, 139 MiB at 9, up to 373 MiB at 10 and 11 |
+| `Lz4Compressor` | 48 KiB up to level 1, 256 KiB at levels 2 to 9, 320 KiB from level 10 |
+| `XzCompressor`, `LzmaEncoder`, `LzmaRawEncoder` | at most what liblzma's encoder takes for the same options: about 94 MiB at presets 5 and 6, 674 MiB at preset 9. The hash tables (16 and 64 MiB) from the start, the rest as the input grows. |
 | `XzEncoder`, `XzStream`, `XzCompressor.CompressAsync` on several threads | the degree's compressors and up to twice the degree's blocks with their output: some 1.5 GiB at preset 6 on 8 threads. The degree bounds it, as it bounds liblzma's `lzma_stream_encoder_mt`; with 0 or less it is the machine's processor count. |
 | `Lz4FrameCompressor` | its level's tables and one block, whatever the source's size |
+| `Lz4FrameEncoder` | the same and the blocks it gathers: some 0.5 MiB with 64 KiB blocks, 8.4 MiB with 4 MiB blocks. A destination smaller than `GetMaxCompressedLength` leaves the call's output waiting in the encoder, as large as the call's source at most |
 | `ZlibCompressor` | 330 KiB with the default level, window and memory level, 460 KiB at most: its hash table, its chains and a block's symbols |
 | `ZlibStreamEncoder` | 450 KiB with the defaults, 590 KiB at most: the same, plus 64 KiB input and output buffers |
 

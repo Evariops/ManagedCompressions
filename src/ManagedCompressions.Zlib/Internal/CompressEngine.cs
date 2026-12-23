@@ -167,7 +167,7 @@ internal sealed unsafe partial class CompressEngine
                 {
                     // A source near int.MaxValue bytes long takes the positions past PositionLimit: they
                     // are brought down on the way, and the block goes on where the search stopped.
-                    if (position > PositionLimit - _base)
+                    if ((long)position + _base > PositionLimit)
                     {
                         Rebase(position + _base);
                     }
