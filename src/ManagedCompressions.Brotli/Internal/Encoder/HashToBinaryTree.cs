@@ -319,13 +319,14 @@ internal unsafe partial struct HashToBinaryTree
             }
         }
 
+        nuint minLen = Math.Max(4, bestLen + 1);
+        nuint maxLen = Math.Min(StaticDictionaryLut.MaxStaticDictionaryMatchLen, maxLength);
+        if (minLen <= maxLen)
         {
             uint* dictMatches = stackalloc uint[StaticDictionaryLut.MaxStaticDictionaryMatchLen + 1];
             new Span<uint>(dictMatches, StaticDictionaryLut.MaxStaticDictionaryMatchLen + 1).Fill(StaticDictionaryLut.InvalidMatch);
-            nuint minLen = Math.Max(4, bestLen + 1);
             if (StaticDictionaryLut.FindAllStaticDictionaryMatches(data + curIxMasked, minLen, maxLength, dictMatches))
             {
-                nuint maxLen = Math.Min(StaticDictionaryLut.MaxStaticDictionaryMatchLen, maxLength);
                 for (nuint l = minLen; l <= maxLen; ++l)
                 {
                     uint dictId = dictMatches[l];
