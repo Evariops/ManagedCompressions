@@ -13,9 +13,9 @@ namespace ManagedCompressions.Zlib.Internal;
 /// <remarks>
 /// <para>
 /// Far from the ends of the source and of the destination, <see cref="FastLoop"/> decodes without
-/// counting either: each of its turns reads at most 15 bytes and writes at most 291, so it runs while
-/// <see cref="FastInputMargin"/> and <see cref="FastOutputMargin"/> are left, and its copies may write
-/// past a match into the margin. Near either end, <see cref="CarefulLoop"/> takes one item at a time,
+/// counting either: each of its turns reads at most 15 bytes and writes at most 34 besides a match, so it
+/// runs while <see cref="FastInputMargin"/> and <see cref="FastOutputMargin"/> are left, and its copies may
+/// write past a match into the margin. A match that would leave less is given back to the caller. Near either end, <see cref="CarefulLoop"/> takes one item at a time,
 /// and checks that its bits have arrived and that there is room for it.
 /// </para>
 /// <para>
@@ -30,15 +30,14 @@ internal sealed unsafe partial class DecodeEngine
     /// <summary>Two refills a turn, the first moving 7 bytes at most, the second reading 8.</summary>
     private const int FastInputMargin = 16;
 
-    /// <summary>Two literals and a match of 258 bytes, whose copy writes up to 31 bytes past it.</summary>
-    private const int FastOutputMargin = 2 + 258 + 32;
-
+    /// <summary>Two literals before a match, and the 31 bytes at most that its copy writes past it.</summary>
+    private const int FastOutputMargin = 2 + 32;
 
     /// <summary>What the loops return when the margins are reached: the careful loop goes on.</summary>
     private const ZlibError MarginReached = (ZlibError)(-1);
 
-    /// <summary>What the fast loop returns at a match that reaches before the destination's start.</summary>
-    private const ZlibError ReachesBack = (ZlibError)(-2);
+    /// <summary>What the fast loop returns at a match that reaches before the destination's start, or near its end.</summary>
+    private const ZlibError MatchGivenBack = (ZlibError)(-2);
 
     private const uint LiteralRootMask = (1u << LiteralRootBits) - 1;
     private const uint DistanceRootMask = (1u << DistanceRootBits) - 1;
@@ -67,22 +66,19 @@ internal sealed unsafe partial class DecodeEngine
             ? new Codes(Pointer(FixedLiterals), 0, Pointer(FixedDistances), 0)
             : new Codes(Pointer(_literalTable), _literalSubtableMask, Pointer(_distanceTable), _distanceSubtableMask);
         ZlibError result;
-        for (;;)
+        while ((result = FastLoop(ref c, in codes, out nuint length, out nuint distance)) == MatchGivenBack)
         {
-            result = FastLoop(ref c, in codes, out nuint length, out nuint distance);
-            if (result != ReachesBack)
-            {
-                break;
-            }
-
-            // A match that starts before the destination's start: from the history, if it holds that far.
-            if (distance - (nuint)(c.Out - c.OutStart) > (nuint)_historyHave)
+            // From the history, if the match starts before the destination's start and the history holds that far.
+            if (distance > (nuint)(c.Out - c.OutStart) + (nuint)_historyHave)
             {
                 return ZlibError.InvalidDistanceTooFarBack;
             }
 
-            CopyFromHistory(c.Out, c.OutStart, distance, length);
-            c.Out += length;
+            result = CopyWithin(ref c, distance, length);
+            if (result != ZlibError.None)
+            {
+                return result;
+            }
         }
 
         return result == MarginReached ? CarefulLoop(ref c, in codes) : result;
@@ -91,7 +87,7 @@ internal sealed unsafe partial class DecodeEngine
     /// <summary>
     /// The symbols, while the margins last, without counting the source or the destination. The cursor
     /// is copied into locals, which the JIT keeps in registers: the loop calls nothing, and leaves for
-    /// what is rare, a match that reaches before the destination's start included.
+    /// what is rare, a match that reaches before the destination's start or near its end included.
     /// </summary>
     /// <remarks>
     /// After a match, the buffer is refilled and the next entry looked up before the match is copied: the
@@ -99,7 +95,7 @@ internal sealed unsafe partial class DecodeEngine
     /// </remarks>
     /// <returns>
     /// <see cref="ZlibError.None"/> at the end of the block, <see cref="MarginReached"/>,
-    /// <see cref="ReachesBack"/> with the match it stopped at, taken but not written, or the check that
+    /// <see cref="MatchGivenBack"/> with the match it stopped at, taken but not written, or the check that
     /// failed.
     /// </returns>
     private static ZlibError FastLoop(ref Cursor c, in Codes codes, out nuint matchLength, out nuint matchDistance)
@@ -239,11 +235,11 @@ internal sealed unsafe partial class DecodeEngine
             bits >>= (int)d;
             count -= (int)(d & 0xFF);
             nuint distance = (d >> 16) + Extra(saved, d);
-            if (distance > (nuint)(outNext - outStart))
+            if (distance > (nuint)(outNext - outStart) || outNext + length > outLimit)
             {
                 matchLength = length;
                 matchDistance = distance;
-                result = ReachesBack;
+                result = MatchGivenBack;
                 break;
             }
 
@@ -374,8 +370,7 @@ internal sealed unsafe partial class DecodeEngine
             nuint distance = Value(d) + Extra(rest, d);
 
             // zlib-ng looks for room before it looks back: a full destination stops it first.
-            nuint room = (nuint)(c.OutEnd - c.Out);
-            if (room == 0)
+            if (c.Out == c.OutEnd)
             {
                 result = ZlibError.DestinationTooSmall;
                 break;
@@ -389,13 +384,9 @@ internal sealed unsafe partial class DecodeEngine
 
             bits = rest >> distanceBits;
             count = restCount - distanceBits;
-            nuint n = Math.Min(length, room);
-            Copy(ref c, distance, n);
-            if (n < length)
+            result = CopyWithin(ref c, distance, length);
+            if (result != ZlibError.None)
             {
-                _matchLeft = (int)(length - n);
-                _matchDistance = (int)distance;
-                result = ZlibError.DestinationTooSmall;
                 break;
             }
         }
@@ -421,6 +412,23 @@ internal sealed unsafe partial class DecodeEngine
         Bmi2.X64.IsSupported
             ? (uint)(Bmi2.X64.ZeroHighBits(bits, entry) >> (int)(entry >> 8))
             : (uint)((bits & ((1UL << (int)entry) - 1)) >> (int)(entry >> 8));
+
+    /// <summary>
+    /// Writes a match, or the start of it the destination has room for: the rest is kept for the next call.
+    /// </summary>
+    private ZlibError CopyWithin(ref Cursor c, nuint distance, nuint length)
+    {
+        nuint n = Math.Min(length, (nuint)(c.OutEnd - c.Out));
+        Copy(ref c, distance, n);
+        if (n == length)
+        {
+            return ZlibError.None;
+        }
+
+        _matchLeft = (int)(length - n);
+        _matchDistance = (int)distance;
+        return ZlibError.DestinationTooSmall;
+    }
 
     /// <summary>Writes <paramref name="length"/> bytes of a match exactly, from the destination or the history before it.</summary>
     private void Copy(ref Cursor c, nuint distance, nuint length)

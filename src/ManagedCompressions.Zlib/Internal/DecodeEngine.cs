@@ -38,7 +38,7 @@ internal sealed unsafe partial class DecodeEngine
     private readonly uint[] _codeLengthTable = Pinned<uint>(DecodeTable.CodeLengthTableSize);
 
     /// <summary>A dynamic block's code lengths: 286 literal/length codes and 30 distance codes at most.</summary>
-    private readonly byte[] _lengths = new byte[286 + 30];
+    private readonly byte[] _lengths = Pinned<byte>(286 + 30 + RoomForARun);
 
     /// <summary>The masks of the bits past the root that index the dynamic tables' subtables, as <see cref="DecodeTable.Build"/> leaves them.</summary>
     private uint _literalSubtableMask;

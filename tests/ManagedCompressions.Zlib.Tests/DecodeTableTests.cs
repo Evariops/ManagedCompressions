@@ -257,7 +257,13 @@ public sealed class DecodeTableTests
         uint lengthBits = ((uint)length << 8) | (uint)length;
         return kind switch
         {
-            DecodeTable.Kind.CodeLengths => ((uint)symbol << 16) | lengthBits,
+            DecodeTable.Kind.CodeLengths when symbol < 16 => ((uint)symbol << 16) | (1u << 20) | lengthBits,
+            DecodeTable.Kind.CodeLengths => symbol switch
+            {
+                16 => (1u << 24) | (3u << 20) | (lengthBits + 2),
+                17 => (3u << 20) | (lengthBits + 3),
+                _ => (11u << 20) | (lengthBits + 7),
+            },
             DecodeTable.Kind.Literals when symbol < 256 => DecodeTable.LiteralFlag | ((uint)symbol << 16) | lengthBits,
             DecodeTable.Kind.Literals when symbol == 256 => DecodeTable.SpecialFlag | DecodeTable.EndOfBlockFlag | lengthBits,
             DecodeTable.Kind.Literals => ((uint)DecodeTable.LengthBase[symbol - 257] << 16) | (((uint)length << 8) | (uint)(length + DecodeTable.LengthExtra[symbol - 257])),
