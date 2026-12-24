@@ -786,7 +786,7 @@ internal sealed unsafe partial class LzWindow
                 count = 1;
                 if (lenBest == lenLimit)
                 {
-                    BtSkipFunc(lenLimit, pos, cur, curMatch, son);
+                    BtFind(lenLimit, pos, cur, curMatch, son, null, lenLimit);
                     MovePos();
                     return 1;
                 }
@@ -849,7 +849,7 @@ internal sealed unsafe partial class LzWindow
                 m[count - 1].Len = lenBest;
                 if (lenBest == lenLimit)
                 {
-                    BtSkipFunc(lenLimit, pos, cur, curMatch, son);
+                    BtFind(lenLimit, pos, cur, curMatch, son, null, lenLimit);
                     MovePos();
                     return count;
                 }
@@ -916,132 +916,78 @@ internal sealed unsafe partial class LzWindow
                     PrefetchNext(cur, pos, hash, son, tree: true);
                 }
 
-                BtSkipFunc(lenLimit, pos, cur, curMatch, son);
+                BtFind(lenLimit, pos, cur, curMatch, son, null, lenLimit);
                 MovePos();
             }
             while (--amount != 0);
         }
     }
 
-    /// <summary>The binary tree's matches, the tree rebuilt around the position: <c>bt_find_func</c>.</summary>
-    private LzmaMatch* BtFind(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son, LzmaMatch* matches, uint lenBest)
+    /// <summary>
+    /// The binary tree's matches longer than <paramref name="lenBest"/>, the tree rebuilt around the position:
+    /// <c>bt_find_func</c>; and <c>bt_skip_func</c> when that is the limit, which leaves none to keep.
+    /// </summary>
+    private LzmaMatch* BtFind(uint lenLimit, uint pos, byte* cur, uint candidate, uint* son, LzmaMatch* matches, uint lenBest)
     {
-        uint depth = Depth;
-        uint cyclicPos = CyclicPos;
         uint cyclicSize = CyclicSize;
-        Bounds.Range((nint)(cyclicPos << 1), 2, _son.Length);
-        uint* ptr0 = son + (cyclicPos << 1) + 1;
-        uint* ptr1 = son + (cyclicPos << 1);
-        uint len0 = 0;
-        uint len1 = 0;
-        while (true)
+        uint origin = pos - CyclicPos;
+        byte* window = cur - pos;
+        Bounds.Range((nint)(CyclicPos << 1), 2, _son.Length);
+        uint* before = son + ((nuint)CyclicPos << 1);
+        uint* after = before + 1;
+        uint beforeLen = 0;
+        uint afterLen = 0;
+        for (uint depth = Depth; depth != 0 && pos - candidate < cyclicSize; depth--)
         {
-            uint delta = pos - curMatch;
-            if (depth-- == 0 || delta >= cyclicSize)
+            // SAFETY: a candidate less than the cycle back is a position the window filled, whose node the
+            // table has, grown with the positions (Grow); before and after point into such nodes. The window
+            // keeps CompareExtra bytes after the input: a read of eight below the limit ends within them.
+            uint* node = NodeOf(son, candidate, origin, cyclicSize);
+            Bounds.Range((nint)(node - son), 2, _son.Length);
+            byte* pb = window + candidate;
+            uint len = Math.Min(afterLen, beforeLen);
+            ulong differ = Unsafe.ReadUnaligned<ulong>(pb + len) ^ Unsafe.ReadUnaligned<ulong>(cur + len);
+            len = differ != 0
+                ? len + ((uint)BitOperations.TrailingZeroCount(differ) >> 3)
+                : CompareLength(pb, cur, len + sizeof(ulong), lenLimit);
+            if (len > lenBest)
             {
-                *ptr0 = 0;
-                *ptr1 = 0;
-                return matches;
-            }
-
-            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
-
-            // SAFETY: a candidate less than the cycle back is a position the window filled, whose pair
-            // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
-            Bounds.Range((nint)(link << 1), 2, _son.Length);
-            uint* pair = son + (link << 1);
-            byte* pb = cur - delta;
-            uint len = Math.Min(len0, len1);
-            if (pb[len] == cur[len])
-            {
-                len = CompareLength(pb, cur, len + 1, lenLimit);
-                if (lenBest < len)
+                len = Math.Min(len, lenLimit);
+                if (len > lenBest)
                 {
                     lenBest = len;
                     matches->Len = len;
-                    matches->Dist = delta - 1;
+                    matches->Dist = pos - candidate - 1;
                     ++matches;
-                    if (len == lenLimit)
-                    {
-                        *ptr1 = pair[0];
-                        *ptr0 = pair[1];
-                        return matches;
-                    }
                 }
+            }
+
+            if (len >= lenLimit)
+            {
+                *before = node[0];
+                *after = node[1];
+                return matches;
             }
 
             if (pb[len] < cur[len])
             {
-                *ptr1 = curMatch;
-                ptr1 = pair + 1;
-                curMatch = *ptr1;
-                len1 = len;
+                *before = candidate;
+                before = node + 1;
+                candidate = *before;
+                beforeLen = len;
             }
             else
             {
-                *ptr0 = curMatch;
-                ptr0 = pair;
-                curMatch = *ptr0;
-                len0 = len;
+                *after = candidate;
+                after = node;
+                candidate = *after;
+                afterLen = len;
             }
         }
-    }
 
-    /// <summary>The binary tree rebuilt around the position, no match kept: <c>bt_skip_func</c>.</summary>
-    private void BtSkipFunc(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son)
-    {
-        uint depth = Depth;
-        uint cyclicPos = CyclicPos;
-        uint cyclicSize = CyclicSize;
-        Bounds.Range((nint)(cyclicPos << 1), 2, _son.Length);
-        uint* ptr0 = son + (cyclicPos << 1) + 1;
-        uint* ptr1 = son + (cyclicPos << 1);
-        uint len0 = 0;
-        uint len1 = 0;
-        while (true)
-        {
-            uint delta = pos - curMatch;
-            if (depth-- == 0 || delta >= cyclicSize)
-            {
-                *ptr0 = 0;
-                *ptr1 = 0;
-                return;
-            }
-
-            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
-
-            // SAFETY: a candidate less than the cycle back is a position the window filled, whose pair
-            // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
-            Bounds.Range((nint)(link << 1), 2, _son.Length);
-            uint* pair = son + (link << 1);
-            byte* pb = cur - delta;
-            uint len = Math.Min(len0, len1);
-            if (pb[len] == cur[len])
-            {
-                len = CompareLength(pb, cur, len + 1, lenLimit);
-                if (len == lenLimit)
-                {
-                    *ptr1 = pair[0];
-                    *ptr0 = pair[1];
-                    return;
-                }
-            }
-
-            if (pb[len] < cur[len])
-            {
-                *ptr1 = curMatch;
-                ptr1 = pair + 1;
-                curMatch = *ptr1;
-                len1 = len;
-            }
-            else
-            {
-                *ptr0 = curMatch;
-                ptr0 = pair;
-                curMatch = *ptr0;
-                len0 = len;
-            }
-        }
+        *before = 0;
+        *after = 0;
+        return matches;
     }
 
     private static uint[] BuildHashTable()
