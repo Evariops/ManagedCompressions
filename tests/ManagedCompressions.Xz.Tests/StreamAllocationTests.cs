@@ -114,6 +114,40 @@ public sealed class StreamAllocationTests
         }
     }
 
+    /// <summary>
+    /// A stream refused for its underlying stream, null or that cannot be read, takes no codec from the
+    /// pool: the decoder the stream before it put back is there for the stream after.
+    /// </summary>
+    [Fact]
+    public void A_refused_stream_takes_no_codec_from_the_pool()
+    {
+        var xzOptions = new XzDecompressionOptions { MaxParallelMemory = 123_456_789 };
+        var lzmaOptions = new XzDecompressionOptions { MaxDictionarySize = 123_456_789 };
+        byte[] data = StreamAllocations.Content(1 << 10);
+        Check(s => new XzStream(s, xzOptions), StreamAllocations.Compress(s => new XzStream(s, CompressionLevel.Fastest, leaveOpen: true), data));
+        Check(s => new LzmaStream(s, lzmaOptions), StreamAllocations.Compress(s => new LzmaStream(s, CompressionLevel.Fastest, leaveOpen: true), data));
+
+        static void Check(Func<Stream, Stream> open, byte[] file)
+        {
+            object kept;
+            using (Stream first = open(new MemoryStream(file)))
+            {
+                first.CopyTo(Stream.Null);
+                kept = Decoder(first);
+            }
+
+            var unreadable = new MemoryStream(file);
+            unreadable.Dispose();
+            Assert.Throws<ArgumentException>(() => open(unreadable));
+            Assert.Throws<ArgumentNullException>(() => open(null!));
+            using Stream next = open(new MemoryStream(file));
+            Assert.Same(kept, Decoder(next));
+        }
+
+        static object Decoder(Stream stream) =>
+            stream.GetType().GetField("_decoder", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(stream)!;
+    }
+
     [Theory]
     [InlineData(CompressionLevel.Fastest, 1 << 10)]
     [InlineData(CompressionLevel.Fastest, 64 << 10)]
