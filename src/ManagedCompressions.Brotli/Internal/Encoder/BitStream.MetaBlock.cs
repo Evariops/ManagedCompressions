@@ -71,18 +71,33 @@ internal static unsafe partial class BitStream
         return code;
     }
 
-    /// <summary>brotli's <c>StoreCommandExtra</c>: the extra bits of the insert and copy lengths.</summary>
+    /// <summary>
+    /// A command's symbol, whose code and its depth, from bit 16, are <paramref name="code"/>, and brotli's
+    /// <c>StoreCommandExtra</c>: the extra bits of the insert and copy lengths.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreCommandExtra(Command* cmd, ref BitSink sink)
+    private static void StoreCommand(Command* cmd, uint code, ref BitSink sink)
     {
-        uint copyLenCode = Commands.CopyLenCode(cmd);
-        uint insCode = Commands.GetInsertLengthCode(cmd->InsertLen);
-        uint copyCode = Commands.GetCopyLengthCode(copyLenCode);
-        uint insNumExtra = Commands.GetInsertExtra(insCode);
-        ulong insExtraVal = cmd->InsertLen - Commands.GetInsertBase(insCode);
-        ulong copyExtraVal = copyLenCode - Commands.GetCopyBase(copyCode);
-        ulong bits = (copyExtraVal << (int)insNumExtra) | insExtraVal;
-        sink.Write((int)(insNumExtra + Commands.GetCopyExtra(copyCode)), bits);
+        ulong lengths = Commands.Lengths(cmd->CmdPrefix);
+        ulong bits = Commands.ExtraBits(cmd, lengths, out int count);
+        int depth = (int)(code >> 16);
+        if (count <= 56 - 15)
+        {
+            sink.Write(depth + count, (code & 0xFFFF) | (bits << depth));
+        }
+        else
+        {
+            sink.Write(depth, code & 0xFFFF);
+            sink.Write(count, bits);
+        }
+    }
+
+    /// <summary>A command's distance: the symbol, as in <see cref="StoreCommand"/>, and its extra bits, 24 at most.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void StoreDistance(Command* cmd, uint code, ref BitSink sink)
+    {
+        int depth = (int)(code >> 16);
+        sink.Write(depth + (cmd->DistPrefix >> 10), (code & 0xFFFF) | ((ulong)cmd->DistExtra << depth));
     }
 
     /// <summary>
@@ -334,7 +349,7 @@ internal static unsafe partial class BitStream
 
     /// <summary>
     /// brotli's <c>BlockSplitCode</c> and <c>BlockEncoder</c>: the codes of a category's block switches,
-    /// and of its symbols, a code a block type.
+    /// and of its symbols, a code a block type, or a context of one.
     /// </summary>
     private struct BlockEncoder
     {
@@ -350,10 +365,17 @@ internal static unsafe partial class BitStream
         public byte* LengthDepths;
         public ushort* LengthBits;
         public nuint BlockIx;
+
+        // The codes, each with its depth from bit 16, HistogramLength of them a histogram, and the map of the
+        // contexts, 1 << ContextBits of them a type, to the histograms: null when a type is a histogram.
+        public uint* Codes;
+        public uint* ContextMap;
+        public int ContextBits;
+
+        // The current block's: its symbols left, its codes or its contexts.
         public nuint BlockLen;
-        public nuint EntropyIx;
-        public byte* Depths;
-        public ushort* Bits;
+        public uint* BlockCodes;
+        public uint* BlockContexts;
 
         /// <summary>brotli's <c>InitBlockEncoder</c>; the codes live in <paramref name="codes"/>.</summary>
         public void Init(nuint histogramLength, BlockSplit split, byte* codes)
@@ -371,9 +393,14 @@ internal static unsafe partial class BitStream
             LengthDepths = TypeDepths + MaxBlockTypeSymbols;
             BlockIx = 0;
             BlockLen = split.NumBlocks == 0 ? 0 : split.Lengths[0];
-            EntropyIx = 0;
-            Depths = null;
-            Bits = null;
+        }
+
+        /// <summary>The first block's codes, from all the codes and the context map, if any.</summary>
+        public void Start(uint* codes, uint* contextMap, int contextBits)
+        {
+            Codes = BlockCodes = codes;
+            ContextMap = BlockContexts = contextMap;
+            ContextBits = contextBits;
         }
 
         /// <summary>The bytes of the block switch codes an encoder keeps.</summary>
@@ -442,56 +469,35 @@ internal static unsafe partial class BitStream
     }
 
     /// <summary>brotli's <c>BuildAndStoreEntropyCodes</c>: a code for each histogram.</summary>
-    private static void BuildAndStoreEntropyCodes<THistogram>(ref BlockEncoder self, MetaBlockStorage arena, int category, THistogram* histograms, nuint histogramsSize, int alphabetSize, HuffmanTree* tree, ref int storageIx, byte* storage)
+    private static void BuildAndStoreEntropyCodes<THistogram>(ref BlockEncoder self, MetaBlockStorage arena, int category, THistogram* histograms, nuint histogramsSize, uint* contextMap, nuint contextMapSize, int contextBits, int alphabetSize, HuffmanTree* tree, ref int storageIx, byte* storage)
         where THistogram : unmanaged, IHistogram
     {
-        nuint tableSize = histogramsSize * self.HistogramLength;
-        self.Depths = arena.Depths(category, tableSize);
-        self.Bits = arena.Bits(category, tableSize);
-        for (nuint i = 0; i < histogramsSize; ++i)
+        uint* codes = arena.SymbolCodes(category, histogramsSize * self.HistogramLength);
+        byte* depths = arena.SymbolDepths;
+        ushort* bits = arena.SymbolBits;
+        self.Start(codes, contextMapSize == 0 ? null : contextMap, contextBits);
+        for (nuint i = 0; i < histogramsSize; ++i, codes += self.HistogramLength)
         {
-            nuint ix = i * self.HistogramLength;
-            BuildAndStoreHuffmanTree(Histogram.Data(histograms + i), (int)self.HistogramLength, alphabetSize, tree, self.Depths + ix, self.Bits + ix, ref storageIx, storage);
+            BuildAndStoreHuffmanTree(Histogram.Data(histograms + i), (int)self.HistogramLength, alphabetSize, tree, depths, bits, ref storageIx, storage);
+            BitWriter.CombineCodes(depths, bits, codes, (int)self.HistogramLength);
         }
     }
 
-    /// <summary>brotli's <c>StoreSymbol</c>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreSymbol(ref BlockEncoder self, nuint symbol, ref BitSink sink)
+    /// <summary>
+    /// The block switch of brotli's <c>StoreSymbol</c> and <c>StoreSymbolWithContext</c>, into the sink returned:
+    /// by value, as a reference to the caller's would keep it in memory.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static BitSink NextBlock(ref BlockEncoder self, BitSink sink)
     {
-        if (self.BlockLen == 0)
-        {
-            nuint blockIx = ++self.BlockIx;
-            uint blockLen = self.BlockLengths[blockIx];
-            byte blockType = self.BlockTypes[blockIx];
-            self.BlockLen = blockLen;
-            self.EntropyIx = blockType * self.HistogramLength;
-            StoreBlockSwitch(ref self, blockLen, blockType, false, ref sink);
-        }
-
-        --self.BlockLen;
-        nuint ix = self.EntropyIx + symbol;
-        sink.Write(self.Depths[ix], self.Bits[ix]);
-    }
-
-    /// <summary>brotli's <c>StoreSymbolWithContext</c>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void StoreSymbolWithContext(ref BlockEncoder self, nuint symbol, nuint context, uint* contextMap, ref BitSink sink, int contextBits)
-    {
-        if (self.BlockLen == 0)
-        {
-            nuint blockIx = ++self.BlockIx;
-            uint blockLen = self.BlockLengths[blockIx];
-            byte blockType = self.BlockTypes[blockIx];
-            self.BlockLen = blockLen;
-            self.EntropyIx = (nuint)blockType << contextBits;
-            StoreBlockSwitch(ref self, blockLen, blockType, false, ref sink);
-        }
-
-        --self.BlockLen;
-        nuint histoIx = contextMap[self.EntropyIx + context];
-        nuint ix = (histoIx * self.HistogramLength) + symbol;
-        sink.Write(self.Depths[ix], self.Bits[ix]);
+        nuint blockIx = ++self.BlockIx;
+        uint blockLen = self.BlockLengths[blockIx];
+        byte blockType = self.BlockTypes[blockIx];
+        self.BlockLen = blockLen;
+        self.BlockCodes = self.Codes + (blockType * self.HistogramLength);
+        self.BlockContexts = self.ContextMap + ((nuint)blockType << self.ContextBits);
+        StoreBlockSwitch(ref self, blockLen, blockType, false, ref sink);
+        return sink;
     }
 
     /// <summary>brotli's <c>BrotliStoreMetaBlock</c>: a meta-block with its block splits and context maps.</summary>
@@ -501,7 +507,6 @@ internal static unsafe partial class BitStream
         nuint pos = startPos;
         int numDistanceSymbols = (int)dist.AlphabetSizeMax;
         nuint numEffectiveDistanceSymbols = dist.AlphabetSizeLimit;
-        byte* literalContextLut = ContextLut(literalContextMode);
         StoreCompressedMetaBlockHeader(isLast, length, ref storageIx, storage);
         HuffmanTree* tree = arena.Tree;
         BlockEncoder literalEnc = default;
@@ -538,34 +543,79 @@ internal static unsafe partial class BitStream
             EncodeContextMap(arena, mb.DistanceContextMap, mb.DistanceContextMapSize, mb.DistanceHistogramsSize, tree, ref storageIx, storage);
         }
 
-        BuildAndStoreEntropyCodes(ref literalEnc, arena, 0, mb.LiteralHistograms, mb.LiteralHistogramsSize, Prefix.NumLiteralSymbols, tree, ref storageIx, storage);
-        BuildAndStoreEntropyCodes(ref commandEnc, arena, 1, mb.CommandHistograms, mb.CommandHistogramsSize, Prefix.NumCommandSymbols, tree, ref storageIx, storage);
-        BuildAndStoreEntropyCodes(ref distanceEnc, arena, 2, mb.DistanceHistograms, mb.DistanceHistogramsSize, numDistanceSymbols, tree, ref storageIx, storage);
+        BuildAndStoreEntropyCodes(ref literalEnc, arena, 0, mb.LiteralHistograms, mb.LiteralHistogramsSize, mb.LiteralContextMap, mb.LiteralContextMapSize, Prefix.LiteralContextBits, Prefix.NumLiteralSymbols, tree, ref storageIx, storage);
+        BuildAndStoreEntropyCodes(ref commandEnc, arena, 1, mb.CommandHistograms, mb.CommandHistogramsSize, null, 0, 0, Prefix.NumCommandSymbols, tree, ref storageIx, storage);
+        BuildAndStoreEntropyCodes(ref distanceEnc, arena, 2, mb.DistanceHistograms, mb.DistanceHistogramsSize, mb.DistanceContextMap, mb.DistanceContextMapSize, Prefix.DistanceContextBits, numDistanceSymbols, tree, ref storageIx, storage);
 
-        var sink = new BitSink(storageIx, storage);
-        for (nuint i = 0; i < numCommands; ++i)
+        storageIx = StoreSymbols(ref literalEnc, ref commandEnc, ref distanceEnc, input, startPos, mask, prevByte, prevByte2, ContextLut(literalContextMode), commands, numCommands, storageIx, storage);
+        if (isLast)
         {
-            Command* cmd = commands + i;
-            StoreSymbol(ref commandEnc, cmd->CmdPrefix, ref sink);
-            StoreCommandExtra(cmd, ref sink);
-            if (mb.LiteralContextMapSize == 0)
+            BitWriter.JumpToByteBoundary(ref storageIx, storage);
+        }
+    }
+
+    /// <summary>
+    /// The commands, literals and distances of <see cref="StoreMetaBlock"/>: the bit position past them. In a
+    /// method of its own, with what each symbol uses in locals and the encoders for the block switches only, so
+    /// that the JIT keeps the loops in registers.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int StoreSymbols(ref BlockEncoder literalEnc, ref BlockEncoder commandEnc, ref BlockEncoder distanceEnc, byte* input, nuint pos, nuint mask, byte prevByte, byte prevByte2, byte* contextLut, Command* commands, nuint numCommands, int storageIx, byte* storage)
+    {
+        nuint literalsLeft = literalEnc.BlockLen;
+        nuint commandsLeft = commandEnc.BlockLen;
+        nuint distancesLeft = distanceEnc.BlockLen;
+        uint* commandCodes = commandEnc.BlockCodes;
+        var sink = new BitSink(storageIx, storage);
+        for (Command* cmd = commands; cmd < commands + numCommands; ++cmd)
+        {
+            if (commandsLeft == 0)
             {
-                for (nuint j = cmd->InsertLen; j != 0; --j)
-                {
-                    StoreSymbol(ref literalEnc, input[pos & mask], ref sink);
-                    ++pos;
-                }
+                sink = NextBlock(ref commandEnc, sink);
+                commandsLeft = commandEnc.BlockLen;
+                commandCodes = commandEnc.BlockCodes;
             }
-            else
+
+            --commandsLeft;
+            StoreCommand(cmd, commandCodes[cmd->CmdPrefix], ref sink);
+            for (nuint left = cmd->InsertLen; left != 0;)
             {
-                for (nuint j = cmd->InsertLen; j != 0; --j)
+                if (literalsLeft == 0)
                 {
-                    nuint context = (nuint)(literalContextLut[prevByte] | literalContextLut[256 + prevByte2]);
-                    byte literal = input[pos & mask];
-                    StoreSymbolWithContext(ref literalEnc, literal, context, mb.LiteralContextMap, ref sink, Prefix.LiteralContextBits);
-                    prevByte2 = prevByte;
-                    prevByte = literal;
-                    ++pos;
+                    sink = NextBlock(ref literalEnc, sink);
+                    literalsLeft = literalEnc.BlockLen;
+                }
+
+                nuint run = Math.Min(left, literalsLeft);
+                literalsLeft -= run;
+                left -= run;
+                nuint end = pos + run;
+                uint* contexts = literalEnc.BlockContexts;
+                if (literalEnc.ContextMap == null)
+                {
+                    uint* codes = literalEnc.BlockCodes;
+                    for (; pos < end; ++pos)
+                    {
+                        uint code = codes[input[pos & mask]];
+                        sink.Write((int)(code >> 16), code & 0xFFFF);
+                    }
+                }
+                else
+                {
+                    uint* codes = literalEnc.Codes;
+                    nuint prev = prevByte;
+                    nuint prev2 = prevByte2;
+                    for (; pos < end; ++pos)
+                    {
+                        nuint context = (nuint)(contextLut[prev] | contextLut[256 + prev2]);
+                        prev2 = prev;
+                        prev = input[pos & mask];
+                        uint code = codes[((nuint)contexts[context] << 8) + prev];
+                        sink.Write((int)(code >> 16), code & 0xFFFF);
+                    }
+
+                    prevByte = (byte)prev;
+                    prevByte2 = (byte)prev2;
                 }
             }
 
@@ -577,29 +627,22 @@ internal static unsafe partial class BitStream
                 prevByte = input[(pos - 1) & mask];
                 if (cmd->CmdPrefix >= 128)
                 {
-                    nuint distCode = (nuint)(cmd->DistPrefix & 0x3FF);
-                    int distNumExtra = cmd->DistPrefix >> 10;
-                    ulong distExtra = cmd->DistExtra;
-                    if (mb.DistanceContextMapSize == 0)
+                    if (distancesLeft == 0)
                     {
-                        StoreSymbol(ref distanceEnc, distCode, ref sink);
-                    }
-                    else
-                    {
-                        nuint context = Commands.DistanceContext(cmd);
-                        StoreSymbolWithContext(ref distanceEnc, distCode, context, mb.DistanceContextMap, ref sink, Prefix.DistanceContextBits);
+                        sink = NextBlock(ref distanceEnc, sink);
+                        distancesLeft = distanceEnc.BlockLen;
                     }
 
-                    sink.Write(distNumExtra, distExtra);
+                    --distancesLeft;
+                    uint* codes = distanceEnc.ContextMap == null
+                        ? distanceEnc.BlockCodes
+                        : distanceEnc.Codes + (distanceEnc.BlockContexts[Commands.DistanceContext(cmd)] * distanceEnc.HistogramLength);
+                    StoreDistance(cmd, codes[cmd->DistPrefix & 0x3FF], ref sink);
                 }
             }
         }
 
-        storageIx = sink.Finish(storage);
-        if (isLast)
-        {
-            BitWriter.JumpToByteBoundary(ref storageIx, storage);
-        }
+        return sink.Finish(storage);
     }
 
     /// <summary>brotli's <c>BuildHistograms</c>.</summary>
@@ -641,8 +684,7 @@ internal static unsafe partial class BitStream
         {
             Command* cmd = commands + i;
             nuint cmdCode = cmd->CmdPrefix;
-            sink.Write(cmdDepth[cmdCode], cmdBits[cmdCode]);
-            StoreCommandExtra(cmd, ref sink);
+            StoreCommand(cmd, cmdBits[cmdCode] | ((uint)cmdDepth[cmdCode] << 16), ref sink);
             nuint j = cmd->InsertLen;
             for (; j >= 3; j -= 3)
             {
@@ -671,10 +713,7 @@ internal static unsafe partial class BitStream
             if (copyLen != 0 && cmd->CmdPrefix >= 128)
             {
                 nuint distCode = (nuint)(cmd->DistPrefix & 0x3FF);
-                int distNumExtra = cmd->DistPrefix >> 10;
-                uint distExtra = cmd->DistExtra;
-                int depth = distDepth[distCode];
-                sink.Write(depth + distNumExtra, distBits[distCode] | ((ulong)distExtra << depth));
+                StoreDistance(cmd, distBits[distCode] | ((uint)distDepth[distCode] << 16), ref sink);
             }
         }
 
@@ -782,8 +821,7 @@ internal sealed unsafe class MetaBlockStorage
     private readonly PinnedBuffer<HuffmanTree> _tree = new();
     private readonly PinnedBuffer<byte> _fixed = new();
     private readonly PinnedBuffer<uint> _rleSymbols = new();
-    private readonly PinnedBuffer<byte>[] _depths = [new(), new(), new()];
-    private readonly PinnedBuffer<ushort>[] _bits = [new(), new(), new()];
+    private readonly PinnedBuffer<uint>[] _symbolCodes = [new(), new(), new()];
     private readonly PinnedBuffer<HistogramLiteral> _literalHistogram = new();
     private readonly PinnedBuffer<HistogramCommand> _commandHistogram = new();
     private readonly PinnedBuffer<HistogramDistance> _distanceHistogram = new();
@@ -795,9 +833,9 @@ internal sealed unsafe class MetaBlockStorage
         get
         {
             long bytes = _tree.Bytes + _fixed.Bytes + _rleSymbols.Bytes + _literalHistogram.Bytes + _commandHistogram.Bytes + _distanceHistogram.Bytes;
-            for (int i = 0; i < _depths.Length; i++)
+            foreach (PinnedBuffer<uint> codes in _symbolCodes)
             {
-                bytes += _depths[i].Bytes + _bits[i].Bytes;
+                bytes += codes.Bytes;
             }
 
             return bytes;
@@ -858,7 +896,12 @@ internal sealed unsafe class MetaBlockStorage
 
     public uint* RleSymbols(nuint size) => _rleSymbols.Ensure(size);
 
-    public byte* Depths(int category, nuint size) => _depths[category].Ensure(size);
+    /// <summary>The codes of the category <paramref name="category"/>'s symbols, combined.</summary>
+    public uint* SymbolCodes(int category, nuint size) => _symbolCodes[category].Ensure(size);
 
-    public ushort* Bits(int category, nuint size) => _bits[category].Ensure(size);
+    /// <summary>The depths of one histogram's symbols, of any category.</summary>
+    public byte* SymbolDepths => CommandDepth;
+
+    /// <summary>The bits of one histogram's symbols, of any category.</summary>
+    public ushort* SymbolBits => CommandBits;
 }
