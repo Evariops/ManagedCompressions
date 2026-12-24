@@ -1329,6 +1329,12 @@ internal sealed unsafe partial class Lz4HighEncoder
         where TLimit : struct, ILimit
         where TExt : struct, IFlag
     {
+        if (!TExt.On && !_usingDictCtx)
+        {
+            // SAFETY: the tables hold positions of the prefix, which are read, or ones before it, which are not.
+            return CompressMidAlone<TLimit>(_hashTable, _prefixStart - _prefixIndex, _prefixIndex, src, srcSize, dst, maxOutputSize);
+        }
+
         uint* hash4Table = _hashTable;
         uint* hash8Table = _hashTable + MidHashTableSize;
         byte* ip = src;
