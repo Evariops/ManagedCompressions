@@ -29,6 +29,12 @@ internal sealed unsafe class BlockSplitter
     private const int HistogramsPerBatch = 64;
     private const int ClustersPerBatch = 16;
 
+    /// <summary>The codes whose costs are computed at once: a byte of the switches.</summary>
+    private const int CodesAtOnce = 8;
+
+    /// <summary>More than any cost: a missing code's.</summary>
+    private const double NoCode = 1e99;
+
     private readonly PinnedBuffer<byte> _literals = new();
     private readonly PinnedBuffer<ushort> _codes = new();
     private readonly PinnedBuffer<byte> _histograms = new();
@@ -216,8 +222,10 @@ internal sealed unsafe class BlockSplitter
             return 1;
         }
 
-        // The bits of each symbol in each code: 2 + log2(total) for a symbol a code lacks.
-        new Span<double>(insertCost, (int)(alphabetSize * numHistograms)).Clear();
+        // The bits of each symbol in each code: 2 + log2(total) for a symbol a code lacks. The codes there are
+        // not, up to a whole number of vectors, cost too much to be the cheapest.
+        nuint width = CodesWidth(numHistograms);
+        new Span<double>(insertCost, (int)(alphabetSize * width)).Fill(NoCode);
         for (nuint i = 0; i < numHistograms; ++i)
         {
             insertCost[i] = FastLog.FastLog2((uint)*Histogram.TotalCount(histograms + i));
@@ -228,27 +236,20 @@ internal sealed unsafe class BlockSplitter
             --i;
             for (nuint j = 0; j < numHistograms; ++j)
             {
-                insertCost[(i * numHistograms) + j] = insertCost[j] - BitCost(Histogram.Data(histograms + j)[i]);
+                insertCost[(i * width) + j] = insertCost[j] - BitCost(Histogram.Data(histograms + j)[i]);
             }
         }
 
-        new Span<double>(cost, (int)numHistograms).Clear();
-        new Span<byte>(switchSignal, (int)(length * bitmapLen)).Clear();
+        new Span<double>(cost, (int)width).Clear();
         for (nuint byteIx = 0; byteIx < length; ++byteIx)
         {
             nuint ix = byteIx * bitmapLen;
             nuint symbol = nuint.CreateTruncating(data[byteIx]);
-            nuint insertCostIx = symbol * numHistograms;
+            double* insert = insertCost + (symbol * width);
             double blockSwitchCost = blockSwitchBitcost;
 
             // The symbol coded with each code; the cheapest code, the first of the cheapest.
-            AddCosts(cost, insertCost + insertCostIx, numHistograms);
-            double minCost = 1e99;
-            int best = FirstMinimum(cost, numHistograms, ref minCost);
-            if (best >= 0)
-            {
-                blockId[byteIx] = (byte)best;
-            }
+            double minCost = AddCosts(cost, insert, width);
 
             // More blocks at the beginning.
             if (byteIx < 2000)
@@ -256,7 +257,7 @@ internal sealed unsafe class BlockSplitter
                 blockSwitchCost *= 0.77 + (0.07 * (double)byteIx / 2000);
             }
 
-            SubtractAndCap(cost, numHistograms, minCost, blockSwitchCost, switchSignal + ix);
+            blockId[byteIx] = (byte)SubtractAndCap(cost, width, minCost, blockSwitchCost, switchSignal + ix);
         }
 
         {
@@ -285,134 +286,97 @@ internal sealed unsafe class BlockSplitter
         return numBlocks;
     }
 
-    /// <summary><c>cost[k] += insert[k]</c> for each code: the same additions, a vector at a time.</summary>
+    /// <summary>The codes a row of costs has room for: whole vectors of them, the last ones missing.</summary>
+    private static nuint CodesWidth(nuint numHistograms) => (numHistograms + CodesAtOnce - 1) & ~(nuint)(CodesAtOnce - 1);
+
+    /// <summary><c>cost[k] += insert[k]</c> for each code, the same additions, eight codes at a time; returns the least.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void AddCosts(double* cost, double* insert, nuint n)
+    private static double AddCosts(double* cost, double* insert, nuint width)
     {
-        nuint k = 0;
+        // None of the costs is a NaN: the machine's own minimum does.
         if (Vector256.IsHardwareAccelerated)
         {
-            for (; k + 4 <= n; k += 4)
+            Vector256<double> min0 = Vector256.Create(NoCode), min1 = min0;
+            for (nuint k = 0; k < width; k += 8)
             {
-                (Vector256.Load(cost + k) + Vector256.Load(insert + k)).Store(cost + k);
+                Vector256<double> c0 = Vector256.Load(cost + k) + Vector256.Load(insert + k);
+                Vector256<double> c1 = Vector256.Load(cost + k + 4) + Vector256.Load(insert + k + 4);
+                c0.Store(cost + k);
+                c1.Store(cost + k + 4);
+                min0 = Vector256.MinNative(min0, c0);
+                min1 = Vector256.MinNative(min1, c1);
             }
-        }
-        else if (Vector128.IsHardwareAccelerated)
-        {
-            for (; k + 2 <= n; k += 2)
-            {
-                (Vector128.Load(cost + k) + Vector128.Load(insert + k)).Store(cost + k);
-            }
+
+            min0 = Vector256.MinNative(min0, min1);
+            return Least(Vector128.MinNative(min0.GetLower(), min0.GetUpper()));
         }
 
-        for (; k < n; ++k)
+        Vector128<double> min = Vector128.Create(NoCode);
+        for (nuint k = 0; k < width; k += 2)
         {
-            cost[k] += insert[k];
+            Vector128<double> c = Vector128.Load(cost + k) + Vector128.Load(insert + k);
+            c.Store(cost + k);
+            min = Vector128.MinNative(min, c);
         }
+
+        return Least(min);
     }
 
-    /// <summary>
-    /// The first code whose cost is below <paramref name="minCost"/> and the least, as brotli's loop of
-    /// strict comparisons finds it, and its cost in <paramref name="minCost"/>; -1 when none is below.
-    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int FirstMinimum(double* cost, nuint n, ref double minCost)
-    {
-        double least = minCost;
-        nuint k = 0;
-        if (Vector256.IsHardwareAccelerated && n >= 4)
-        {
-            Vector256<double> min = Vector256.Create(least);
-            for (; k + 4 <= n; k += 4)
-            {
-                min = Vector256.Min(min, Vector256.Load(cost + k));
-            }
-
-            least = Math.Min(Math.Min(min[0], min[1]), Math.Min(min[2], min[3]));
-        }
-        else if (Vector128.IsHardwareAccelerated && n >= 2)
-        {
-            Vector128<double> min = Vector128.Create(least);
-            for (; k + 2 <= n; k += 2)
-            {
-                min = Vector128.Min(min, Vector128.Load(cost + k));
-            }
-
-            least = Math.Min(min[0], min[1]);
-        }
-
-        for (; k < n; ++k)
-        {
-            least = Math.Min(least, cost[k]);
-        }
-
-        // The first code at the least cost, if it is below the bound: the one the strict comparisons keep.
-        if (!(least < minCost))
-        {
-            return -1;
-        }
-
-        for (k = 0; ; ++k)
-        {
-            if (cost[k] == least)
-            {
-                minCost = cost[k];
-                return (int)k;
-            }
-        }
-    }
+    private static double Least(Vector128<double> v) => Vector128.MinNative(v, Vector128.Shuffle(v, Vector128.Create(1L, 0))).ToScalar();
 
     /// <summary>
     /// <c>cost[k] -= minCost</c>, capped at <paramref name="blockSwitchCost"/>, the capped codes marked in
-    /// <paramref name="switchSignal"/>'s bits, a vector at a time.
+    /// <paramref name="switchSignal"/>'s bits, eight codes at a time. Returns the first code at the least
+    /// cost, that brotli's strict comparisons keep.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void SubtractAndCap(double* cost, nuint n, double minCost, double blockSwitchCost, byte* switchSignal)
+    private static int SubtractAndCap(double* cost, nuint width, double minCost, double blockSwitchCost, byte* switchSignal)
     {
+        // The codes at the least cost, a bit each: the first 64, then the others.
+        ulong least = 0, leastPast64 = 0;
         nuint k = 0;
         if (Vector256.IsHardwareAccelerated)
         {
             Vector256<double> min = Vector256.Create(minCost);
             Vector256<double> cap = Vector256.Create(blockSwitchCost);
-            for (; k + 8 <= n; k += 8)
+            for (; k < width; k += 8)
             {
-                Vector256<double> c0 = Vector256.Load(cost + k) - min;
-                Vector256<double> c1 = Vector256.Load(cost + k + 4) - min;
-                Vector256<double> m0 = Vector256.GreaterThanOrEqual(c0, cap);
-                Vector256<double> m1 = Vector256.GreaterThanOrEqual(c1, cap);
-                Vector256.ConditionalSelect(m0, cap, c0).Store(cost + k);
-                Vector256.ConditionalSelect(m1, cap, c1).Store(cost + k + 4);
-                switchSignal[k >> 3] |= (byte)(m0.ExtractMostSignificantBits() | (m1.ExtractMostSignificantBits() << 4));
+                Vector256<double> c0 = Vector256.Load(cost + k), c1 = Vector256.Load(cost + k + 4);
+                uint equal = Vector256.Equals(c0, min).ExtractMostSignificantBits() | (Vector256.Equals(c1, min).ExtractMostSignificantBits() << 4);
+                c0 -= min;
+                c1 -= min;
+                uint capped = Vector256.GreaterThanOrEqual(c0, cap).ExtractMostSignificantBits() | (Vector256.GreaterThanOrEqual(c1, cap).ExtractMostSignificantBits() << 4);
+                Vector256.MinNative(c0, cap).Store(cost + k);
+                Vector256.MinNative(c1, cap).Store(cost + k + 4);
+                switchSignal[k >> 3] = (byte)capped;
+                least |= k < 64 ? (ulong)equal << (int)k : 0;
+                leastPast64 |= k < 64 ? 0 : (ulong)equal << (int)(k - 64);
             }
         }
-        else if (Vector128.IsHardwareAccelerated)
+        else
         {
             Vector128<double> min = Vector128.Create(minCost);
             Vector128<double> cap = Vector128.Create(blockSwitchCost);
-            for (; k + 8 <= n; k += 8)
+            for (; k < width; k += 8)
             {
-                uint bits = 0;
+                uint equal = 0, capped = 0;
                 for (int i = 0; i < 8; i += 2)
                 {
-                    Vector128<double> c = Vector128.Load(cost + k + (nuint)i) - min;
-                    Vector128<double> m = Vector128.GreaterThanOrEqual(c, cap);
-                    Vector128.ConditionalSelect(m, cap, c).Store(cost + k + (nuint)i);
-                    bits |= m.ExtractMostSignificantBits() << i;
+                    Vector128<double> c = Vector128.Load(cost + k + (nuint)i);
+                    equal |= Vector128.Equals(c, min).ExtractMostSignificantBits() << i;
+                    c -= min;
+                    capped |= Vector128.GreaterThanOrEqual(c, cap).ExtractMostSignificantBits() << i;
+                    Vector128.MinNative(c, cap).Store(cost + k + (nuint)i);
                 }
 
-                switchSignal[k >> 3] |= (byte)bits;
+                switchSignal[k >> 3] = (byte)capped;
+                least |= k < 64 ? (ulong)equal << (int)k : 0;
+                leastPast64 |= k < 64 ? 0 : (ulong)equal << (int)(k - 64);
             }
         }
 
-        for (; k < n; ++k)
-        {
-            cost[k] -= minCost;
-            if (cost[k] >= blockSwitchCost)
-            {
-                cost[k] = blockSwitchCost;
-                switchSignal[k >> 3] |= (byte)(1u << (int)(k & 7));
-            }
-        }
+        return least != 0 ? BitOperations.TrailingZeroCount(least) : 64 + BitOperations.TrailingZeroCount(leastPast64);
     }
 
     private static nuint RemapBlockIds(byte* blockIds, nuint length, ushort* newId, nuint numHistograms)
@@ -669,8 +633,8 @@ internal sealed unsafe class BlockSplitter
             byte* blockIds = _blockIds.Ensure(length);
             nuint numBlocks = 0;
             nuint bitmapLen = (numHistograms + 7) >> 3;
-            double* insertCost = _insertCost.Ensure(dataSize * numHistograms);
-            double* cost = _cost.Ensure(numHistograms);
+            double* insertCost = _insertCost.Ensure(dataSize * CodesWidth(numHistograms));
+            double* cost = _cost.Ensure(CodesWidth(numHistograms));
             byte* switchSignal = _switchSignal.Ensure(length * bitmapLen);
             ushort* newId = _newId.Ensure(numHistograms);
             int iters = quality < 11 ? 3 : 10;

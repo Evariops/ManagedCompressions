@@ -1,5 +1,7 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 
 namespace ManagedCompressions.Brotli.Internal;
@@ -207,6 +209,82 @@ internal unsafe struct HashToBinaryTree
     }
 
     /// <summary>
+    /// The nearest of the last positions, less than <paramref name="reach"/> back, with two bytes in common,
+    /// and the nearest with more when that is all it has. The bytes of all of them are compared at once.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static BackwardMatch* FindShortMatches(byte* data, nuint ringBufferMask, nuint curIx, nuint maxLength, nuint maxBackward, nuint reach, ref nuint bestLen, BackwardMatch* matches)
+    {
+        nuint curIxMasked = curIx & ringBufferMask;
+        if (!Vector128.IsHardwareAccelerated || curIxMasked < reach || maxBackward < reach)
+        {
+            return FindShortMatchesOneByOne(data, ringBufferMask, curIx, maxLength, maxBackward, reach, ref bestLen, matches);
+        }
+
+        // A bit for each position, the nearest the highest: those with two bytes in common, then with three.
+        // SAFETY: the positions are in the ring buffer from its start on, and end before the current one's
+        // bytes do, four at least.
+        byte* cur = data + curIxMasked;
+        ulong two, three;
+        if (reach == 16)
+        {
+            Vector128<byte> same = Vector128.Equals(Vector128.Load(cur - 16), Vector128.Create(cur[0])) & Vector128.Equals(Vector128.Load(cur - 15), Vector128.Create(cur[1]));
+            two = (ulong)same.ExtractMostSignificantBits() << 48;
+            three = (ulong)(same & Vector128.Equals(Vector128.Load(cur - 14), Vector128.Create(cur[2]))).ExtractMostSignificantBits() << 48;
+            two &= ~(1UL << 48);
+        }
+        else
+        {
+            Vector256<byte> byte0 = Vector256.Create(cur[0]), byte1 = Vector256.Create(cur[1]), byte2 = Vector256.Create(cur[2]);
+            Vector256<byte> far = Vector256.Equals(Vector256.Load(cur - 64), byte0) & Vector256.Equals(Vector256.Load(cur - 63), byte1);
+            Vector256<byte> near = Vector256.Equals(Vector256.Load(cur - 32), byte0) & Vector256.Equals(Vector256.Load(cur - 31), byte1);
+            two = (far.ExtractMostSignificantBits() | ((ulong)near.ExtractMostSignificantBits() << 32)) & ~1UL;
+            far &= Vector256.Equals(Vector256.Load(cur - 62), byte2);
+            near &= Vector256.Equals(Vector256.Load(cur - 30), byte2);
+            three = far.ExtractMostSignificantBits() | ((ulong)near.ExtractMostSignificantBits() << 32);
+        }
+
+        three &= two;
+        if (two != 0)
+        {
+            nuint backward = (nuint)BitOperations.LeadingZeroCount(two) + 1;
+            bestLen = FindMatchLength.WithLimit(cur - backward, cur, maxLength);
+            *matches++ = new BackwardMatch(backward, bestLen);
+            if (bestLen == 2 && three != 0)
+            {
+                backward = (nuint)BitOperations.LeadingZeroCount(three) + 1;
+                bestLen = FindMatchLength.WithLimit(cur - backward, cur, maxLength);
+                *matches++ = new BackwardMatch(backward, bestLen);
+            }
+        }
+
+        return matches;
+    }
+
+    /// <summary><see cref="FindShortMatches"/> near the start of the ring buffer or of the data.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static BackwardMatch* FindShortMatchesOneByOne(byte* data, nuint ringBufferMask, nuint curIx, nuint maxLength, nuint maxBackward, nuint reach, ref nuint bestLen, BackwardMatch* matches)
+    {
+        byte* cur = data + (curIx & ringBufferMask);
+        nuint end = Math.Min(Math.Min(reach, curIx), maxBackward + 1);
+        for (nuint backward = 1; backward < end && bestLen <= 2; ++backward)
+        {
+            byte* prev = data + ((curIx - backward) & ringBufferMask);
+            if (cur[0] == prev[0] && cur[1] == prev[1])
+            {
+                nuint len = FindMatchLength.WithLimit(prev, cur, maxLength);
+                if (len > bestLen)
+                {
+                    bestLen = len;
+                    *matches++ = new BackwardMatch(backward, len);
+                }
+            }
+        }
+
+        return matches;
+    }
+
+    /// <summary>
     /// brotli's <c>FindAllMatches</c>: the matches of increasing lengths at <paramref name="curIx"/>, the
     /// short ones among the last 16 or 64 positions, the tree's, and the static dictionary's.
     /// </summary>
@@ -215,48 +293,15 @@ internal unsafe struct HashToBinaryTree
         BackwardMatch* origMatches = matches;
         nuint curIxMasked = curIx & ringBufferMask;
         nuint bestLen = 1;
-        nuint shortMatchMaxBackward = quality != 11 ? 16u : 64u;
-        nuint stop = curIx - shortMatchMaxBackward;
-        uint* dictMatches = stackalloc uint[StaticDictionaryLut.MaxStaticDictionaryMatchLen + 1];
-        if (curIx < shortMatchMaxBackward)
-        {
-            stop = 0;
-        }
-
-        for (nuint i = curIx - 1; i > stop && bestLen <= 2; --i)
-        {
-            nuint prevIx = i;
-            nuint backward = curIx - prevIx;
-            if (backward > maxBackward)
-            {
-                break;
-            }
-
-            prevIx &= ringBufferMask;
-            if (data[curIxMasked] != data[prevIx] || data[curIxMasked + 1] != data[prevIx + 1])
-            {
-                continue;
-            }
-
-            nuint len = FindMatchLength.WithLimit(data + prevIx, data + curIxMasked, maxLength);
-            if (len > bestLen)
-            {
-                bestLen = len;
-                *matches++ = new BackwardMatch(backward, len);
-            }
-        }
-
+        matches = FindShortMatches(data, ringBufferMask, curIx, maxLength, maxBackward, quality != 11 ? 16u : 64u, ref bestLen, matches);
         if (bestLen < maxLength)
         {
             matches = StoreAndFindMatches(data, curIx, ringBufferMask, maxLength, maxBackward, &bestLen, matches);
         }
 
-        for (int i = 0; i <= StaticDictionaryLut.MaxStaticDictionaryMatchLen; ++i)
         {
-            dictMatches[i] = StaticDictionaryLut.InvalidMatch;
-        }
-
-        {
+            uint* dictMatches = stackalloc uint[StaticDictionaryLut.MaxStaticDictionaryMatchLen + 1];
+            new Span<uint>(dictMatches, StaticDictionaryLut.MaxStaticDictionaryMatchLen + 1).Fill(StaticDictionaryLut.InvalidMatch);
             nuint minLen = Math.Max(4, bestLen + 1);
             if (StaticDictionaryLut.FindAllStaticDictionaryMatches(data + curIxMasked, minLen, maxLength, dictMatches))
             {
