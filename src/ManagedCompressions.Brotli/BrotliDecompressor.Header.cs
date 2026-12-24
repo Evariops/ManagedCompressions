@@ -3,7 +3,9 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Brotli.Internal;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Brotli;
 
@@ -35,17 +37,19 @@ public sealed unsafe partial class BrotliDecompressor
     private byte* _distExtraBits;
     private int* _distOffset;
 
-    /// <summary>The scratch of a code's reading: the lists of symbols by length, heads 16 entries before.</summary>
-    private ushort* _symbolLists;
+    /// <summary>The scratch of a code's reading: the lengths of its symbols, and those by increasing length.</summary>
+    private byte* _codeLengths;
+    private ushort* _sortedSymbols;
 
     private byte[] _headerBytes = [];
     private uint[] _headerTables = [];
     private int[] _distOffsetArray = [];
-    private ushort[] _symbolListsArray = [];
+    private byte[] _codeLengthsArray = [];
+    private ushort[] _sortedSymbolsArray = [];
 
     /// <summary>The bytes the decoder's tables hold: its prefix codes and the header's tables.</summary>
     internal long RetainedBytes =>
-        (long)_headerBytes.Length + (4L * _headerTables.Length) + (4L * _distOffsetArray.Length) + (2L * _symbolListsArray.Length)
+        (long)_headerBytes.Length + (4L * _headerTables.Length) + (4L * _distOffsetArray.Length) + _codeLengthsArray.Length + (2L * _sortedSymbolsArray.Length)
         + ((long)IntPtr.Size * _contextTreesArray.Length) + _literalGroup.RetainedBytes + _commandGroup.RetainedBytes
         + _distanceGroup.RetainedBytes;
 
@@ -149,7 +153,7 @@ public sealed unsafe partial class BrotliDecompressor
 
     private void AllocateHeaderTables()
     {
-        _headerTables = Pinned<uint>((3 * BlockTypeTableSize) + (3 * BlockLengthTableSize) + ContextMapTableSize + 32);
+        _headerTables = Pinned<uint>((3 * BlockTypeTableSize) + (3 * BlockLengthTableSize) + ContextMapTableSize + (2 * 32));
         uint* tables = Pointer(_headerTables);
         _blockTypeTrees = tables;
         _blockLengthTrees = tables + (3 * BlockTypeTableSize);
@@ -167,8 +171,10 @@ public sealed unsafe partial class BrotliDecompressor
         _distOffsetArray = Pinned<int>(MaxDistanceAlphabet);
         _distOffset = Pointer(_distOffsetArray);
 
-        _symbolListsArray = Pinned<ushort>(Huffman.MaxCodeLength + 1 + Prefix.NumCommandSymbols);
-        _symbolLists = Pointer(_symbolListsArray) + Huffman.MaxCodeLength + 1;
+        _codeLengthsArray = Pinned<byte>(Prefix.NumCommandSymbols + Vector256<byte>.Count);
+        _codeLengths = Pointer(_codeLengthsArray);
+        _sortedSymbolsArray = Pinned<ushort>(Prefix.NumCommandSymbols);
+        _sortedSymbols = Pointer(_sortedSymbolsArray);
     }
 
     /// <summary>The header of a compressed meta-block, up to its first command.</summary>
@@ -331,10 +337,8 @@ public sealed unsafe partial class BrotliDecompressor
         }
 
         // The code length code: kind is how many of its first lengths are skipped (0, 2 or 3).
-        byte* codeLengthCodeLengths = stackalloc byte[Prefix.NumCodeLengthCodes];
-        ushort* histogram = stackalloc ushort[Huffman.MaxCodeLength + 1];
-        new Span<byte>(codeLengthCodeLengths, Prefix.NumCodeLengthCodes).Clear();
-        new Span<ushort>(histogram, Huffman.MaxCodeLength + 1).Clear();
+        byte* codeLengthCodeLengths = stackalloc byte[Huffman.CodeLengthsSize];
+        new Span<byte>(codeLengthCodeLengths, Huffman.CodeLengthsSize).Clear();
         uint space = 32;
         int numCodes = 0;
         ref byte order = ref MemoryMarshal.GetReference(Prefix.CodeLengthCodeOrder);
@@ -357,7 +361,6 @@ public sealed unsafe partial class BrotliDecompressor
             {
                 space -= 32u >> v;
                 numCodes++;
-                histogram[v]++;
                 if (space - 1u >= 32u)
                 {
                     // Space is 0, or has wrapped around.
@@ -371,111 +374,138 @@ public sealed unsafe partial class BrotliDecompressor
             return Fail(BrotliError.CodeLengthSpace);
         }
 
-        uint* codeLengthTable = _contextMapTree + ContextMapTableSize;
-        Huffman.BuildCodeLengthsTable(codeLengthTable, codeLengthCodeLengths, histogram);
-        new Span<ushort>(histogram, Huffman.MaxCodeLength + 1).Clear();
+        ulong* codeLengthTable = (ulong*)(_contextMapTree + ContextMapTableSize);
+        Huffman.BuildCodeLengthsTable(codeLengthTable, codeLengthCodeLengths, numCodes);
 
-        // The lists of symbols of each length, through their heads at length - 16. They link the symbols,
-        // all below the limit, and hold those of the largest alphabet.
-        Debug.Assert(alphabetSizeLimit <= Prefix.NumCommandSymbols, "an alphabet the symbol lists hold");
-        ushort* symbolLists = _symbolLists;
-        int* nextSymbol = stackalloc int[Huffman.MaxCodeLength + 1];
-        for (int i = 0; i <= Huffman.MaxCodeLength; i++)
+        // The lengths of every symbol, and the number of symbols of each length.
+        Debug.Assert(alphabetSizeLimit <= Prefix.NumCommandSymbols, "an alphabet the lengths hold");
+        ushort* histogram = stackalloc ushort[Huffman.MaxCodeLength + 1];
+        BitReader start = _br;
+        int symbols = ReadCodeLengths<WithinInput>(ref _br, codeLengthTable, alphabetSizeLimit, _codeLengths, histogram);
+        if (symbols < 0)
         {
-            nextSymbol[i] = i - (Huffman.MaxCodeLength + 1);
-            symbolLists[nextSymbol[i]] = 0xFFFF;
+            // The input's last bytes: once more, byte by byte.
+            _br = start;
+            symbols = ReadCodeLengths<ToTheEnd>(ref _br, codeLengthTable, alphabetSizeLimit, _codeLengths, histogram);
         }
 
-        int symbol = 0;
-        int prevCodeLength = Prefix.InitialRepeatedCodeLength;
-        uint repeat = 0;
-        int repeatCodeLength = 0;
-        space = 32768;
-        while (symbol < alphabetSizeLimit && space > 0)
-        {
-            if (_br.Count < 8)
-            {
-                _br.Refill();
-            }
-
-            uint entry = codeLengthTable[(int)(_br.Bits & 31)];
-            int entryBits = (int)(entry & 0xFF);
-            _br.Bits >>= entryBits;
-            _br.Count -= entryBits;
-            int codeLength = (int)(entry >> 16);
-            if (codeLength < Prefix.RepeatPreviousCodeLength)
-            {
-                // A length of 0 to 15.
-                repeat = 0;
-                if (codeLength != 0)
-                {
-                    symbolLists[nextSymbol[codeLength]] = (ushort)symbol;
-                    nextSymbol[codeLength] = symbol;
-                    prevCodeLength = codeLength;
-                    space -= 32768u >> codeLength;
-                    histogram[codeLength]++;
-                }
-
-                symbol++;
-                continue;
-            }
-
-            // A repetition of the previous length (16, 2 extra bits) or of zeros (17, 3 extra bits).
-            int extraBits = codeLength == Prefix.RepeatPreviousCodeLength ? 2 : 3;
-            uint repeatDelta = (uint)(_br.Bits & ((1UL << extraBits) - 1));
-            _br.Bits >>= extraBits;
-            _br.Count -= extraBits;
-            int newLength = codeLength == Prefix.RepeatPreviousCodeLength ? prevCodeLength : 0;
-            if (repeatCodeLength != newLength)
-            {
-                repeat = 0;
-                repeatCodeLength = newLength;
-            }
-
-            uint oldRepeat = repeat;
-            if (repeat > 0)
-            {
-                repeat -= 2;
-                repeat <<= extraBits;
-            }
-
-            repeat += repeatDelta + 3u;
-            repeatDelta = repeat - oldRepeat;
-            if (symbol + repeatDelta > (uint)alphabetSizeLimit)
-            {
-                symbol = alphabetSizeLimit;
-                space = 0xFFFFF;
-                break;
-            }
-
-            if (repeatCodeLength != 0)
-            {
-                int lastSymbol = symbol + (int)repeatDelta;
-                int nextAt = nextSymbol[repeatCodeLength];
-                do
-                {
-                    symbolLists[nextAt] = (ushort)symbol;
-                    nextAt = symbol;
-                }
-                while (++symbol != lastSymbol);
-
-                nextSymbol[repeatCodeLength] = nextAt;
-                space -= repeatDelta << (15 - repeatCodeLength);
-                histogram[repeatCodeLength] = (ushort)(histogram[repeatCodeLength] + repeatDelta);
-            }
-            else
-            {
-                symbol += (int)repeatDelta;
-            }
-        }
-
-        if (space != 0)
+        if (symbols == 0)
         {
             return Fail(BrotliError.HuffmanSpace);
         }
 
-        tableSize = Huffman.BuildTable(table, rootBits, symbolLists, histogram);
+        Huffman.SortSymbols(_codeLengths, symbols, histogram, _sortedSymbols);
+        tableSize = Huffman.BuildTable(table, rootBits, _sortedSymbols, histogram);
         return BrotliError.None;
+    }
+
+    /// <summary>How <see cref="ReadCodeLengths"/> refills.</summary>
+    private interface IRefill
+    {
+        static abstract bool ByteByByte { get; }
+    }
+
+    private struct WithinInput : IRefill
+    {
+        public static bool ByteByByte => false;
+    }
+
+    private struct ToTheEnd : IRefill
+    {
+        public static bool ByteByByte => true;
+    }
+
+    /// <summary>
+    /// The lengths of a code's symbols (RFC 7932, section 3.5), a byte each into <paramref name="lengths"/>, and
+    /// the number of symbols of each length into <paramref name="count"/>. Returns how many symbols have
+    /// theirs, up to the last that is not 0; 0 for lengths that make no complete code; -1 when fewer than
+    /// eight bytes of input are left and <typeparamref name="TRefill"/> does not take them.
+    /// </summary>
+    /// <remarks>
+    /// Which of the 18 codes comes next is what a branch predictor guesses worst here, so all of them
+    /// take the same path: a run of 1 symbol for a length, of 3 or more for a repetition, written sixteen at
+    /// a time. Only a repetition that goes on with the one before it has its own.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int ReadCodeLengths<TRefill>(ref BitReader reader, ulong* table, int limit, byte* lengths, ushort* count)
+        where TRefill : struct, IRefill
+    {
+        Vector256<ushort>.Zero.Store(count);
+        ulong bits = reader.Bits;
+        int bitCount = reader.Count;
+        byte* next = reader.Next;
+        byte* lastFull = reader.End - sizeof(ulong);
+        int symbol = 0;
+        int previous = Prefix.InitialRepeatedCodeLength;
+        int run = 0;
+        ulong last = 0;
+        uint space = 32768;
+        do
+        {
+            if (bitCount < 8)
+            {
+                if (next <= lastFull)
+                {
+                    bits |= Unsafe.ReadUnaligned<ulong>(next) << bitCount;
+                    next += (63 - bitCount) >> 3;
+                    bitCount |= 56;
+                }
+                else if (TRefill.ByteByByte)
+                {
+                    reader.Bits = bits;
+                    reader.Count = bitCount;
+                    reader.Next = next;
+                    reader.RefillCareful();
+                    bits = reader.Bits;
+                    bitCount = reader.Count;
+                    next = reader.Next;
+                }
+                else
+                {
+                    return -1;
+                }
+            }
+
+            // SAFETY: the table has 32 entries. A run is written from a symbol below the limit, sixteen bytes
+            // at once, which the lengths have room for past the limit, or else within it.
+            ulong entry = table[(int)(bits & 31)];
+            int symbols = (byte)(entry >> Huffman.RunShift) + ((int)(bits >> (byte)(entry >> Huffman.CodeBitsShift)) & (byte)(entry >> Huffman.ExtraMaskShift));
+            bits >>= (int)entry;
+            bitCount -= (byte)entry;
+            int length = (byte)(entry >> Huffman.LengthShift) | (previous & (byte)(entry >> Huffman.PreviousMaskShift));
+            int present = -length >> 31;
+            previous ^= (previous ^ length) & present;
+            Vector128.Create((byte)length).Store(lengths + symbol);
+            if ((entry & last & Huffman.Repetitions) != 0)
+            {
+                int before = run;
+                run = ((before - 2) << BitOperations.PopCount((uint)(byte)(entry >> Huffman.ExtraMaskShift))) + symbols;
+                symbols = run - before;
+                if (symbols > limit - symbol)
+                {
+                    symbol = limit;
+                    space = 1;
+                    break;
+                }
+
+                new Span<byte>(lengths + symbol, symbols).Fill((byte)length);
+            }
+            else
+            {
+                run = symbols;
+            }
+
+            last = entry;
+            count[length] += (ushort)symbols;
+            space -= (uint)((symbols << (15 - length)) & present);
+            symbol += symbols;
+        }
+        while (symbol < limit && space != 0);
+
+        reader.Bits = bits;
+        reader.Count = bitCount;
+        reader.Next = next;
+        return space == 0 && symbol <= limit ? symbol : 0;
     }
 
     private BrotliError ReadSimpleHuffmanCode(int alphabetSizeMax, int alphabetSizeLimit, uint* table, out int tableSize, int rootBits)
@@ -586,7 +616,7 @@ public sealed unsafe partial class BrotliDecompressor
 
         if (_br.Read(1) != 0)
         {
-            InverseMoveToFront(contextMap, contextMapSize);
+            InverseMoveToFront(contextMap, contextMapSize, numTrees);
         }
 
         // The values are the symbols past the runs, below the number of codes, and the move to front
@@ -596,25 +626,34 @@ public sealed unsafe partial class BrotliDecompressor
     }
 
     /// <summary>The inverse of the move-to-front transform (RFC 7932, section 7.3).</summary>
-    private static void InverseMoveToFront(byte* values, int length)
+    internal static void InverseMoveToFront(byte* values, int length, int count)
     {
-        byte* mtf = stackalloc byte[256];
-        for (int i = 0; i < 256; i++)
+        // SAFETY: the values are below the count, 256 at most. The list has sixteen bytes before it, which
+        // the last of the moves of sixteen bytes reads and writes.
+        byte* room = stackalloc byte[16 + 256];
+        byte* list = room + 16;
+        for (int i = 0; i < count; i += Vector128<byte>.Count)
         {
-            mtf[i] = (byte)i;
+            (Vector128<byte>.Indices + Vector128.Create((byte)i)).Store(list + i);
         }
 
+        byte first = 0;
         for (int i = 0; i < length; i++)
         {
             int index = values[i];
-            byte value = mtf[index];
-            values[i] = value;
-            for (; index > 0; index--)
+            if (index != 0)
             {
-                mtf[index] = mtf[index - 1];
+                Bounds.Index(index, count);
+                first = list[index];
+                for (; index > 0; index -= Vector128<byte>.Count)
+                {
+                    Vector128.Load(list + index - 16).Store(list + index - 15);
+                }
+
+                list[0] = first;
             }
 
-            mtf[0] = value;
+            values[i] = first;
         }
     }
 
