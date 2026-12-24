@@ -43,7 +43,7 @@ internal struct BackwardMatch
 /// a binary tree of the positions sorted by their next 128 bytes, a max-heap by position, which yields
 /// every match longer than the last, for qualities 10 and 11.
 /// </summary>
-internal unsafe struct HashToBinaryTree
+internal unsafe partial struct HashToBinaryTree
 {
     private const int BucketBits = 17;
 
@@ -73,6 +73,15 @@ internal unsafe struct HashToBinaryTree
     private uint _invalidPos;
     private uint* _forest;
 
+    private AheadBuffers* _ahead;
+
+    /// <summary>The next position the parser takes of those searched ahead, and the end of them.</summary>
+    private int _aheadNext;
+    private int _aheadEnd;
+
+    /// <summary>The positions the next batch tries.</summary>
+    private int _aheadSize;
+
     /// <summary>brotli's <c>Initialize</c>, with the forest of <c>HashMemAllocInBytes</c>.</summary>
     public void Initialize(HasherMemory memory, int lgwin, bool oneShot, nuint inputSize)
     {
@@ -86,6 +95,7 @@ internal unsafe struct HashToBinaryTree
         _forest = (uint*)memory.Get(1, Math.Max(2 * sizeof(uint) * numNodes, 8));
         _windowMask = ((nuint)1 << lgwin) - 1;
         _invalidPos = (uint)(0 - _windowMask);
+        InitializeAhead(memory);
     }
 
     public void Prepare() => new Span<uint>(_buckets, BucketSize).Fill(_invalidPos);
@@ -293,10 +303,20 @@ internal unsafe struct HashToBinaryTree
         BackwardMatch* origMatches = matches;
         nuint curIxMasked = curIx & ringBufferMask;
         nuint bestLen = 1;
-        matches = FindShortMatches(data, ringBufferMask, curIx, maxLength, maxBackward, quality != 11 ? 16u : 64u, ref bestLen, matches);
-        if (bestLen < maxLength)
+        nuint reach = quality != 11 ? 16u : 64u;
+        if (_aheadNext < _aheadEnd || LookAhead(data, curIx, ringBufferMask, maxLength, reach, Zopfli.MaxZopfliLen(quality)))
         {
-            matches = StoreAndFindMatches(data, curIx, ringBufferMask, maxLength, maxBackward, &bestLen, matches);
+            matches = TakeAhead(curIx, ref bestLen, matches);
+        }
+        else
+        {
+            matches = FindShortMatches(data, ringBufferMask, curIx, maxLength, maxBackward, reach, ref bestLen, matches);
+            if (bestLen < maxLength)
+            {
+                nuint treeLen = bestLen;
+                matches = StoreAndFindMatches(data, curIx, ringBufferMask, maxLength, maxBackward, &treeLen, matches);
+                bestLen = treeLen;
+            }
         }
 
         {
@@ -334,6 +354,11 @@ internal unsafe struct HashToBinaryTree
     /// <summary>brotli's <c>StoreRange</c>: every 8th position of a long range, then its last 63.</summary>
     public void StoreRange(byte* data, nuint mask, nuint ixStart, nuint ixEnd)
     {
+        if (_aheadNext < _aheadEnd)
+        {
+            ForgetAhead(_aheadNext);
+        }
+
         nuint i = ixStart;
         nuint j = ixStart;
         if (ixStart + 63 <= ixEnd)

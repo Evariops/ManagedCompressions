@@ -187,7 +187,8 @@ internal sealed unsafe class Zopfli
         _lgwin = lgwin;
     }
 
-    private nuint MaxZopfliLen => _quality <= 10 ? (nuint)MaxZopfliLenQuality10 : MaxZopfliLenQuality11;
+    /// <summary>The length above which a match is taken for its longest copy only, and covers the positions after it.</summary>
+    public static nuint MaxZopfliLen(int quality) => quality <= 10 ? (nuint)MaxZopfliLenQuality10 : MaxZopfliLenQuality11;
 
     private nuint MaxZopfliCandidates => _quality <= 10 ? 1u : 5u;
 
@@ -605,7 +606,7 @@ internal sealed unsafe class Zopfli
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private nuint TryMatches(BackwardMatch* matches, ushort* symbols, nuint numMatches, nuint maxDistance, nuint len, nuint pos, nuint startPos, uint insCode, float baseCost, ZopfliNode* nodes, nuint result)
     {
-        nuint maxZopfliLen = MaxZopfliLen;
+        nuint maxZopfliLen = MaxZopfliLen(_quality);
         float* costs = _costsP + pos;
         float* costDist = _costDistP;
         float* extraCosts = _lengthCostsP;
@@ -754,7 +755,7 @@ internal sealed unsafe class Zopfli
     private nuint ZopfliIterate(nuint numBytes, nuint position, byte* ringBuffer, nuint ringBufferMask, int* distCache, uint* numMatches, BackwardMatch* matches, ushort* symbols, ZopfliNode* nodes)
     {
         nuint maxBackwardLimit = MaxBackwardLimit;
-        nuint maxZopfliLen = MaxZopfliLen;
+        nuint maxZopfliLen = MaxZopfliLen(_quality);
         Starts starts = default;
         starts.Capacity = MaxZopfliCandidates;
         starts.First = _starts.Ensure(starts.Capacity);
@@ -802,7 +803,7 @@ internal sealed unsafe class Zopfli
     private nuint ComputeShortestPath(nuint numBytes, nuint position, byte* ringBuffer, nuint ringBufferMask, int* distCache, ref HashToBinaryTree hasher, ZopfliNode* nodes)
     {
         nuint maxBackwardLimit = MaxBackwardLimit;
-        nuint maxZopfliLen = MaxZopfliLen;
+        nuint maxZopfliLen = MaxZopfliLen(_quality);
         Starts starts = default;
         starts.Capacity = MaxZopfliCandidates;
         starts.First = _starts.Ensure(starts.Capacity);
