@@ -45,7 +45,7 @@ internal sealed unsafe class OptimalState
     /// <summary>libzstd's <c>ZSTD_OPT_SIZE</c>.</summary>
     public const int OptSize = OptNum + 3;
 
-    private readonly uint[] _frequencies = GC.AllocateArray<uint>(256 + 36 + 53 + 32, pinned: true);
+    private readonly uint[] _frequencies = GC.AllocateArray<uint>(2 * (256 + 36 + 53 + 32), pinned: true);
     private readonly OptimalMatch[] _matches = GC.AllocateArray<OptimalMatch>(OptSize, pinned: true);
     private readonly OptimalNode[] _nodes = GC.AllocateArray<OptimalNode>(OptSize, pinned: true);
 
@@ -55,6 +55,10 @@ internal sealed unsafe class OptimalState
         LiteralLengthFrequencies = LiteralFrequencies + 256;
         MatchLengthFrequencies = LiteralLengthFrequencies + 36;
         OffCodeFrequencies = MatchLengthFrequencies + 53;
+        LiteralWeights = OffCodeFrequencies + 32;
+        LiteralLengthCosts = LiteralWeights + 256;
+        MatchLengthCosts = LiteralLengthCosts + 36;
+        OffCodeCosts = MatchLengthCosts + 53;
         Matches = (OptimalMatch*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_matches));
         Nodes = (OptimalNode*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_nodes));
     }
@@ -66,6 +70,18 @@ internal sealed unsafe class OptimalState
     public uint* MatchLengthFrequencies { get; }
 
     public uint* OffCodeFrequencies { get; }
+
+    /// <summary>The weight of each literal's frequency: what its price is less than that of their sum.</summary>
+    public uint* LiteralWeights { get; }
+
+    /// <summary>What a literal length's code adds to the price of their sum, its extra bits less its weight.</summary>
+    public uint* LiteralLengthCosts { get; }
+
+    /// <summary>The same for a match length's code, with the bias against sequences.</summary>
+    public uint* MatchLengthCosts { get; }
+
+    /// <summary>The same for an offset's code, with the handicap of long distances.</summary>
+    public uint* OffCodeCosts { get; }
 
     /// <summary>libzstd's <c>matchTable</c>: the matches found at a position, by increasing length.</summary>
     public OptimalMatch* Matches { get; }
@@ -89,9 +105,6 @@ internal sealed unsafe class OptimalState
     public uint MatchLengthSumBasePrice;
 
     public uint OffCodeSumBasePrice;
-
-    /// <summary>libzstd's <c>zop_predef</c>: prices from fixed estimates, for a first block of 8 bytes or less.</summary>
-    public bool Predefined;
 
     /// <summary>The block's long-distance matches (libzstd's <c>ldmSeqStore</c>), none unless the matcher is on.</summary>
     public LongDistanceCursor LongDistance;
@@ -285,7 +298,6 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
     private const int BitCostMultiplier = 1 << BitCostAccuracy;
     private const int MaxPrice = 1 << 30;
     private const uint LiteralFrequencyAdd = 2;
-    private const int PredefinedThreshold = 8;
     private const int OptNum = OptimalState.OptNum;
 
     private static ReadOnlySpan<byte> LiteralLengthBits =>
@@ -433,11 +445,10 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
                 {
                     uint offBase = matches[matchIndex].OffBase;
                     uint end = matches[matchIndex].Length;
-                    uint offCode = (uint)BitOperations.Log2(offBase);
                     uint offsetPrice = OffsetPrice(optimal, offBase);
                     for (; position <= end; position++)
                     {
-                        int matchPrice = (int)(offsetPrice + MatchLengthPrice(optimal, offCode, position));
+                        int matchPrice = (int)(offsetPrice + MatchLengthCost(optimal, position));
                         int sequencePrice = opt[0].Price + matchPrice;
                         Bounds.Index((nint)position, OptimalState.OptSize);
                         opt[position].MatchLength = position;
@@ -720,20 +731,14 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
     /// </summary>
     private static void RescaleFrequencies(OptimalState optimal, byte* source, nuint size)
     {
-        optimal.Predefined = false;
         if (optimal.LiteralLengthSum == 0)
         {
-            if (size <= PredefinedThreshold)
-            {
-                optimal.Predefined = true;
-            }
-
             if (optimal.SymbolCosts?.HuffmanRepeat == HuffmanRepeat.Valid)
             {
                 // A Huffman table of every byte: a dictionary's, whose tables give the statistics.
-                optimal.Predefined = false;
                 SeedStatistics(optimal, optimal.SymbolCosts);
                 SetBasePrices(optimal);
+                SetCosts(optimal);
                 return;
             }
 
@@ -771,6 +776,7 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
         }
 
         SetBasePrices(optimal);
+        SetCosts(optimal);
     }
 
     /// <summary>
@@ -816,98 +822,87 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
     private static uint FrequencyOfBitCost(uint bitCost, int scaleLog) =>
         bitCost > 0 && bitCost < (uint)scaleLog ? 1u << (scaleLog - (int)bitCost) : 1;
 
+    /// <summary>
+    /// The costs of every symbol, from the frequencies: a price is then an addition, where libzstd computes
+    /// a logarithm each time. <see cref="UpdateStatistics"/> keeps them right after a sequence.
+    /// </summary>
+    private static void SetCosts(OptimalState optimal)
+    {
+        for (uint literal = 0; literal < 256; literal++)
+        {
+            optimal.LiteralWeights[literal] = Weight(optimal.LiteralFrequencies[literal]);
+        }
+
+        for (uint code = 0; code < 36; code++)
+        {
+            SetLiteralLengthCost(optimal, code);
+        }
+
+        for (uint code = 0; code < 53; code++)
+        {
+            SetMatchLengthCost(optimal, code);
+        }
+
+        for (uint code = 0; code < 32; code++)
+        {
+            SetOffCodeCost(optimal, code);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SetLiteralLengthCost(OptimalState optimal, uint code) =>
+        optimal.LiteralLengthCosts[code] = (LiteralLengthBits[(int)code] * (uint)BitCostMultiplier) - Weight(optimal.LiteralLengthFrequencies[code]);
+
+    /// <summary>With the bias of libzstd's <c>ZSTD_getMatchPrice</c>: fewer sequences favored, for decompression speed.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SetMatchLengthCost(OptimalState optimal, uint code) =>
+        optimal.MatchLengthCosts[code] = (MatchLengthBits[(int)code] * (uint)BitCostMultiplier) + (BitCostMultiplier / 5) - Weight(optimal.MatchLengthFrequencies[code]);
+
+    /// <summary>Below btultra, long distances handicapped, for the decoder's caches.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void SetOffCodeCost(OptimalState optimal, uint code) =>
+        optimal.OffCodeCosts[code] = ((code + ((TLevel.Level < 2) && (code >= 20) ? (code - 19) * 2 : 0)) * BitCostMultiplier) - Weight(optimal.OffCodeFrequencies[code]);
+
     /// <summary>libzstd's <c>ZSTD_rawLiteralsCost</c> of one literal: libzstd's <c>LIT_PRICE</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LiteralPrice(OptimalState optimal, byte* literal)
     {
-        if (optimal.Predefined)
+        uint weight = optimal.LiteralWeights[*literal];
+        uint highest = optimal.LiteralSumBasePrice - BitCostMultiplier;
+        if (weight > highest)
         {
-            return 6 * BitCostMultiplier;
+            weight = highest;
         }
 
-        uint literalPrice = Weight(optimal.LiteralFrequencies[*literal]);
-        uint literalPriceMax = optimal.LiteralSumBasePrice - BitCostMultiplier;
-        if (literalPrice > literalPriceMax)
-        {
-            literalPrice = literalPriceMax;
-        }
-
-        return (int)(optimal.LiteralSumBasePrice - literalPrice);
+        return (int)(optimal.LiteralSumBasePrice - weight);
     }
 
     /// <summary>libzstd's <c>ZSTD_litLengthPrice</c>: libzstd's <c>LL_PRICE</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int LiteralLengthPrice(OptimalState optimal, uint literalLength)
-    {
-        if (optimal.Predefined)
-        {
-            return (int)Weight(literalLength);
-        }
+    private static int LiteralLengthPrice(OptimalState optimal, uint literalLength) =>
+        (int)(optimal.LiteralLengthSumBasePrice + LiteralLengthCost(optimal, literalLength));
 
-        if (literalLength == FrameFormat.MaxBlockSize)
-        {
-            // Not representable: one bit more than the largest that is.
-            return BitCostMultiplier + LiteralLengthPrice(optimal, FrameFormat.MaxBlockSize - 1);
-        }
-
-        uint code = LiteralLengthCode(literalLength);
-        return (int)((LiteralLengthBits[(int)code] * (uint)BitCostMultiplier)
-            + optimal.LiteralLengthSumBasePrice
-            - Weight(optimal.LiteralLengthFrequencies[code]));
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint LiteralLengthCost(OptimalState optimal, uint literalLength) =>
+        literalLength == FrameFormat.MaxBlockSize
+            ? BitCostMultiplier + optimal.LiteralLengthCosts[LiteralLengthCode(literalLength - 1)] // Not representable: one bit more than the largest that is.
+            : optimal.LiteralLengthCosts[LiteralLengthCode(literalLength)];
 
     /// <summary>libzstd's <c>LL_INCPRICE</c>: what one more literal costs in the literal length.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LiteralLengthIncrementPrice(OptimalState optimal, uint literalLength) =>
-        LiteralLengthPrice(optimal, literalLength) - LiteralLengthPrice(optimal, literalLength - 1);
-
-    /// <summary>libzstd's <c>ZSTD_getMatchPrice</c>: the offset and match length of a sequence.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint MatchPrice(OptimalState optimal, uint offBase, uint matchLength) =>
-        OffsetPrice(optimal, offBase) + MatchLengthPrice(optimal, (uint)BitOperations.Log2(offBase), matchLength);
+        (int)(LiteralLengthCost(optimal, literalLength) - LiteralLengthCost(optimal, literalLength - 1));
 
     /// <summary>
-    /// The offset's part of <see cref="MatchPrice"/>, which a match's lengths share; with fixed prices,
-    /// nothing (it takes the code with the length).
+    /// What libzstd's <c>ZSTD_getMatchPrice</c> of an offset is but for the match length's
+    /// <see cref="MatchLengthCost"/>. Sums of 32-bit prices wrap as libzstd's do: in any order, the same.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint OffsetPrice(OptimalState optimal, uint offBase)
-    {
-        if (optimal.Predefined)
-        {
-            return 0;
-        }
+    private static uint OffsetPrice(OptimalState optimal, uint offBase) =>
+        optimal.OffCodeSumBasePrice + optimal.OffCodeCosts[BitOperations.Log2(offBase)] + optimal.MatchLengthSumBasePrice;
 
-        uint offCode = (uint)BitOperations.Log2(offBase);
-        uint price = (offCode * BitCostMultiplier) + (optimal.OffCodeSumBasePrice - Weight(optimal.OffCodeFrequencies[offCode]));
-        if ((TLevel.Level < 2) && (offCode >= 20))
-        {
-            // Long distances handicapped, for the decoder's caches.
-            price += (offCode - 19) * 2 * BitCostMultiplier;
-        }
-
-        return price;
-    }
-
-    /// <summary>
-    /// The match length's part of <see cref="MatchPrice"/>, and the bias against sequences; with fixed
-    /// prices, the whole price. Sums of 32-bit prices wrap as libzstd's do: in any order, the same.
-    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint MatchLengthPrice(OptimalState optimal, uint offCode, uint matchLength)
-    {
-        uint matchLengthBase = matchLength - 3;
-        if (optimal.Predefined)
-        {
-            return Weight(matchLengthBase) + ((16 + offCode) * BitCostMultiplier);
-        }
-
-        uint code = MatchLengthCode(matchLengthBase);
-        uint price = (MatchLengthBits[(int)code] * (uint)BitCostMultiplier) + (optimal.MatchLengthSumBasePrice - Weight(optimal.MatchLengthFrequencies[code]));
-
-        // Fewer sequences favored, for decompression speed.
-        return price + (BitCostMultiplier / 5);
-    }
+    private static uint MatchLengthCost(OptimalState optimal, uint matchLength) => optimal.MatchLengthCosts[MatchLengthCode(matchLength - 3)];
 
     /// <summary>
     /// The prices of the matches found at <paramref name="cur"/>, each from its longest length down,
@@ -925,13 +920,12 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
             uint offBase = matches[matchIndex].OffBase;
             uint lastLength = matches[matchIndex].Length;
             uint startLength = matchIndex > 0 ? matches[matchIndex - 1].Length + 1 : minMatch;
-            uint offCode = (uint)BitOperations.Log2(offBase);
             int offsetPrice = basePrice + (int)OffsetPrice(optimal, offBase);
             for (uint length = lastLength; length >= startLength; length--)
             {
                 uint position = cur + length;
                 Bounds.Index((nint)position, OptimalState.OptSize);
-                int price = offsetPrice + (int)MatchLengthPrice(optimal, offCode, length);
+                int price = offsetPrice + (int)MatchLengthCost(optimal, length);
                 OptimalNode* node = opt + position;
                 if ((position > lastPosition) || (price < node->Price))
                 {
@@ -964,15 +958,24 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
     {
         for (uint u = 0; u < literalLength; u++)
         {
-            optimal.LiteralFrequencies[literals[u]] += LiteralFrequencyAdd;
+            uint literal = literals[u];
+            uint frequency = optimal.LiteralFrequencies[literal] + LiteralFrequencyAdd;
+            optimal.LiteralFrequencies[literal] = frequency;
+            optimal.LiteralWeights[literal] = Weight(frequency);
         }
 
         optimal.LiteralSum += literalLength * LiteralFrequencyAdd;
-        optimal.LiteralLengthFrequencies[LiteralLengthCode(literalLength)]++;
+        uint code = LiteralLengthCode(literalLength);
+        optimal.LiteralLengthFrequencies[code]++;
+        SetLiteralLengthCost(optimal, code);
         optimal.LiteralLengthSum++;
-        optimal.OffCodeFrequencies[BitOperations.Log2(offBase)]++;
+        code = (uint)BitOperations.Log2(offBase);
+        optimal.OffCodeFrequencies[code]++;
+        SetOffCodeCost(optimal, code);
         optimal.OffCodeSum++;
-        optimal.MatchLengthFrequencies[MatchLengthCode(matchLength - 3)]++;
+        code = MatchLengthCode(matchLength - 3);
+        optimal.MatchLengthFrequencies[code]++;
+        SetMatchLengthCost(optimal, code);
         optimal.MatchLengthSum++;
     }
 
