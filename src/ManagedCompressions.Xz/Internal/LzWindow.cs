@@ -187,10 +187,14 @@ internal sealed unsafe partial class LzWindow
         _fourLanes = false;
         CyclicPos = 0;
         Action = ActionRun;
+        _aheadNext = 0;
+        _aheadEnd = 0;
+        _aheadSize = AheadMax;
     }
 
     /// <summary>The memory the buffers hold.</summary>
-    public long RetainedBytes => _buffer.Length + (4L * _hash.Length) + (4L * _son.Length) + (4L * _heads.Length);
+    public long RetainedBytes => _buffer.Length + (4L * _hash.Length) + (4L * _son.Length) + (4L * _heads.Length)
+        + (sizeof(ulong) * (long)_aheadMatches.Length);
 
     /// <summary>
     /// Between streams, lets go of the window and the trees when they hold more than
@@ -796,6 +800,11 @@ internal sealed unsafe partial class LzWindow
 
     private uint Bt4Find(Span<LzmaMatch> matches)
     {
+        if (IsAhead())
+        {
+            return TakeAhead(matches);
+        }
+
         if (!Header(true, 4, out uint lenLimit))
         {
             return 0;
@@ -865,6 +874,12 @@ internal sealed unsafe partial class LzWindow
         {
             do
             {
+                if (hashBytes == 4 && IsAhead())
+                {
+                    amount -= SkipAheadOf(amount) - 1;
+                    continue;
+                }
+
                 if (!Header(true, hashBytes, out uint lenLimit))
                 {
                     continue;
@@ -908,54 +923,8 @@ internal sealed unsafe partial class LzWindow
         }
     }
 
-    /// <summary>
-    /// Whether the binary tree has outgrown the caches, as a type argument of its walks: then each node is
-    /// prefetched ahead of the walk. In a tree the L2 cache holds, the prefetches would only cost their
-    /// instructions.
-    /// </summary>
-    private interface ITreeReach
-    {
-        static abstract bool Prefetch { get; }
-    }
-
-    private readonly struct CachedTree : ITreeReach
-    {
-        public static bool Prefetch => false;
-    }
-
-    private readonly struct FarTree : ITreeReach
-    {
-        public static bool Prefetch => true;
-    }
-
-    /// <summary>The positions from which a tree is a <see cref="FarTree"/>: 4 MiB of tree, at eight bytes each.</summary>
-    private const uint FarTreePositions = 1 << 19;
-
-    /// <summary>Whether the tree has as many positions; never on Arm64, where .NET has no prefetch.</summary>
-    private bool IsFarTree => Sse.IsSupported && Math.Min(_filled, CyclicSize) >= FarTreePositions;
-
-    /// <summary>
-    /// Brings on its way the node of the position <paramref name="delta"/> back. Any distance will do, one
-    /// past the window's too: a prefetch reads nothing and never faults. Not the position's bytes too:
-    /// the walk reads those of one child in two, and the other's lines cost what the first's save.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PrefetchNode(uint* son, uint delta, uint cyclicPos, uint cyclicSize)
-    {
-        if (Sse.IsSupported)
-        {
-            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
-            Sse.Prefetch0(son + (link << 1));
-        }
-    }
-
     /// <summary>The binary tree's matches, the tree rebuilt around the position: <c>bt_find_func</c>.</summary>
-    private LzmaMatch* BtFind(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son, LzmaMatch* matches, uint lenBest) => IsFarTree
-        ? BtFind<FarTree>(lenLimit, pos, cur, curMatch, son, matches, lenBest)
-        : BtFind<CachedTree>(lenLimit, pos, cur, curMatch, son, matches, lenBest);
-
-    private LzmaMatch* BtFind<TReach>(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son, LzmaMatch* matches, uint lenBest)
-        where TReach : ITreeReach
+    private LzmaMatch* BtFind(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son, LzmaMatch* matches, uint lenBest)
     {
         uint depth = Depth;
         uint cyclicPos = CyclicPos;
@@ -981,13 +950,6 @@ internal sealed unsafe partial class LzWindow
             // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
             Bounds.Range((nint)(link << 1), 2, _son.Length);
             uint* pair = son + (link << 1);
-            if (TReach.Prefetch)
-            {
-                // Both children: which one the walk takes, the bytes compared below tell.
-                PrefetchNode(son, pos - pair[0], cyclicPos, cyclicSize);
-                PrefetchNode(son, pos - pair[1], cyclicPos, cyclicSize);
-            }
-
             byte* pb = cur - delta;
             uint len = Math.Min(len0, len1);
             if (pb[len] == cur[len])
@@ -1028,19 +990,6 @@ internal sealed unsafe partial class LzWindow
     /// <summary>The binary tree rebuilt around the position, no match kept: <c>bt_skip_func</c>.</summary>
     private void BtSkipFunc(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son)
     {
-        if (IsFarTree)
-        {
-            BtSkipFunc<FarTree>(lenLimit, pos, cur, curMatch, son);
-        }
-        else
-        {
-            BtSkipFunc<CachedTree>(lenLimit, pos, cur, curMatch, son);
-        }
-    }
-
-    private void BtSkipFunc<TReach>(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son)
-        where TReach : ITreeReach
-    {
         uint depth = Depth;
         uint cyclicPos = CyclicPos;
         uint cyclicSize = CyclicSize;
@@ -1065,13 +1014,6 @@ internal sealed unsafe partial class LzWindow
             // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
             Bounds.Range((nint)(link << 1), 2, _son.Length);
             uint* pair = son + (link << 1);
-            if (TReach.Prefetch)
-            {
-                // Both children: which one the walk takes, the bytes compared below tell.
-                PrefetchNode(son, pos - pair[0], cyclicPos, cyclicSize);
-                PrefetchNode(son, pos - pair[1], cyclicPos, cyclicSize);
-            }
-
             byte* pb = cur - delta;
             uint len = Math.Min(len0, len1);
             if (pb[len] == cur[len])
