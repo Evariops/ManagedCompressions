@@ -211,7 +211,8 @@ public sealed class BlocksOnThreadsTests
     /// <summary>
     /// Frames of every kind, whole, cut, flushed half-way or damaged, given whole or in pieces into
     /// destinations of every size: call after call, several threads return what one returns, and write
-    /// the same content.
+    /// the same content. One trial in two leaves every group but the first to the threads of the pool,
+    /// which a busy machine may start too late to take any otherwise.
     /// </summary>
     [Fact]
     public void Frames_decode_as_on_one_thread_whatever_they_hold()
@@ -239,6 +240,7 @@ public sealed class BlocksOnThreadsTests
         for (int trial = 0; trial < Trials; trial++)
         {
             (Lz4FrameDecoder one, Lz4FrameDecoder several, bool with) = decoders[random.Next(decoders.Count)];
+            several.Shared.FirstGroupOnly = trial % 2 == 0;
             byte[] data = Content(random, random.Next(4) == 0 ? random.Next(3_000_000, 6_000_000) : random.Next(200_000, 2_000_000));
             Preferences prefs = Lz4FrameDecoderTests.Prefs(4 + random.Next(4), random.Next(8) != 0, random.Next(2) == 0, random.Next(2) == 0, random.Next(2) == 0, random.Next(-3, 4));
 
@@ -265,7 +267,8 @@ public sealed class BlocksOnThreadsTests
         }
 
         Assert.True(refused > Trials / 20 && read > Trials / 4, $"{refused} refused, {read} read");
-        Assert.True(decoders.Sum(d => d.Several.Shared.DoneByHelpers) > 0);
+        int helped = decoders.Sum(d => d.Several.Shared.DoneByHelpers);
+        Assert.True(helped > Trials / 20, $"{helped} groups by the pool's threads");
     }
 
     /// <summary>
