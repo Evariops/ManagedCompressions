@@ -123,7 +123,7 @@ internal sealed unsafe partial class CompressEngine
     public long StreamBytes => (_input?.Length ?? 0) + (_pending?.Length ?? 0);
 
     /// <summary>The memory the engine holds: its tables, its block's symbols and its streaming buffers.</summary>
-    public long RetainedBytes => (4L * _head.Length) + (4L * _rowPositions.Length) + _rowTags.Length + _rowHeads.Length + (2L * _chain.Length) + (9L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
+    public long RetainedBytes => (4L * _head.Length) + (4L * _rows.Length) + (2L * _chain.Length) + (9L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
 
     /// <summary>Forgets the stream, written or not: the engine of a new one, which writes what a new engine writes.</summary>
     public void ResetStream()
@@ -132,7 +132,8 @@ internal sealed unsafe partial class CompressEngine
         if (_base > RebaseThreshold)
         {
             Array.Clear(_head);
-            Array.Clear(_rowPositions);
+            Array.Clear(_rows);
+            _rowsSwept = 0;
             if (_three is not null)
             {
                 Array.Clear(_three);
@@ -362,7 +363,7 @@ internal sealed unsafe partial class CompressEngine
     {
         int delta = (at - FirstBase) & ~_windowMask;
         Lower(_head, delta);
-        Lower(_rowPositions, delta);
+        LowerRows(delta);
         if (_three is not null)
         {
             Lower(_three, delta);

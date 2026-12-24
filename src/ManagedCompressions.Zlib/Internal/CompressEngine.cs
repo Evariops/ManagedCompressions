@@ -49,12 +49,14 @@ internal sealed unsafe partial class CompressEngine
 
     /// <summary>
     /// The rows, for the levels that search them, which have no hash table and no chains; empty at the
-    /// others: <see cref="RowEntries"/> positions and as many tags each, and the place of the latest.
+    /// others: <see cref="RowEntries"/> entries each, a position and its tag in one word, the latest first.
+    /// Pinned, from the first line of cache on: a row is one line.
     /// </summary>
-    private readonly int[] _rowPositions = [];
-    private readonly byte[] _rowTags = [];
-    private readonly byte[] _rowHeads = [];
+    private readonly uint[] _rows = [];
     private readonly int _rowBits;
+
+    /// <summary>The position the rows were last swept at (<see cref="SweepRows"/>).</summary>
+    private int _rowsSwept;
 
     /// <summary>The last position of each three bytes, for the levels that look for matches of three; null at the others.</summary>
     private readonly int[]? _three;
@@ -108,9 +110,7 @@ internal sealed unsafe partial class CompressEngine
         _rowBits = Math.Min(MemoryLevel + 4, 12);
         if (Config.Rows)
         {
-            _rowPositions = new int[RowEntries << _rowBits];
-            _rowTags = new byte[RowEntries << _rowBits];
-            _rowHeads = new byte[1 << _rowBits];
+            _rows = GC.AllocateArray<uint>((RowEntries << _rowBits) + RowEntries, pinned: true);
         }
 
         _head = Config.Rows ? [] : new int[1 << hashBits];
@@ -175,7 +175,8 @@ internal sealed unsafe partial class CompressEngine
         }
 
         Array.Clear(_head);
-        Array.Clear(_rowPositions);
+        Array.Clear(_rows);
+        _rowsSwept = 0;
         if (_three is not null)
         {
             Array.Clear(_three);

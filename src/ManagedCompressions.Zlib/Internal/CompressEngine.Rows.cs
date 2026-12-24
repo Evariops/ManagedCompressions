@@ -2,6 +2,7 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zlib.Internal;
@@ -20,9 +21,7 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>The tables of a search and the input's bounds, in one place in the frame: the search's registers are for its loop.</summary>
     private struct RowTables
     {
-        public int* Positions;
-        public byte* Tags;
-        public byte* Heads;
+        public uint* Rows;
         public int* Three;
 
         /// <summary>The position p of the tables is at Start + p.</summary>
@@ -46,36 +45,23 @@ internal sealed unsafe partial class CompressEngine
         {
             uint bytes = Unsafe.ReadUnaligned<uint>(ip);
             uint hash = (bytes * 2654435761u) >> Shift;
-            nuint row = (nuint)(hash >> RowTagBits);
-            int at = (int)(ip - Start);
-            byte* tags = Tags + (row * RowEntries);
-            int* positions = Positions + (row * RowEntries);
-            uint head = Heads[row];
-            uint found = RowCandidates(tags, (byte)hash);
-
-            // The place of ip, below the latest, which it replaces the oldest at.
-            uint slot = (head - 1) & (RowEntries - 1);
-            Heads[row] = (byte)slot;
-
-            // Turned so that the latest entry, at the row's head, is the lowest bit.
-            found = ((found | (found << RowEntries)) >> (int)head) & ((1u << RowEntries) - 1);
-            int max = (int)Math.Min(MaxMatch, End - ip);
-            if (found != 0 && length < max)
+            uint* row = Rows + ((nuint)(hash >> RowTagBits) * RowEntries);
+            uint entry = (uint)(ip - Start) + (hash << RowTagShift);
+            uint found = RowCandidates(row, entry, (uint)MaxDistance);
+            if (found == 0)
             {
-                int maxDistance = MaxDistance;
-                byte* start = Start;
+                PushInRow(row, entry);
+                return length;
+            }
+
+            int max = (int)Math.Min(MaxMatch, End - ip);
+            if (length < max)
+            {
                 do
                 {
-                    int candidate = positions[(head + (uint)BitOperations.TrailingZeroCount(found)) & (RowEntries - 1)];
-                    if (at - candidate > maxDistance)
-                    {
-                        // Those after are older still, or an earlier stream's.
-                        break;
-                    }
-
                     // The four bytes that end a match one longer: a candidate without them is passed over.
-                    byte* match = start + candidate;
-                    Bounds.Within(ip + length - 3, 4, start, End);
+                    byte* match = ip - (entry - row[(uint)BitOperations.TrailingZeroCount(found)]);
+                    Bounds.Within(ip + length - 3, 4, Start, End);
                     if (Unsafe.ReadUnaligned<uint>(match + length - 3) == Unsafe.ReadUnaligned<uint>(ip + length - 3))
                     {
                         int longer = MatchLength(ip, match, max);
@@ -95,8 +81,7 @@ internal sealed unsafe partial class CompressEngine
                 while (--candidates != 0 && found != 0);
             }
 
-            tags[slot] = (byte)hash;
-            positions[slot] = at;
+            PushInRow(row, entry);
             return length;
         }
 
@@ -127,18 +112,11 @@ internal sealed unsafe partial class CompressEngine
         {
             int shift = Shift;
             byte* start = Start;
-            byte* heads = Heads;
-            byte* tags = Tags;
-            int* positions = Positions;
+            uint* rows = Rows;
             for (byte* q = p; q < to; q++)
             {
                 uint hash = (Unsafe.ReadUnaligned<uint>(q) * 2654435761u) >> shift;
-                nuint row = (nuint)(hash >> RowTagBits);
-                uint slot = (uint)(heads[row] - 1) & (RowEntries - 1);
-                heads[row] = (byte)slot;
-                nuint entry = (row * RowEntries) + slot;
-                tags[entry] = (byte)hash;
-                positions[entry] = (int)(q - start);
+                PushInRow(rows + ((nuint)(hash >> RowTagBits) * RowEntries), (uint)(q - start) + (hash << RowTagShift));
             }
 
             int* three = Three;
@@ -152,25 +130,119 @@ internal sealed unsafe partial class CompressEngine
         }
     }
 
+    /// <summary>The place of an entry's tag: above the 24 bits its position is known to.</summary>
+    private const int RowTagShift = 24;
+
+    /// <summary>The rows, from the first line of cache of their array on.</summary>
+    private uint* Rows64() => (uint*)(((nuint)Pointer(_rows) + 63) & ~(nuint)63);
+
     /// <summary>
-    /// The entries of a row whose tag is <paramref name="tag"/>, a bit each: the same whether the processor
-    /// compares them at once or not, so that the stream does not depend on it.
+    /// Makes sure, before the rows are searched and filled from the position <paramref name="at"/> on, by one
+    /// block at most, that none of their entries becomes 2^24 positions old, which would be taken for new.
+    /// </summary>
+    /// <remarks>
+    /// Every 2^23 positions, the entries past the window are made a window old. A block takes at most
+    /// <see cref="BlockSymbols"/> matches of <see cref="MaxMatch"/> bytes, half as many positions.
+    /// </remarks>
+    private void SweepRows(int at)
+    {
+        uint since = (uint)(at - _rowsSwept);
+        if (since < 1 << (RowTagShift - 1))
+        {
+            return;
+        }
+
+        uint farthest = since < (1 << RowTagShift) - (uint)(2 << WindowLog) ? (uint)_maxDistance : 0;
+        uint past = (uint)(at - _maxDistance - 1);
+        foreach (ref uint entry in _rows.AsSpan())
+        {
+            uint age = ((uint)at - entry) & ((1u << RowTagShift) - 1);
+            if (age > farthest)
+            {
+                entry = past;
+            }
+        }
+
+        _rowsSwept = at;
+    }
+
+    /// <summary>Brings the positions of the rows down by <paramref name="delta"/>, their ages the same.</summary>
+    private void LowerRows(int delta)
+    {
+        foreach (ref uint entry in _rows.AsSpan())
+        {
+            entry -= (uint)delta;
+        }
+
+        _rowsSwept -= delta;
+    }
+
+    /// <summary>
+    /// The entries of <paramref name="row"/> with the tag of <paramref name="wanted"/>, at most
+    /// <paramref name="maxDistance"/> before it, a bit each, the latest first: less an entry of the same tag,
+    /// <paramref name="wanted"/> is their distance, and of another, 2^24 more at least. The same whatever the
+    /// processor's vectors, so that the stream does not depend on them.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint RowCandidates(byte* tags, byte tag)
+    private static uint RowCandidates(uint* row, uint wanted, uint maxDistance)
     {
+        if (Vector512.IsHardwareAccelerated)
+        {
+            return (uint)Vector512.LessThanOrEqual(Vector512.Create(wanted) - Vector512.Load(row), Vector512.Create(maxDistance)).ExtractMostSignificantBits();
+        }
+
+        if (Vector256.IsHardwareAccelerated)
+        {
+            Vector256<uint> wanted256 = Vector256.Create(wanted);
+            Vector256<uint> farthest256 = Vector256.Create(maxDistance);
+            return Vector256.LessThanOrEqual(wanted256 - Vector256.Load(row), farthest256).ExtractMostSignificantBits()
+                | (Vector256.LessThanOrEqual(wanted256 - Vector256.Load(row + 8), farthest256).ExtractMostSignificantBits() << 8);
+        }
+
         if (Vector128.IsHardwareAccelerated)
         {
-            return Vector128.Equals(Vector128.Load(tags), Vector128.Create(tag)).ExtractMostSignificantBits();
+            // Narrowed to a byte an entry first: extracting a vector's bits is several instructions on Arm.
+            Vector128<uint> wanted128 = Vector128.Create(wanted);
+            Vector128<uint> farthest128 = Vector128.Create(maxDistance);
+            Vector128<ushort> first = Vector128.Narrow(
+                Vector128.LessThanOrEqual(wanted128 - Vector128.Load(row), farthest128),
+                Vector128.LessThanOrEqual(wanted128 - Vector128.Load(row + 4), farthest128));
+            Vector128<ushort> last = Vector128.Narrow(
+                Vector128.LessThanOrEqual(wanted128 - Vector128.Load(row + 8), farthest128),
+                Vector128.LessThanOrEqual(wanted128 - Vector128.Load(row + 12), farthest128));
+            return Vector128.Narrow(first, last).ExtractMostSignificantBits();
         }
 
         uint candidates = 0;
         for (int i = 0; i < RowEntries; i++)
         {
-            candidates |= (tags[i] == tag ? 1u : 0u) << i;
+            candidates |= (wanted - row[i] <= maxDistance ? 1u : 0u) << i;
         }
 
         return candidates;
+    }
+
+    /// <summary>A new entry first in its row, the others moved by one place, the oldest out.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PushInRow(uint* row, uint entry)
+    {
+        if (Avx512F.IsSupported && Vector512.IsHardwareAccelerated)
+        {
+            Avx512F.AlignRight32(Vector512.Load(row), Vector512.Create(entry), 15).Store(row);
+        }
+        else if (Avx2.IsSupported)
+        {
+            Vector256<uint> turn = Vector256.Create(7u, 0, 1, 2, 3, 4, 5, 6);
+            Vector256<uint> first = Avx2.PermuteVar8x32(Vector256.Load(row), turn);
+            Vector256<uint> last = Avx2.PermuteVar8x32(Vector256.Load(row + 8), turn);
+            Avx2.Blend(first, Vector256.Create(entry), 1).Store(row);
+            Avx2.Blend(last, first, 1).Store(row + 8);
+        }
+        else
+        {
+            new ReadOnlySpan<uint>(row, RowEntries - 1).CopyTo(new Span<uint>(row + 1, RowEntries - 1));
+            *row = entry;
+        }
     }
 
     /// <summary>
@@ -180,17 +252,14 @@ internal sealed unsafe partial class CompressEngine
     /// </summary>
     private int Rows(byte* src, int position, int stop, int end)
     {
-        fixed (int* positions = _rowPositions)
-        fixed (byte* tags = _rowTags)
-        fixed (byte* heads = _rowHeads)
+        SweepRows(_base + position);
         fixed (int* three = _three)
         {
             Gathered block = OpenBlock();
             MatchConfig config = Config;
             RowTables tables = new()
             {
-                Positions = positions, Tags = tags, Heads = heads, Three = three,
-                Start = src - _base, End = src + end, MaxDistance = _maxDistance, Shift = 32 - _rowBits - RowTagBits, Nice = config.Nice,
+                Rows = Rows64(), Three = three, Start = src - _base, End = src + end, MaxDistance = _maxDistance, Shift = 32 - _rowBits - RowTagBits, Nice = config.Nice,
             };
 
             // No earlier than the position: a pointer before an empty input's, null, would be past every other.

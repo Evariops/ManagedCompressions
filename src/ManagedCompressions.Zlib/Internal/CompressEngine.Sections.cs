@@ -110,16 +110,9 @@ internal sealed unsafe partial class CompressEngine
             }
             else if (Config.Rows)
             {
-                fixed (int* positions = _rowPositions)
-                fixed (byte* tags = _rowTags)
-                fixed (byte* rowHeads = _rowHeads)
-                {
-                    RowTables tables = new()
-                    {
-                        Positions = positions, Tags = tags, Heads = rowHeads, Start = src - baseShift, Shift = 32 - _rowBits - RowTagBits,
-                    };
-                    tables.Insert(src, src + limit);
-                }
+                SweepRows(baseShift);
+                RowTables tables = new() { Rows = Rows64(), Start = src - baseShift, Shift = 32 - _rowBits - RowTagBits };
+                tables.Insert(src, src + limit);
             }
             else
             {
