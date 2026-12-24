@@ -105,7 +105,8 @@ public sealed class CompressAsyncTests
             var compressor = new ZlibCompressor(level);
             for (int i = 0; i < 6; i++)
             {
-                byte[] data = DataKinds.Generate(DataKinds.All[random.Next(DataKinds.All.Length)], random.Next(3 * Section), random.Next());
+                // The first is small: level 9 has another search for it, which the next call must not go on with.
+                byte[] data = DataKinds.Generate(DataKinds.All[random.Next(DataKinds.All.Length)], i == 0 ? 5000 : random.Next(3 * Section), random.Next());
                 if (i % 2 == 0)
                 {
                     Assert.Equal(CompressorTests.Compress(new ZlibCompressor(level), data, "new"), CompressorTests.Compress(compressor, data, "kept"));

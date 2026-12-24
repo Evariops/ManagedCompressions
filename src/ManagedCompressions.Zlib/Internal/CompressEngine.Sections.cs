@@ -108,22 +108,11 @@ internal sealed unsafe partial class CompressEngine
             {
                 RecordInBuckets(src, limit);
             }
-            else if (Config.Rows)
-            {
-                SweepRows(baseShift);
-                RowTables tables = new() { Rows = Rows64(), Start = src - baseShift, Shift = 32 - _rowBits - RowTagBits };
-                tables.Insert(src, src + limit);
-            }
             else
             {
-                fixed (int* head = _head)
-                fixed (ushort* chain = _chain)
-                {
-                    for (int q = 0; q < limit; q++)
-                    {
-                        Insert(src, q, head, chain, _hashShift, _windowMask, _maxDistance, baseShift);
-                    }
-                }
+                SweepRows(baseShift);
+                RowTables tables = new() { Rows = FirstRow(_rows), LongRows = FirstRow(_longRows), Start = src - baseShift, Shift = 32 - _rowBits - RowTagBits };
+                tables.Insert(src, src + limit);
             }
 
             if (three != null)

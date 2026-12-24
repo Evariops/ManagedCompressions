@@ -123,7 +123,7 @@ internal sealed unsafe partial class CompressEngine
     public long StreamBytes => (_input?.Length ?? 0) + (_pending?.Length ?? 0);
 
     /// <summary>The memory the engine holds: its tables, its block's symbols and its streaming buffers.</summary>
-    public long RetainedBytes => (4L * _head.Length) + (4L * _rows.Length) + (2L * _chain.Length) + (9L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
+    public long RetainedBytes => (4L * _head.Length) + (4L * (_rows.Length + _longRows.Length)) + (9L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
 
     /// <summary>Forgets the stream, written or not: the engine of a new one, which writes what a new engine writes.</summary>
     public void ResetStream()
@@ -133,6 +133,7 @@ internal sealed unsafe partial class CompressEngine
         {
             Array.Clear(_head);
             Array.Clear(_rows);
+            Array.Clear(_longRows);
             _rowsSwept = 0;
             if (_three is not null)
             {
@@ -233,7 +234,7 @@ internal sealed unsafe partial class CompressEngine
             {
                 fixed (byte* input = _input)
                 {
-                    _position = Gather(input, _position, stop, _filled);
+                    _position = Gather(input, _position, stop, _filled, Config.Deep);
                 }
 
                 if (Symbols == BlockSymbols)
@@ -352,16 +353,11 @@ internal sealed unsafe partial class CompressEngine
 
     /// <summary>
     /// Brings the positions of the tables down before they overflow, so that <paramref name="at"/> becomes
-    /// at most twice the window: those within the window keep their place, the others become too far back.
+    /// what a new engine's first is: those within the window keep their place, the others become too far back.
     /// </summary>
-    /// <remarks>
-    /// The shift is a multiple of the window. The chains hold distances, which do not change, at the slot
-    /// of their position modulo the window, which must not change either: shifted by anything else, a
-    /// position would be looked for in another's slot, and the stream would differ from a new engine's.
-    /// </remarks>
     private void Rebase(int at)
     {
-        int delta = (at - FirstBase) & ~_windowMask;
+        int delta = at - FirstBase;
         Lower(_head, delta);
         LowerRows(delta);
         if (_three is not null)

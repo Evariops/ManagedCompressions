@@ -1,0 +1,107 @@
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.Security.Cryptography;
+using ManagedCompressions.Zlib.Tests.Support;
+using Xunit;
+
+namespace ManagedCompressions.Zlib.Tests;
+
+/// <summary>
+/// The rows of levels 4 to 9, whose entries hold a position's 24 low bits below its tag: one 2^24 positions
+/// old reads as a new one, and is made older on the way (<c>CompressEngine.SweepRows</c>).
+/// </summary>
+public sealed class RowTests
+{
+    /// <summary>
+    /// A block, then zeros, then the block again <paramref name="distance"/> positions past 2^24 from its
+    /// first time: each of its positions finds an entry of its own hash that would read as that distance
+    /// back, before the start of the source, where the page faults.
+    /// </summary>
+    [Theory]
+    [InlineData(4, 1)]
+    [InlineData(4, 32_767)]
+    [InlineData(6, 9_000)]
+    [InlineData(8, 20_000)]
+    [InlineData(9, 1)]
+    [InlineData(9, 20_000)]
+    [InlineData(9, 32_767)]
+    public void An_entry_2_to_the_24_positions_old_is_not_a_new_one(int level, int distance)
+    {
+        const int Length = 60_000;
+        byte[] data = new byte[Length];
+        new Random(level + distance).NextBytes(data);
+        byte[] expected = new byte[2 * Length];
+        Assert.True(new ZlibCompressor(level, ZlibFormat.Deflate).TryCompress(data, expected, out int expectedWritten));
+
+        var compressor = new ZlibCompressor(level, ZlibFormat.Deflate);
+        byte[] compressed = new byte[2 * Length];
+        Assert.True(compressor.TryCompress(data, compressed, out _));
+
+        // Each stream moves the positions by its length, the window and one.
+        const int Between = (1 << 15) + 1;
+        byte[] zeros = new byte[(1 << 24) + distance - Length - (2 * Between)];
+        Assert.True(compressor.TryCompress(zeros, compressed, out _));
+
+        using var source = new GuardedBuffer(Length);
+        Span<byte> guarded = source.AtStart(Length);
+        data.CopyTo(guarded);
+        Assert.True(compressor.TryCompress(guarded, compressed, out int written));
+        Assert.True(expected.AsSpan(0, expectedWritten).SequenceEqual(compressed.AsSpan(0, written)), "the stream differs from a new compressor's");
+    }
+
+    /// <summary>
+    /// Level 9 does without its rows of seven bytes up to 8 KiB in one call: a compressor that goes from one
+    /// size to the other writes what a new one writes, and what it writes is read back.
+    /// </summary>
+    [Fact]
+    public void Level_9_goes_from_small_sources_to_large_ones_and_back()
+    {
+        var kept = new ZlibCompressor(9, ZlibFormat.Zlib);
+        byte[] actual = new byte[1 << 20];
+        byte[] expected = new byte[1 << 20];
+        int seed = 0;
+        foreach (string kind in DataKinds.All)
+        {
+            foreach (int length in new[] { 8192, 8193, 100, 300_000, 8191, 40_000, 8192, 0, 70_000 })
+            {
+                byte[] data = DataKinds.Generate(kind, length, seed++);
+                Assert.True(kept.TryCompress(data, actual, out int written));
+                Assert.True(new ZlibCompressor(9, ZlibFormat.Zlib).TryCompress(data, expected, out int expectedWritten));
+                Assert.True(expected.AsSpan(0, expectedWritten).SequenceEqual(actual.AsSpan(0, written)), $"{kind}, {length} bytes: the stream differs from a new compressor's");
+
+                using var inflate = new ZLibStream(new MemoryStream(actual, 0, written), CompressionMode.Decompress);
+                byte[] content = new byte[length + 1];
+                Assert.Equal(length, inflate.ReadAtLeast(content, length + 1, throwOnEndOfStream: false));
+                Assert.True(data.AsSpan().SequenceEqual(content.AsSpan(0, length)), $"{kind}, {length} bytes: the content differs");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The streams of levels 1 to 9, by their fingerprint: the buckets and the rows are searched and pushed by
+    /// 512, 256 or 128 bits or an entry at a time, and the stream does not say which. The fingerprint changes
+    /// with the compressor; the runs without AVX-512, without AVX2 and without intrinsics must agree on it.
+    /// </summary>
+    [Fact]
+    public void The_streams_are_the_same_whatever_the_processors_vectors()
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] compressed = new byte[1 << 20];
+        for (int level = 1; level <= 9; level++)
+        {
+            var compressor = new ZlibCompressor(level, ZlibFormat.Zlib);
+            for (int kind = 0; kind < DataKinds.All.Length; kind++)
+            {
+                foreach (int length in new[] { 1000, 150_000 })
+                {
+                    Assert.True(compressor.TryCompress(DataKinds.Generate(DataKinds.All[kind], length, kind), compressed, out int written));
+                    hash.AppendData(compressed.AsSpan(0, written));
+                }
+            }
+        }
+
+        string fingerprint = Convert.ToHexString(hash.GetHashAndReset());
+        Assert.True(fingerprint == "0046A281C7F55321FCC5A6D05BCB735E6C7AD70E54606BEA8256D44017E09DF4", $"Fingerprint {fingerprint}.");
+    }
+}
