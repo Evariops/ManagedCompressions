@@ -827,8 +827,8 @@ internal sealed class HuffmanTable
     /// </remarks>
     private void BuildDouble()
     {
-        // Four entries past the table: a fill writes four at a time.
-        uint[] table = _double ??= new uint[(1 << DoubleLog) + 4];
+        // Eight entries past the table: a fill writes four at a time, a copy eight.
+        uint[] table = _double ??= new uint[(1 << DoubleLog) + Vector256<uint>.Count];
         int scale = DoubleLog - TableLog;
         ref ushort single = ref MemoryMarshal.GetArrayDataReference(Entries);
         ref uint output = ref MemoryMarshal.GetArrayDataReference(table);
@@ -863,8 +863,10 @@ internal sealed class HuffmanTable
             firstFitting[r] = (short)k;
         }
 
-        // ---- each first symbol's run: the values that keep it alone, then one run a second symbol
-        for (int j = 0; j < runs; j++)
+        // ---- each first symbol's run: the values that keep it alone, then one run a second symbol. The
+        // symbols of one length follow each other and differ in nothing else: the runs of the first are
+        // those of the others, copied with another first symbol.
+        for (int j = 0; j < runs;)
         {
             int firstBits = runBits[j];
             int room = DoubleLog - firstBits;
@@ -881,6 +883,24 @@ internal sealed class HuffmanTable
                 AssertFill(runStart[j] + (runStart[f] >> firstBits), 1 << (room - secondBits), table.Length);
                 Fill(ref Unsafe.Add(ref row, runStart[f] >> firstBits), 1 << (room - secondBits), pair);
             }
+
+            int same = j + 1;
+            ref uint next = ref row;
+            for (; same < runs && runBits[same] == firstBits; same++)
+            {
+                next = ref Unsafe.Add(ref next, 1 << room);
+                Bounds.Range(runStart[same], Math.Max(1 << room, Vector256<uint>.Count), table.Length);
+                var other = Vector256.Create(firstSymbol ^ ((uint)runSymbol[same] << 8));
+                nuint i = 0;
+                do
+                {
+                    (Vector256.LoadUnsafe(ref row, i) ^ other).StoreUnsafe(ref next, i);
+                    i += (nuint)Vector256<uint>.Count;
+                }
+                while (i < (nuint)1 << room);
+            }
+
+            j = same;
         }
 
         _hasDouble = true;
