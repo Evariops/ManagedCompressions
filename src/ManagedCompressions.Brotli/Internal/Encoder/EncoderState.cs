@@ -67,7 +67,7 @@ internal sealed unsafe partial class EncoderState
     private HashLongestMatchQuickly<Small<H2>> _h2Small;
     private HashLongestMatchQuickly<Small<H3>> _h3Small;
     private HashLongestMatchQuickly<Small<H4>> _h4Small;
-    private HashLongestMatchQuickly<H54> _h54;
+    private HashLongestMatchQuickly<Tagged<H54>> _h54;
     private HashLongestMatch<FourByteHash, NoBucketTags> _h5;
     private HashLongestMatch<FiveByteHash, NoBucketTags> _h6;
     private HashLongestMatch<FourByteHash, BucketTags> _h5Tagged;
