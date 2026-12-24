@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 using static ManagedCompressions.Lz4.Internal.Lz4Common;
 
@@ -1730,16 +1731,16 @@ internal sealed unsafe partial class Lz4HighEncoder
     }
 
     /// <summary>
-    /// The optimal parser's search: a method of its own, called once a position, where the search
-    /// loop has the registers to itself rather than share them with the parser's: <c>LZ4HC_FindLongestMatch</c>.
+    /// The optimal parser's search, <c>LZ4HC_FindLongestMatch</c>, by either of two methods of their own,
+    /// where the search loop has the registers to itself rather than share them with the parser's.
     /// </summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private Match FindLongestMatch<TFavor, TExt>(byte* ip, byte* iHighLimit, int nbSearches)
         where TFavor : struct, IFlag
         where TExt : struct, IFlag
     {
         Match md = TExt.On || TFavor.On || _usingDictCtx || IsOneByte(Read32(ip))
-            ? InsertAndGetWiderMatch<Yes, Yes, TFavor, TExt>(ip, ip, iHighLimit, MinMatch - 1, nbSearches)
+            ? FindInAll<TFavor, TExt>(ip, iHighLimit, nbSearches)
             : SearchFrom<Yes>(ip, iHighLimit, nbSearches);
         if (md.Length < MinMatch)
         {
@@ -1755,7 +1756,16 @@ internal sealed unsafe partial class Lz4HighEncoder
         return md;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private Match FindInAll<TFavor, TExt>(byte* ip, byte* iHighLimit, int nbSearches)
+        where TFavor : struct, IFlag
+        where TExt : struct, IFlag => InsertAndGetWiderMatch<Yes, Yes, TFavor, TExt>(ip, ip, iHighLimit, MinMatch - 1, nbSearches);
+
     /// <summary>The prices of the positions <paramref name="match"/> reaches from <paramref name="cur"/>: <c>LZ4HC_addMatch</c>; the end of the furthest match.</summary>
+    /// <remarks>
+    /// An entry is a vector, its price first: the cheaper of the one there and the new one is chosen without
+    /// a branch, which nothing would foretell.
+    /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int AddMatch<TFavor>(OptimalEntry* opt, int cur, Match match, int lastPos)
         where TFavor : struct, IFlag
@@ -1765,29 +1775,56 @@ internal sealed unsafe partial class Lz4HighEncoder
         // The price where the run of literals ending at cur starts, 0 when it started before the window.
         int basePrice = (ll <= cur ? opt[cur - ll].Price : 0) + (TFavor.On ? SequencePriceFds : 0);
         Bounds.Index(cur + match.Length, OptimalNum);
-        for (int ml = MinMatch; ml <= match.Length; ml++)
-        {
-            int pos = cur + ml;
-            int price = basePrice + SequencePrice(ll, ml);
+        Vector128<int>* entries = (Vector128<int>*)opt + cur;
+        Vector128<int> entry = Vector128.Create(basePrice + SequencePrice(ll, MinMatch), match.Offset, MinMatch, 0);
+        Vector128<int> oneLonger = Vector128.Create(0, 0, 1, 0);
 
-            // On an equal price, favoring the decompression speed keeps the solution there.
-            if (pos > lastPos + TrailingLiterals || price <= opt[pos].Price - (TFavor.On ? 1 : 0))
+        // On an equal price, favoring the decompression speed keeps the solution there.
+        Vector128<int> margin = Vector128.Create(TFavor.On ? 1 : 0, 0, 0, 0);
+        Vector128<int> dearer = default;
+        int priced = Math.Min(match.Length, lastPos + TrailingLiterals - cur);
+        int ml = MinMatch;
+        for (; ml <= priced; ml++)
+        {
+            if (ml >= MatchLengthMask + MinMatch)
             {
-                opt[pos] = new OptimalEntry(price, match.Offset, ml, 0);
-                if (ml == match.Length && lastPos < pos)
-                {
-                    lastPos = pos;
-                }
+                entry = entry.WithElement(0, basePrice + SequencePrice(ll, ml));
             }
+
+            Vector128<int> there = entries[ml];
+            dearer = Vector128.Shuffle(Vector128.GreaterThan(entry + margin, there), Vector128<int>.Zero);
+            entries[ml] = Vector128.ConditionalSelect(dearer, there, entry);
+            entry += oneLonger;
+        }
+
+        if (ml <= match.Length)
+        {
+            // No price there yet.
+            for (; ml <= match.Length; ml++)
+            {
+                if (ml >= MatchLengthMask + MinMatch)
+                {
+                    entry = entry.WithElement(0, basePrice + SequencePrice(ll, ml));
+                }
+
+                entries[ml] = entry;
+                entry += oneLonger;
+            }
+
+            lastPos = cur + match.Length;
+        }
+        else if (dearer.ToScalar() == 0)
+        {
+            lastPos = Math.Max(lastPos, cur + match.Length);
         }
 
         // The positions after, literals.
         Bounds.Index(lastPos + TrailingLiterals, OptimalNum + TrailingLiterals);
-        for (int addLit = 1; addLit <= TrailingLiterals; addLit++)
-        {
-            opt[lastPos + addLit] = new OptimalEntry(opt[lastPos].Price + LiteralsPrice(addLit), 0, 1, addLit);
-        }
-
+        entries = (Vector128<int>*)opt + lastPos;
+        Vector128<int> literals = Vector128.Create(opt[lastPos].Price, 0, 1, 0);
+        entries[1] = literals + Vector128.Create(PriceScale, 0, 0, 1);
+        entries[2] = literals + Vector128.Create(2 * PriceScale, 0, 0, 2);
+        entries[TrailingLiterals] = literals + Vector128.Create(3 * PriceScale, 0, 0, 3);
         return lastPos;
     }
 
