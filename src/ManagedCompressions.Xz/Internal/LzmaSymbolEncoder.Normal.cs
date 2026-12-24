@@ -1,6 +1,8 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Xz.Internal;
@@ -9,7 +11,7 @@ namespace ManagedCompressions.Xz.Internal;
 internal sealed unsafe class LengthPrices
 {
     /// <summary>The prices by position state, 272 lengths each, pinned for the life of the encoder.</summary>
-    public readonly uint[] Prices = GC.AllocateUninitializedArray<uint>(16 * 272, pinned: true);
+    public readonly uint[] Prices = GC.AllocateUninitializedArray<uint>((16 * 272) + LzmaSymbolEncoder.LengthsAtOnce, pinned: true);
     public readonly uint* Pointer;
     public readonly uint[] Counters = new uint[16];
     public uint TableSize;
@@ -20,14 +22,13 @@ internal sealed unsafe class LengthPrices
 /// <summary>A position of the normal parser's plan: <c>lzma_optimal</c>.</summary>
 internal struct LzmaOptimal
 {
-    public uint State;
+    public byte State;
     public bool Prev1IsLiteral;
     public bool Prev2;
-    public uint PosPrev2;
-    public uint BackPrev2;
-    public uint Price;
-    public uint PosPrev;
+    public ushort PosPrev;
+    public ushort PosPrev2;
     public uint BackPrev;
+    public uint BackPrev2;
     public uint Back0;
     public uint Back1;
     public uint Back2;
@@ -40,6 +41,9 @@ internal sealed unsafe partial class LzmaSymbolEncoder
     private const int MoveReducingBits = 4;
     private const int BitPriceShiftBits = 4;
     private const uint InfinityPrice = 1u << 30;
+
+    /// <summary>The lengths <see cref="Reach"/> prices at a time: the tables it reads have as many entries more.</summary>
+    internal const int LengthsAtOnce = 8;
 
     /// <summary>The price of a bit by its probability: <c>lzma_rc_prices</c>, as price_tablegen.c computes it.</summary>
     private static readonly byte[] RcPricesArray = BuildPrices();
@@ -69,6 +73,9 @@ internal sealed unsafe partial class LzmaSymbolEncoder
     }
 
     private LzmaOptimal[] _opts = [];
+
+    /// <summary>The prices of <see cref="_opts"/>, apart: the loops over lengths compare several at a time.</summary>
+    private uint[] _optPrices = [];
     private uint _distTableSize;
     private uint _matchPriceCount;
     private uint _alignPriceCount;
@@ -167,6 +174,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
         if (_opts.Length == 0)
         {
             _opts = GC.AllocateArray<LzmaOptimal>(Opts, pinned: true);
+            _optPrices = GC.AllocateUninitializedArray<uint>(Opts + LengthsAtOnce, pinned: true);
         }
     }
 
@@ -236,6 +244,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint* LenPrices(LengthPrices lengths, uint posState) => lengths.Pointer + (posState * 272) - MatchLenMin;
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private uint LiteralPrice(ushort* probs, uint pos, uint prevByte, bool matchMode, uint matchByte, uint symbol)
     {
         ushort* subcoder = probs + Literal + (3 * ((((pos << 8) + prevByte) & _literalMask) << _lc));
@@ -408,7 +417,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             if (opts[cur].Prev1IsLiteral)
             {
                 MakeLiteral(opts + posMem);
-                opts[posMem].PosPrev = posMem - 1;
+                opts[posMem].PosPrev = (ushort)(posMem - 1);
                 if (opts[cur].Prev2)
                 {
                     opts[posMem - 1].Prev1IsLiteral = false;
@@ -422,7 +431,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             backMem = opts[posPrev].BackPrev;
             posMem = opts[posPrev].PosPrev;
             opts[posPrev].BackPrev = backCur;
-            opts[posPrev].PosPrev = cur;
+            opts[posPrev].PosPrev = (ushort)cur;
             cur = posPrev;
         }
         while (cur != 0);
@@ -435,6 +444,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
     private void OptimumNormal(LzWindow mf, out uint backRes, out uint lenRes, uint position)
     {
         fixed (LzmaOptimal* opts = _opts)
+        fixed (uint* prices = _optPrices)
         fixed (ushort* probs = _probs)
         {
             if (_optsEndIndex != _optsCurrentIndex)
@@ -458,7 +468,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                 }
             }
 
-            uint lenEnd = Helper1(mf, opts, probs, out backRes, out lenRes, position);
+            uint lenEnd = Helper1(mf, opts, prices, probs, out backRes, out lenRes, position);
             if (lenEnd == uint.MaxValue)
             {
                 return;
@@ -480,7 +490,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                         break;
                     }
 
-                    lenEnd = Helper2(opts, probs, reps, buffer + mf.ReadPos - 1, lenEnd, position + cur, cur, mf.NiceLen, Math.Min(mf.Avail + 1, (uint)Opts - 1 - cur));
+                    lenEnd = Helper2(opts, prices, probs, reps, buffer + mf.ReadPos - 1, lenEnd, position + cur, cur, mf.NiceLen, Math.Min(mf.Avail + 1, (uint)Opts - 1 - cur));
                 }
             }
 
@@ -488,7 +498,120 @@ internal sealed unsafe partial class LzmaSymbolEncoder
         }
     }
 
-    private uint Helper1(LzWindow mf, LzmaOptimal* opts, ushort* probs, out uint backRes, out uint lenRes, uint position)
+    /// <summary>
+    /// Takes the steps of the lengths <paramref name="from"/> to <paramref name="to"/> from
+    /// <paramref name="cur"/>, where each costs less than what reaches as far so far: <paramref name="price"/>,
+    /// and that of the length. Few do: they are compared several at a time.
+    /// </summary>
+    private static void Reach(LzmaOptimal* opts, uint* prices, uint cur, uint* lenPrices, uint from, uint to, uint price, uint back)
+    {
+        prices += cur;
+        opts += cur;
+        if (!Vector256.IsHardwareAccelerated)
+        {
+            for (uint len = from; len <= to; len++)
+            {
+                Step(opts + len, prices + len, price + lenPrices[len], cur, back);
+            }
+
+            return;
+        }
+
+        // SAFETY: both tables have LengthsAtOnce entries past the last length's. The prices are far below 2^31.
+        Vector256<int> start = Vector256.Create((int)price);
+        for (uint len = from; len <= to; len += LengthsAtOnce)
+        {
+            Vector256<int> reached = start + Vector256.Load((int*)lenPrices + len);
+            uint better = Vector256.LessThan(reached, Vector256.Load((int*)prices + len)).ExtractMostSignificantBits();
+            if (to - len < LengthsAtOnce - 1)
+            {
+                better &= (2u << (int)(to - len)) - 1;
+            }
+
+            for (; better != 0; better &= better - 1)
+            {
+                uint at = len + (uint)BitOperations.TrailingZeroCount(better);
+                Step(opts + at, prices + at, price + lenPrices[at], cur, back);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Step(LzmaOptimal* opt, uint* best, uint price, uint cur, uint back)
+    {
+        if (price < *best)
+        {
+            *best = price;
+            opt->PosPrev = (ushort)cur;
+            opt->BackPrev = back;
+            opt->Prev1IsLiteral = false;
+        }
+    }
+
+    /// <summary>
+    /// The same for a match's lengths, from <paramref name="from"/> to its own, whose distance's price depends
+    /// on the length up to 5. Returns the price of the last.
+    /// </summary>
+    private uint ReachMatch(LzmaOptimal* opts, uint* prices, uint cur, uint* lenPrices, uint from, LzmaMatch match, uint price)
+    {
+        uint len = from;
+        uint reached;
+        do
+        {
+            if (len >= DistStates + MatchLenMin - 1)
+            {
+                price += DistPrice(match.Dist, DistStates - 1);
+                Reach(opts, prices, cur, lenPrices, len, match.Len, price, match.Dist + Reps);
+                return price + lenPrices[match.Len];
+            }
+
+            reached = price + DistPrice(match.Dist, len - MatchLenMin) + lenPrices[len];
+            Step(opts + cur + len, prices + cur + len, reached, cur, match.Dist + Reps);
+        }
+        while (len++ < match.Len);
+
+        return reached;
+    }
+
+    /// <summary>
+    /// The step of a match of <paramref name="len"/> bytes, a literal, then <paramref name="len2"/> bytes more
+    /// at the same distance: <paramref name="price"/> and <paramref name="state"/> are those after the match.
+    /// Returns the farthest position reached.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private uint ReachPastLiteral(
+        LzmaOptimal* opts, uint* prices, ushort* probs, byte* buf, uint position, uint cur, uint lenEnd, uint state, uint len, uint len2, uint price, uint dist, uint back)
+    {
+        byte* bufBack = buf - dist - 1;
+        uint posState = (position + len) & _posMask;
+        price += Bit0Price(probs[IsMatch + (state << 4) + posState])
+            + LiteralPrice(probs, position + len, buf[len - 1], true, bufBack[len], buf[len]);
+        state = UpdateLiteral(state);
+        posState = (posState + 1) & _posMask;
+        price += Bit1Price(probs[IsMatch + (state << 4) + posState])
+            + Bit1Price(probs[IsRep + state])
+            + RepPrice(probs, 0, len2, state, posState);
+        uint offset = cur + len + 1 + len2;
+        while (lenEnd < offset)
+        {
+            prices[++lenEnd] = InfinityPrice;
+        }
+
+        if (price < prices[offset])
+        {
+            prices[offset] = price;
+            opts[offset].PosPrev = (ushort)(cur + len + 1);
+            opts[offset].BackPrev = 0;
+            opts[offset].Prev1IsLiteral = true;
+            opts[offset].Prev2 = true;
+            opts[offset].PosPrev2 = (ushort)cur;
+            opts[offset].BackPrev2 = back;
+        }
+
+        return lenEnd;
+    }
+
+    private uint Helper1(LzWindow mf, LzmaOptimal* opts, uint* prices, ushort* probs, out uint backRes, out uint lenRes, uint position)
     {
         uint niceLen = mf.NiceLen;
         uint lenMain;
@@ -556,9 +679,9 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                 return uint.MaxValue;
             }
 
-            opts[0].State = _state;
+            opts[0].State = (byte)_state;
             uint posState = position & _posMask;
-            opts[1].Price = Bit0Price(probs[IsMatch + (_state << 4) + posState])
+            prices[1] = Bit0Price(probs[IsMatch + (_state << 4) + posState])
                 + LiteralPrice(probs, position, buf[-1], _state >= LiteralStates, matchByte, currentByte);
             MakeLiteral(opts + 1);
             uint matchPrice = Bit1Price(probs[IsMatch + (_state << 4) + posState]);
@@ -566,9 +689,9 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             if (matchByte == currentByte)
             {
                 uint shortRepPrice = repMatchPrice + ShortRepPrice(probs, _state, posState);
-                if (shortRepPrice < opts[1].Price)
+                if (shortRepPrice < prices[1])
                 {
-                    opts[1].Price = shortRepPrice;
+                    prices[1] = shortRepPrice;
                     MakeShortRep(opts + 1);
                 }
             }
@@ -588,7 +711,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             uint len = lenEnd;
             do
             {
-                opts[len].Price = InfinityPrice;
+                prices[len] = InfinityPrice;
             }
             while (--len >= 2);
 
@@ -602,26 +725,11 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                 }
 
                 uint price = repMatchPrice + PureRepPrice(probs, i, _state, posState);
-                do
-                {
-                    Bounds.Index((nint)((posState * 272) + repLen - MatchLenMin), _repLenPrices.Prices.Length);
-                    uint curAndLenPrice = price + repLenPrices[repLen];
-                    LzmaOptimal* opt = opts + repLen;
-                    if (curAndLenPrice < opt->Price)
-                    {
-                        opt->Price = curAndLenPrice;
-                        opt->PosPrev = 0;
-                        opt->BackPrev = i;
-                        opt->Prev1IsLiteral = false;
-                    }
-                }
-                while (--repLen >= 2);
+                Reach(opts, prices, 0, repLenPrices, 2, repLen, price, i);
             }
 
             uint normalMatchPrice = matchPrice + Bit0Price(probs[IsRep + _state]);
             uint* matchLenPrices = LenPrices(_matchLenPrices, posState);
-            uint cachedDist = uint.MaxValue;
-            uint cachedPrice = 0;
             len = repLens[0] >= 2 ? repLens[0] + 1 : 2;
             if (len <= lenMain)
             {
@@ -631,25 +739,10 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                     ++i;
                 }
 
-                for (; ; ++len)
+                for (; i < matchesCount; ++i)
                 {
-                    uint dist = matches[i].Dist;
-                    uint distPrice = len < DistStates + MatchLenMin ? DistPrice(dist, len - MatchLenMin) : dist == cachedDist ? cachedPrice : (cachedPrice = DistPrice(cachedDist = dist, DistStates - 1));
-                    Bounds.Index((nint)((posState * 272) + len - MatchLenMin), _matchLenPrices.Prices.Length);
-                    uint curAndLenPrice = normalMatchPrice + distPrice + matchLenPrices[len];
-                    LzmaOptimal* opt = opts + len;
-                    if (curAndLenPrice < opt->Price)
-                    {
-                        opt->Price = curAndLenPrice;
-                        opt->PosPrev = 0;
-                        opt->BackPrev = dist + Reps;
-                        opt->Prev1IsLiteral = false;
-                    }
-
-                    if (len == matches[i].Len && ++i == matchesCount)
-                    {
-                        break;
-                    }
+                    ReachMatch(opts, prices, 0, matchLenPrices, len, matches[i], normalMatchPrice);
+                    len = matches[i].Len + 1;
                 }
             }
 
@@ -657,7 +750,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
         }
     }
 
-    private uint Helper2(LzmaOptimal* opts, ushort* probs, uint* reps, byte* buf, uint lenEnd, uint position, uint cur, uint niceLen, uint bufAvailFull)
+    private uint Helper2(LzmaOptimal* opts, uint* prices, ushort* probs, uint* reps, byte* buf, uint lenEnd, uint position, uint cur, uint niceLen, uint bufAvailFull)
     {
         uint matchesCount = _matchesCount;
         uint newLen = _longestMatchLength;
@@ -727,24 +820,30 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             }
         }
 
-        opts[cur].State = state;
+        opts[cur].State = (byte)state;
         opts[cur].Back0 = reps[0];
         opts[cur].Back1 = reps[1];
         opts[cur].Back2 = reps[2];
         opts[cur].Back3 = reps[3];
-        uint curPrice = opts[cur].Price;
+        uint curPrice = prices[cur];
         uint currentByte = *buf;
         uint matchByte = *(buf - reps[0] - 1);
         uint posState = position & _posMask;
         uint* repLenPrices = LenPrices(_repLenPrices, posState);
         uint* matchLenPrices = LenPrices(_matchLenPrices, posState);
-        uint curAnd1Price = curPrice + Bit0Price(probs[IsMatch + (state << 4) + posState])
-            + LiteralPrice(probs, position, buf[-1], state >= LiteralStates, matchByte, currentByte);
-        bool nextIsLiteral = false;
-        if (curAnd1Price < opts[cur + 1].Price)
+        // A literal's bits are priced once the bit before them leaves it a chance: half of the time or less.
+        uint curAnd1Price = curPrice + Bit0Price(probs[IsMatch + (state << 4) + posState]);
+        bool literalPriced = curAnd1Price < prices[cur + 1];
+        if (literalPriced)
         {
-            opts[cur + 1].Price = curAnd1Price;
-            opts[cur + 1].PosPrev = cur;
+            curAnd1Price += LiteralPrice(probs, position, buf[-1], state >= LiteralStates, matchByte, currentByte);
+        }
+
+        bool nextIsLiteral = false;
+        if (curAnd1Price < prices[cur + 1])
+        {
+            prices[cur + 1] = curAnd1Price;
+            opts[cur + 1].PosPrev = (ushort)cur;
             MakeLiteral(opts + cur + 1);
             nextIsLiteral = true;
         }
@@ -754,10 +853,10 @@ internal sealed unsafe partial class LzmaSymbolEncoder
         if (matchByte == currentByte && !(opts[cur + 1].PosPrev < cur && opts[cur + 1].BackPrev == 0))
         {
             uint shortRepPrice = repMatchPrice + ShortRepPrice(probs, state, posState);
-            if (shortRepPrice <= opts[cur + 1].Price)
+            if (shortRepPrice <= prices[cur + 1])
             {
-                opts[cur + 1].Price = shortRepPrice;
-                opts[cur + 1].PosPrev = cur;
+                prices[cur + 1] = shortRepPrice;
+                opts[cur + 1].PosPrev = (ushort)cur;
                 MakeShortRep(opts + cur + 1);
                 nextIsLiteral = true;
             }
@@ -776,6 +875,11 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             uint lenTest = LzWindow.CompareLength(buf, bufBack, 1, limit) - 1;
             if (lenTest >= 2)
             {
+                if (!literalPriced)
+                {
+                    curAnd1Price += LiteralPrice(probs, position, buf[-1], state >= LiteralStates, matchByte, currentByte);
+                }
+
                 uint state2 = UpdateLiteral(state);
                 uint posStateNext = (position + 1) & _posMask;
                 uint nextRepMatchPrice = curAnd1Price + Bit1Price(probs[IsMatch + (state2 << 4) + posStateNext])
@@ -783,14 +887,14 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                 uint offset = cur + 1 + lenTest;
                 while (lenEnd < offset)
                 {
-                    opts[++lenEnd].Price = InfinityPrice;
+                    prices[++lenEnd] = InfinityPrice;
                 }
 
                 uint curAndLenPrice = nextRepMatchPrice + RepPrice(probs, 0, lenTest, state2, posStateNext);
-                if (curAndLenPrice < opts[offset].Price)
+                if (curAndLenPrice < prices[offset])
                 {
-                    opts[offset].Price = curAndLenPrice;
-                    opts[offset].PosPrev = cur + 1;
+                    prices[offset] = curAndLenPrice;
+                    opts[offset].PosPrev = (ushort)(cur + 1);
                     opts[offset].BackPrev = 0;
                     opts[offset].Prev1IsLiteral = true;
                     opts[offset].Prev2 = false;
@@ -810,27 +914,11 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             uint lenTest = LzWindow.CompareLength(buf, bufBack, 2, bufAvail);
             while (lenEnd < cur + lenTest)
             {
-                opts[++lenEnd].Price = InfinityPrice;
+                prices[++lenEnd] = InfinityPrice;
             }
 
-            uint lenTestTemp = lenTest;
             uint price = repMatchPrice + PureRepPrice(probs, repIndex, state, posState);
-            do
-            {
-                Bounds.Index((nint)((posState * 272) + lenTest - MatchLenMin), _repLenPrices.Prices.Length);
-                uint curAndLenPrice = price + repLenPrices[lenTest];
-                LzmaOptimal* opt = opts + cur + lenTest;
-                if (curAndLenPrice < opt->Price)
-                {
-                    opt->Price = curAndLenPrice;
-                    opt->PosPrev = cur;
-                    opt->BackPrev = repIndex;
-                    opt->Prev1IsLiteral = false;
-                }
-            }
-            while (--lenTest >= 2);
-
-            lenTest = lenTestTemp;
+            Reach(opts, prices, cur, repLenPrices, 2, lenTest, price, repIndex);
             if (repIndex == 0)
             {
                 startLen = lenTest + 1;
@@ -846,32 +934,8 @@ internal sealed unsafe partial class LzmaSymbolEncoder
             lenTest2 -= lenTest + 1;
             if (lenTest2 >= 2)
             {
-                uint state2 = UpdateLongRep(state);
-                uint posStateNext = (position + lenTest) & _posMask;
-                uint curAndLenLiteralPrice = price + LenPrice(_repLenPrices, lenTest, posState)
-                    + Bit0Price(probs[IsMatch + (state2 << 4) + posStateNext])
-                    + LiteralPrice(probs, position + lenTest, buf[lenTest - 1], true, bufBack[lenTest], buf[lenTest]);
-                state2 = UpdateLiteral(state2);
-                posStateNext = (position + lenTest + 1) & _posMask;
-                uint nextRepMatchPrice = curAndLenLiteralPrice + Bit1Price(probs[IsMatch + (state2 << 4) + posStateNext])
-                    + Bit1Price(probs[IsRep + state2]);
-                uint offset = cur + lenTest + 1 + lenTest2;
-                while (lenEnd < offset)
-                {
-                    opts[++lenEnd].Price = InfinityPrice;
-                }
-
-                uint curAndLenPrice = nextRepMatchPrice + RepPrice(probs, 0, lenTest2, state2, posStateNext);
-                if (curAndLenPrice < opts[offset].Price)
-                {
-                    opts[offset].Price = curAndLenPrice;
-                    opts[offset].PosPrev = cur + lenTest + 1;
-                    opts[offset].BackPrev = 0;
-                    opts[offset].Prev1IsLiteral = true;
-                    opts[offset].Prev2 = true;
-                    opts[offset].PosPrev2 = cur;
-                    opts[offset].BackPrev2 = repIndex;
-                }
+                price += LenPrice(_repLenPrices, lenTest, posState);
+                lenEnd = ReachPastLiteral(opts, prices, probs, buf, position, cur, lenEnd, UpdateLongRep(state), lenTest, lenTest2, price, reps[repIndex], repIndex);
             }
         }
 
@@ -894,7 +958,7 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                 uint normalMatchPrice = matchPrice + Bit0Price(probs[IsRep + state]);
                 while (lenEnd < cur + newLen)
                 {
-                    opts[++lenEnd].Price = InfinityPrice;
+                    prices[++lenEnd] = InfinityPrice;
                 }
 
                 uint i = 0;
@@ -903,68 +967,26 @@ internal sealed unsafe partial class LzmaSymbolEncoder
                     ++i;
                 }
 
-                uint cachedDist = uint.MaxValue;
-                uint cachedPrice = 0;
-                for (uint lenTest = startLen; ; ++lenTest)
+                for (uint lenTest = startLen; i < matchesCount; ++i)
                 {
                     uint curBack = matches[i].Dist;
-                    uint distPrice = lenTest < DistStates + MatchLenMin ? DistPrice(curBack, lenTest - MatchLenMin) : curBack == cachedDist ? cachedPrice : (cachedPrice = DistPrice(cachedDist = curBack, DistStates - 1));
-                    Bounds.Index((nint)((posState * 272) + lenTest - MatchLenMin), _matchLenPrices.Prices.Length);
-                    uint curAndLenPrice = normalMatchPrice + distPrice + matchLenPrices[lenTest];
-                    LzmaOptimal* opt = opts + cur + lenTest;
-                    if (curAndLenPrice < opt->Price)
+                    uint curAndLenPrice = ReachMatch(opts, prices, cur, matchLenPrices, lenTest, matches[i], normalMatchPrice);
+                    lenTest = matches[i].Len;
+                    byte* bufBack = buf - curBack - 1;
+                    uint lenTest2 = lenTest + 1;
+                    uint limit = Math.Min(bufAvailFull, lenTest2 + niceLen);
+                    if (lenTest2 < limit)
                     {
-                        opt->Price = curAndLenPrice;
-                        opt->PosPrev = cur;
-                        opt->BackPrev = curBack + Reps;
-                        opt->Prev1IsLiteral = false;
+                        lenTest2 = LzWindow.CompareLength(buf, bufBack, lenTest2, limit);
                     }
 
-                    if (lenTest == matches[i].Len)
+                    lenTest2 -= lenTest + 1;
+                    if (lenTest2 >= 2)
                     {
-                        byte* bufBack = buf - curBack - 1;
-                        uint lenTest2 = lenTest + 1;
-                        uint limit = Math.Min(bufAvailFull, lenTest2 + niceLen);
-                        if (lenTest2 < limit)
-                        {
-                            lenTest2 = LzWindow.CompareLength(buf, bufBack, lenTest2, limit);
-                        }
-
-                        lenTest2 -= lenTest + 1;
-                        if (lenTest2 >= 2)
-                        {
-                            uint state2 = UpdateMatch(state);
-                            uint posStateNext = (position + lenTest) & _posMask;
-                            uint curAndLenLiteralPrice = curAndLenPrice + Bit0Price(probs[IsMatch + (state2 << 4) + posStateNext])
-                                + LiteralPrice(probs, position + lenTest, buf[lenTest - 1], true, bufBack[lenTest], buf[lenTest]);
-                            state2 = UpdateLiteral(state2);
-                            posStateNext = (posStateNext + 1) & _posMask;
-                            uint nextRepMatchPrice = curAndLenLiteralPrice + Bit1Price(probs[IsMatch + (state2 << 4) + posStateNext])
-                                + Bit1Price(probs[IsRep + state2]);
-                            uint offset = cur + lenTest + 1 + lenTest2;
-                            while (lenEnd < offset)
-                            {
-                                opts[++lenEnd].Price = InfinityPrice;
-                            }
-
-                            curAndLenPrice = nextRepMatchPrice + RepPrice(probs, 0, lenTest2, state2, posStateNext);
-                            if (curAndLenPrice < opts[offset].Price)
-                            {
-                                opts[offset].Price = curAndLenPrice;
-                                opts[offset].PosPrev = cur + lenTest + 1;
-                                opts[offset].BackPrev = 0;
-                                opts[offset].Prev1IsLiteral = true;
-                                opts[offset].Prev2 = true;
-                                opts[offset].PosPrev2 = cur;
-                                opts[offset].BackPrev2 = curBack + Reps;
-                            }
-                        }
-
-                        if (++i == matchesCount)
-                        {
-                            break;
-                        }
+                        lenEnd = ReachPastLiteral(opts, prices, probs, buf, position, cur, lenEnd, UpdateMatch(state), lenTest, lenTest2, curAndLenPrice, curBack, curBack + Reps);
                     }
+
+                    ++lenTest;
                 }
             }
         }
