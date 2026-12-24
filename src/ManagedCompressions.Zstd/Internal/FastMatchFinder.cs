@@ -16,16 +16,30 @@ internal static unsafe partial class FastMatchFinder
     /// </summary>
     public static void FillHashTable(ref MatchState state, byte* end)
     {
-        switch (state.Parameters.MinMatch)
+        if (state.Tagged)
         {
-            case 5: Fill<Hash5>(ref state, end); break;
-            case 6: Fill<Hash6>(ref state, end); break;
-            case 7: Fill<Hash7>(ref state, end); break;
-            default: Fill<Hash4>(ref state, end); break;
+            FillAny<EntryTags>(ref state, end);
+        }
+        else
+        {
+            FillAny<NoEntryTags>(ref state, end);
         }
 
-        static void Fill<THash>(ref MatchState state, byte* end)
+        static void FillAny<TTags>(ref MatchState state, byte* end)
+            where TTags : IEntryTags
+        {
+            switch (state.Parameters.MinMatch)
+            {
+                case 5: Fill<Hash5, TTags>(ref state, end); break;
+                case 6: Fill<Hash6, TTags>(ref state, end); break;
+                case 7: Fill<Hash7, TTags>(ref state, end); break;
+                default: Fill<Hash4, TTags>(ref state, end); break;
+            }
+        }
+
+        static void Fill<THash, TTags>(ref MatchState state, byte* end)
             where THash : IMatchHash
+            where TTags : IEntryTags
         {
             uint* hashTable = state.HashTable;
             int hashLog = state.Parameters.HashLog;
@@ -35,7 +49,7 @@ internal static unsafe partial class FastMatchFinder
             const int FillStep = 3;
             for (; ip + FillStep < iend + 2; ip += FillStep)
             {
-                hashTable[THash.Hash(Read64(ip), hashLog)] = (uint)(ip - @base);
+                Insert<THash, TTags>(hashTable, hashLog, @base, ip);
             }
         }
     }
@@ -43,7 +57,7 @@ internal static unsafe partial class FastMatchFinder
     /// <summary>The block's sequences into <paramref name="store"/>, by minimum match length.</summary>
     /// <returns>The size of the literals after the last sequence.</returns>
     public static nuint CompressBlock(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size) =>
-        state.Parameters.MinMatch switch
+        state.Tagged ? CompressBlockTagged(ref state, store, rep, source, size) : state.Parameters.MinMatch switch
         {
             5 => CompressBlock<Hash5>(ref state, store, rep, source, size),
             6 => CompressBlock<Hash6>(ref state, store, rep, source, size),

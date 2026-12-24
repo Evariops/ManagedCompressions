@@ -11,7 +11,7 @@ using Xunit;
 namespace ManagedCompressions.Zstd.Tests.Compression;
 
 /// <summary>
-/// The tagged entries (<see cref="EntryTags"/>) of the double-fast strategy and of the rows, which tell a tag
+/// The tagged entries (<see cref="EntryTags"/>) of the fast strategies and of the rows, which tell a tag
 /// from a distance under 2^24 only: contents, and successions of frames, longer than that.
 /// </summary>
 public sealed class EntryTagTests
@@ -61,6 +61,43 @@ public sealed class EntryTagTests
             Assert.Equal(OperationStatus.Done, compressor.Compress(frame, output, out _, out int written));
             Corpus.AssertSameBytes(CompressionCorpus.Libzstd(frame, level, checksum: false), output.AsSpan(0, written), $"the frame at {start}, level {level}");
         }
+    }
+
+    /// <summary>
+    /// The same for the fast strategy, whose tag is of four of the bytes hashed: found among random bytes.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void An_entry_of_the_fast_table_the_range_behind_is_not_taken_for_a_near_one(int level)
+    {
+        const int Pairs = 8;
+        const int First = 100_000;
+        var random = new Random(level);
+        byte[] data = new byte[Range + (1 << 20)];
+        CompressionParameters parameters = CompressionParameters.ForFrame(level, data.Length);
+        Assert.Equal(Strategy.Fast, parameters.Strategy);
+
+        // After 60 KB of noise, the search steps by more than 200 bytes: it stores none of the pairs there.
+        random.NextBytes(data.AsSpan(First + Range - 60_000, 60_000 + (16 * Pairs)));
+        random.NextBytes(data.AsSpan(First, 16 * Pairs));
+        for (int i = 0; i < Pairs; i++)
+        {
+            ulong bytes = (ulong)random.NextInt64();
+            ulong older = (ulong)random.NextInt64();
+            while (Slot(older) != Slot(bytes) || EntryTags.Short((uint)older) != EntryTags.Short((uint)bytes) + Range)
+            {
+                older = (older * 0x5851F42D4C957F2D) + 0x14057B7EF767814F;
+            }
+
+            BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(First + (16 * i)), older);
+            BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(First + Range + (16 * i)), bytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(data.AsSpan(First + Range + 100_000 + (200 * i)), bytes);
+        }
+
+        AssertLikeLibzstd(data, level);
+
+        nuint Slot(ulong bytes) => parameters.MinMatch == 7 ? Hash7.Hash(bytes, parameters.HashLog) : Hash6.Hash(bytes, parameters.HashLog);
     }
 
     /// <summary>
@@ -134,6 +171,9 @@ public sealed class EntryTagTests
     [InlineData(4, 8)]
     [InlineData(5, 10)]
     [InlineData(6, 12)]
+    [InlineData(7, 1)]
+    [InlineData(8, 2)]
+    [InlineData(9, -4)]
     public void A_content_longer_than_the_range_compresses_like_libzstd(int seed, int level)
     {
         AssertLikeLibzstd(Generate(new Random(seed), (2 * Range) + (5 << 20)), level);
@@ -141,7 +181,7 @@ public sealed class EntryTagTests
 
     /// <summary>
     /// Frames of every size from one compressor, whose tables go on from one to the next, sized for
-    /// each and tagged for some only: level 4 has another strategy up to 256 KiB, and the sizes of the others
+    /// each and tagged for some only: levels 1 and 2 past 64 KiB, level 4 has another strategy up to 256 KiB, and the sizes of the others
     /// have rows of 16, 32 and 64 entries, trees, and chains.
     /// </summary>
     [Theory]
@@ -151,6 +191,9 @@ public sealed class EntryTagTests
     [InlineData(4, 9)]
     [InlineData(5, 10)]
     [InlineData(6, 11)]
+    [InlineData(7, 1)]
+    [InlineData(8, 2)]
+    [InlineData(9, -4)]
     public void Frames_past_the_range_compress_like_libzstd(int seed, int level)
     {
         var random = new Random(seed);

@@ -64,11 +64,13 @@ internal readonly unsafe struct EntryTags : IEntryTags
     private const uint TagMask = ~(Range - 1);
 
     /// <summary>
-    /// Whether a frame of these parameters may tag its entries, those of the double-fast strategy or of the
-    /// rows: on x64, where it was measured.
+    /// Whether a frame of these parameters may tag its entries, those of the fast strategies or of the rows: on
+    /// x64, where it was measured. The fast strategy's one table is small, and so near the candidates of a
+    /// window up to 64 KiB that their bytes are compared as soon as their tags.
     /// </summary>
     public static bool Fit(in CompressionParameters parameters) =>
-        X86Base.IsSupported && parameters.WindowLog <= MaxWindowLog && (parameters.Strategy == Strategy.DoubleFast || FitRows(parameters));
+        X86Base.IsSupported && parameters.WindowLog <= MaxWindowLog
+        && (parameters.Strategy == Strategy.DoubleFast || (parameters.Strategy == Strategy.Fast && parameters.WindowLog > 16) || FitRows(parameters));
 
     /// <summary>Whether the rows of these parameters may be <see cref="PackedRowSearch{THash, TRow, TDictionary}"/>'s: with the vectors to compare them.</summary>
     private static bool FitRows(in CompressionParameters parameters) =>
