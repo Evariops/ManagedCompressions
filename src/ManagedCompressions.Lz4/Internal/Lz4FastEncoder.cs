@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 using static ManagedCompressions.Lz4.Internal.Lz4Common;
 
@@ -163,8 +164,8 @@ internal sealed unsafe class Lz4FastEncoder
         Debug.Assert(length > 0 && (uint)length <= MaxInputSize, "a block lz4 compresses");
         Debug.Assert(prefix >= MaxDistance || prefix >= startIndex, "every entry within reach in the history");
         return capacity < CompressBound(length)
-            ? Compress<Large32, Limited>(cold, table, startIndex, source - prefix, source, length, destination, capacity, acceleration)
-            : Compress<Large32, Unlimited>(cold, table, startIndex, source - prefix, source, length, destination, capacity, acceleration);
+            ? Compress<Linked32, Limited>(cold, table, startIndex, source - prefix, source, length, destination, capacity, acceleration)
+            : Compress<Linked32, Unlimited>(cold, table, startIndex, source - prefix, source, length, destination, capacity, acceleration);
     }
 
     /// <summary>Asserts that a candidate within reach lies in the history or the block, before <paramref name="ip"/>.</summary>
@@ -241,8 +242,8 @@ internal sealed unsafe class Lz4FastEncoder
                     }
 
                     nuint h = TTable.Hash(seq);
-                    uint matchIndex = TTable.Get(table, h);
-                    uint current = (uint)(ip - @base);
+                    nuint matchIndex = TTable.Get(table, h);
+                    nuint current = (nuint)(ip - @base);
                     TTable.Put(table, h, current);
                     if (TTable.Tagged)
                     {
@@ -251,9 +252,11 @@ internal sealed unsafe class Lz4FastEncoder
                         matchIndex = matchIndex < startIndex ? startIndex : matchIndex;
                     }
 
-                    match = @base + matchIndex;
-                    AssertReachable(!TTable.CheckDistance || current - matchIndex < MaxDistance + 1, match, MinMatch, cold->Low, ip, cold->End);
-                    if ((!TTable.CheckDistance || current - matchIndex < MaxDistance + 1) && Read32(match) == (uint)seq)
+                    match = @base + (nint)matchIndex;
+                    AssertReachable(!TTable.CheckDistance || TTable.BytesFirst || current - matchIndex < MaxDistance + 1, match, MinMatch, cold->Low, ip, cold->End);
+                    if (TTable.BytesFirst
+                        ? Read32(match) == (uint)seq && current - matchIndex < MaxDistance + 1
+                        : (!TTable.CheckDistance || current - matchIndex < MaxDistance + 1) && Read32(match) == (uint)seq)
                     {
                         break;
                     }
@@ -309,9 +312,19 @@ internal sealed unsafe class Lz4FastEncoder
                 }
 
                 // SAFETY: the room was checked above, or the destination holds the bound, which lz4 proves
-                // holds a wide copy's excess: as for every write below.
-                Bounds.Within(op, (nint)Math.Max((litLength + 7) & ~7u, 8u), dest, cold->OutputLimit);
-                WildCopy8(op, anchor, op + litLength);
+                // holds a wide copy's excess: as for every write below. The bound also holds the sixteen
+                // bytes, 28 at least being left of it here: its own 16, and 12 for the input's last bytes.
+                if (!TLimit.Enabled && litLength <= 16 && anchor <= cold->End - 16)
+                {
+                    Bounds.Within(op, Vector128<byte>.Count, dest, cold->OutputLimit);
+                    Vector128.Store(Vector128.Load(anchor), op);
+                }
+                else
+                {
+                    Bounds.Within(op, (nint)Math.Max((litLength + 7) & ~7u, 8u), dest, cold->OutputLimit);
+                    WildCopy8(op, anchor, op + litLength);
+                }
+
                 op += litLength;
             }
 
@@ -365,18 +378,20 @@ internal sealed unsafe class Lz4FastEncoder
             {
                 ulong next = Read64(ip);
                 nuint h = TTable.Hash(next);
-                uint current = (uint)(ip - @base);
+                nuint current = (nuint)(ip - @base);
                 nuint hPrev = TTable.Hash(Read64(ip - 1));
-                uint prevIndex = TTable.Get(table, hPrev);
+                nuint prevIndex = TTable.Get(table, hPrev);
                 TTable.Put(table, hPrev, current - 1);
                 if (TTable.Tagged)
                 {
                     prevIndex = prevIndex < startIndex ? startIndex : prevIndex;
                 }
 
-                uint matchIndex = prevIndex + 1;
-                AssertReachable(!TTable.CheckDistance || matchIndex + MaxDistance >= current, @base + matchIndex, sizeof(ulong), cold->Low, ip, cold->End);
-                if ((TTable.CheckDistance && matchIndex + MaxDistance < current) || Read64(@base + matchIndex) != next)
+                nuint matchIndex = prevIndex + 1;
+                AssertReachable(!TTable.CheckDistance || TTable.BytesFirst || matchIndex + MaxDistance >= current, @base + matchIndex, sizeof(ulong), cold->Low, ip, cold->End);
+                if (TTable.BytesFirst
+                    ? Read64(@base + matchIndex) != next || matchIndex + MaxDistance < current
+                    : (TTable.CheckDistance && matchIndex + MaxDistance < current) || Read64(@base + matchIndex) != next)
                 {
                     matchIndex = TTable.Get(table, h);
                     if (TTable.Tagged)
@@ -387,8 +402,10 @@ internal sealed unsafe class Lz4FastEncoder
 
                 match = @base + matchIndex;
                 TTable.Put(table, h, current);
-                AssertReachable(!TTable.CheckDistance || current - matchIndex < MaxDistance + 1, match, MinMatch, cold->Low, ip, cold->End);
-                if ((!TTable.CheckDistance || current - matchIndex < MaxDistance + 1) && Read32(match) == (uint)next)
+                AssertReachable(!TTable.CheckDistance || TTable.BytesFirst || current - matchIndex < MaxDistance + 1, match, MinMatch, cold->Low, ip, cold->End);
+                if (TTable.BytesFirst
+                    ? Read32(match) == (uint)next && current - matchIndex < MaxDistance + 1
+                    : (!TTable.CheckDistance || current - matchIndex < MaxDistance + 1) && Read32(match) == (uint)next)
                 {
                     token = op++;
                     *token = 0;
@@ -423,12 +440,19 @@ internal sealed unsafe class Lz4FastEncoder
         /// <summary>Whether a candidate may be further than 64 KiB.</summary>
         static abstract bool CheckDistance { get; }
 
-        /// <summary>The hash, computed in 64 bits so that no zero extension follows it.</summary>
+        /// <summary>
+        /// Whether every entry lies in the block, however far: its bytes, which seldom match, are then
+        /// compared before its distance, which a branch foretells badly.
+        /// </summary>
+        static abstract bool BytesFirst { get; }
+
+        /// <summary>The hash of the first bytes, by one product whose high bits they alone make.</summary>
         static abstract nuint Hash(ulong sequence);
 
-        static abstract uint Get(uint* table, nuint hash);
+        /// <summary>An entry, as wide as an address so that no extension stands between them.</summary>
+        static abstract nuint Get(uint* table, nuint hash);
 
-        static abstract void Put(uint* table, nuint hash, uint index);
+        static abstract void Put(uint* table, nuint hash, nuint index);
     }
 
     /// <summary>lz4's 16-bit table: four bytes hashed to 13 bits, every position within 64 KiB, cleared before the block.</summary>
@@ -438,14 +462,16 @@ internal sealed unsafe class Lz4FastEncoder
 
         public static bool CheckDistance => false;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static nuint Hash(ulong sequence) => (nuint)((((ulong)(uint)sequence * 2654435761UL) >> (32 - SmallHashLog)) & ((1 << SmallHashLog) - 1));
+        public static bool BytesFirst => false;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static uint Get(uint* table, nuint hash) => ((ushort*)table)[hash];
+        public static nuint Hash(ulong sequence) => (nuint)((sequence * (2654435761UL << 32)) >> (64 - SmallHashLog));
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void Put(uint* table, nuint hash, uint index) => ((ushort*)table)[hash] = (ushort)index;
+        public static nuint Get(uint* table, nuint hash) => ((ushort*)table)[hash];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void Put(uint* table, nuint hash, nuint index) => ((ushort*)table)[hash] = (ushort)index;
     }
 
     /// <summary>The same hash into the tagged 32-bit table, for blocks too small to clear one.</summary>
@@ -455,14 +481,16 @@ internal sealed unsafe class Lz4FastEncoder
 
         public static bool CheckDistance => false;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static nuint Hash(ulong sequence) => (nuint)((((ulong)(uint)sequence * 2654435761UL) >> (32 - SmallHashLog)) & ((1 << SmallHashLog) - 1));
+        public static bool BytesFirst => false;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static uint Get(uint* table, nuint hash) => table[hash];
+        public static nuint Hash(ulong sequence) => (nuint)((sequence * (2654435761UL << 32)) >> (64 - SmallHashLog));
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void Put(uint* table, nuint hash, uint index) => table[hash] = index;
+        public static nuint Get(uint* table, nuint hash) => table[hash];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void Put(uint* table, nuint hash, nuint index) => table[hash] = (uint)index;
     }
 
     /// <summary>lz4's 32-bit table on a 64-bit machine: five bytes hashed to 12 bits, cleared before the block.</summary>
@@ -472,14 +500,35 @@ internal sealed unsafe class Lz4FastEncoder
 
         public static bool CheckDistance => true;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static nuint Hash(ulong sequence) => (nuint)(((sequence << 24) * 889523592379UL) >> (64 - LargeHashLog));
+        public static bool BytesFirst => true;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static uint Get(uint* table, nuint hash) => table[hash];
+        public static nuint Hash(ulong sequence) => (nuint)((sequence * unchecked(889523592379UL << 24)) >> (64 - LargeHashLog));
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static void Put(uint* table, nuint hash, uint index) => table[hash] = index;
+        public static nuint Get(uint* table, nuint hash) => table[hash];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void Put(uint* table, nuint hash, nuint index) => table[hash] = (uint)index;
+    }
+
+    /// <summary>The same table, its entries left by the blocks before, which may lie out of reach.</summary>
+    private struct Linked32 : ITable
+    {
+        public static bool Tagged => false;
+
+        public static bool CheckDistance => true;
+
+        public static bool BytesFirst => false;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static nuint Hash(ulong sequence) => (nuint)((sequence * unchecked(889523592379UL << 24)) >> (64 - LargeHashLog));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static nuint Get(uint* table, nuint hash) => table[hash];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void Put(uint* table, nuint hash, nuint index) => table[hash] = (uint)index;
     }
 }
 
