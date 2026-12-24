@@ -20,27 +20,183 @@ internal struct HistogramPair
 /// </summary>
 internal static unsafe class Cluster
 {
+    /// <summary>More than any cost: no limit to one.</summary>
+    public const double NoLimit = double.PositiveInfinity;
+
+    /// <summary>The least the code of five symbols or more takes, but for the symbols themselves.</summary>
+    private const double LeastCodeCost = 20;
+
+    /// <summary>The bits a symbol may take, by its share of a count below 2^32, are fewer.</summary>
+    private const int MaxDepths = 40;
+
+    /// <summary>The counts whose cost is asked: a histogram's, or the sum of two's, which is not written anywhere.</summary>
+    private interface ICounts
+    {
+        uint this[nuint symbol] { get; }
+
+        /// <summary>A bit for each of 32 symbols from <paramref name="symbol"/> on, set if it occurs.</summary>
+        uint Present(nuint symbol);
+    }
+
+    private readonly struct One(uint* data) : ICounts
+    {
+        public uint this[nuint symbol]
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => data[symbol];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint Present(nuint symbol) => EntropyEncode.Present32(data + symbol, data + symbol);
+    }
+
+    private readonly struct Both(uint* data, uint* other) : ICounts
+    {
+        public uint this[nuint symbol]
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => data[symbol] + other[symbol];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public uint Present(nuint symbol) => EntropyEncode.Present32(data + symbol, other + symbol);
+    }
+
+    /// <summary>Where the logarithms of the counts come from.</summary>
+    private interface ILog2
+    {
+        static abstract double Of(uint count);
+    }
+
+    /// <summary>The table, that has those of counts below 256: without a call, all a loop needs stays in registers.</summary>
+    private readonly struct SmallLog2 : ILog2
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double Of(uint count) => FastLog.TableLog2(count);
+    }
+
+    private readonly struct AnyLog2 : ILog2
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static double Of(uint count) => FastLog.FastLog2(count);
+    }
+
     /// <summary>brotli's <c>BrotliPopulationCost</c>: the bits of a histogram's symbols and of its code.</summary>
     public static double PopulationCost<T>(T* histogram)
-        where T : unmanaged, IHistogram
+        where T : unmanaged, IHistogram =>
+        PopulationCost(new One(Histogram.Data(histogram)), T.DataSize, *Histogram.TotalCount(histogram), 0, NoLimit);
+
+    /// <summary>The cost of the sum of two histograms, or any cost whose excess over <paramref name="less"/> is not below <paramref name="limit"/>.</summary>
+    private static double PopulationCost<T>(T* histogram, T* other, double less, double limit)
+        where T : unmanaged, IHistogram =>
+        PopulationCost(new Both(Histogram.Data(histogram), Histogram.Data(other)), T.DataSize, *Histogram.TotalCount(histogram) + *Histogram.TotalCount(other), less, limit);
+
+    private static double PopulationCost<TCounts>(TCounts data, int dataSize, nuint totalCount, double less, double limit)
+        where TCounts : struct, ICounts
     {
         const double oneSymbolHistogramCost = 12;
-        const double twoSymbolHistogramCost = 20;
-        const double threeSymbolHistogramCost = 28;
-        const double fourSymbolHistogramCost = 37;
-        int dataSize = T.DataSize;
-        uint* data = Histogram.Data(histogram);
-        nuint totalCount = *Histogram.TotalCount(histogram);
-        int count = 0;
-        int* s = stackalloc int[5];
-        double bits = 0.0;
         if (totalCount == 0)
         {
             return oneSymbolHistogramCost;
         }
 
-        count = FirstNonZero(data, dataSize, s);
+        return totalCount < FastLog.TableSize
+            ? PopulationCost<TCounts, SmallLog2>(data, (nuint)dataSize, totalCount, less, limit)
+            : PopulationCost<TCounts, AnyLog2>(data, (nuint)dataSize, totalCount, less, limit);
+    }
 
+    private static double PopulationCost<TCounts, TLog2>(TCounts data, nuint dataSize, nuint totalCount, double less, double limit)
+        where TCounts : struct, ICounts
+        where TLog2 : struct, ILog2
+    {
+        // The entropy, and the code length code's histogram, with the zero repeat code 17 but not 16. The
+        // symbols that occur are read off a map of bits; the zeros before each are what its index skips.
+        uint* depthHisto = stackalloc uint[MaxDepths];
+        new Span<uint>(depthHisto, MaxDepths).Clear();
+        double log2Total = FastLog.FastLog2(totalCount);
+        double bits = 0.0;
+        int count = 0;
+        nuint next = 0;
+        uint singleZeros = 0;
+        uint repeatCodes = 0;
+        for (nuint start = 0; start < dataSize; start += 64)
+        {
+            ulong present = data.Present(start);
+            if (start + 32 < dataSize)
+            {
+                present |= (ulong)data.Present(start + 32) << 32;
+            }
+
+            count += BitOperations.PopCount(present);
+            for (; present != 0; present &= present - 1)
+            {
+                nuint symbol = start + (nuint)BitOperations.TrailingZeroCount(present);
+                uint zeros = (uint)(symbol - next);
+                next = symbol + 1;
+
+                // Up to two zeros, a code each; up to nine, a repeat code of 3 bits, and one more for each 3
+                // bits more of their number. Which it is, nothing foretells: arithmetic, but for the last.
+                uint repeated = (2 - zeros) >> 31;
+                singleZeros += zeros & (repeated - 1);
+                repeatCodes += repeated;
+                bits += BitConverter.UInt64BitsToDouble(BitConverter.DoubleToUInt64Bits(3.0) & (0UL - repeated));
+                if (zeros > 9)
+                {
+                    for (uint reps = (zeros - 2) >> 3; reps > 0; reps >>= 3)
+                    {
+                        ++repeatCodes;
+                        bits += 3;
+                    }
+                }
+
+                uint n = data[symbol];
+                double log2P = log2Total - TLog2.Of(n);
+                bits += (double)(long)n * log2P;
+                ++depthHisto[(nuint)(uint)double.ConvertToIntegerNative<int>(log2P + 0.5)];
+            }
+
+            // The bits only grow from there on, and the code takes some more: this many symbols have no form of
+            // their own.
+            if (count > 4 && bits + LeastCodeCost - less >= limit)
+            {
+                return double.PositiveInfinity;
+            }
+        }
+
+        if (count <= 4)
+        {
+            return FewSymbolsCost(data, dataSize, totalCount, count);
+        }
+
+        // No code is longer than 15 bits.
+        for (int i = 16; i < MaxDepths; i++)
+        {
+            depthHisto[15] += depthHisto[i];
+        }
+
+        depthHisto[0] += singleZeros;
+        depthHisto[16] = 0;
+        depthHisto[Prefix.RepeatZeroCodeLength] = repeatCodes;
+        int maxDepth = 15;
+        while (maxDepth > 1 && depthHisto[maxDepth] == 0)
+        {
+            maxDepth--;
+        }
+
+        bits += (double)(18 + (2 * maxDepth));
+        bits += FastLog.BitsEntropy(depthHisto, Prefix.NumCodeLengthCodes);
+        return bits;
+    }
+
+    /// <summary>The cost of a histogram of four symbols or fewer: such codes have a form of their own.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double FewSymbolsCost<TCounts>(TCounts data, nuint dataSize, nuint totalCount, int count)
+        where TCounts : struct, ICounts
+    {
+        const double oneSymbolHistogramCost = 12;
+        const double twoSymbolHistogramCost = 20;
+        const double threeSymbolHistogramCost = 28;
+        const double fourSymbolHistogramCost = 37;
         if (count == 1)
         {
             return oneSymbolHistogramCost;
@@ -51,186 +207,28 @@ internal static unsafe class Cluster
             return twoSymbolHistogramCost + (double)totalCount;
         }
 
+        // The counts, the greatest first.
+        Span<uint> histo = stackalloc uint[4];
+        histo.Clear();
+        int found = 0;
+        for (nuint start = 0; start < dataSize; start += 32)
+        {
+            for (uint present = data.Present(start); present != 0; present &= present - 1)
+            {
+                histo[found++] = data[start + (nuint)BitOperations.TrailingZeroCount(present)];
+            }
+        }
+
+        histo.Sort();
+        histo.Reverse();
         if (count == 3)
         {
-            uint histo0 = data[s[0]];
-            uint histo1 = data[s[1]];
-            uint histo2 = data[s[2]];
-            uint histomax = Math.Max(histo0, Math.Max(histo1, histo2));
-            return threeSymbolHistogramCost + (2 * (histo0 + histo1 + histo2)) - histomax;
+            return threeSymbolHistogramCost + (2 * (histo[0] + histo[1] + histo[2])) - histo[0];
         }
 
-        if (count == 4)
-        {
-            uint* histo = stackalloc uint[4];
-            for (int i = 0; i < 4; ++i)
-            {
-                histo[i] = data[s[i]];
-            }
-
-            for (int i = 0; i < 4; ++i)
-            {
-                for (int j = i + 1; j < 4; ++j)
-                {
-                    if (histo[j] > histo[i])
-                    {
-                        (histo[j], histo[i]) = (histo[i], histo[j]);
-                    }
-                }
-            }
-
-            uint h23 = histo[2] + histo[3];
-            uint histomax = Math.Max(h23, histo[0]);
-            return fourSymbolHistogramCost + (3 * h23) + (2 * (histo[0] + histo[1])) - histomax;
-        }
-
-        {
-            // The entropy, and the code length code's histogram, with the zero repeat code 17 but not 16.
-            nuint maxDepth = 1;
-            uint* depthHisto = stackalloc uint[Prefix.NumCodeLengthCodes];
-            new Span<uint>(depthHisto, Prefix.NumCodeLengthCodes).Clear();
-            double log2Total = FastLog.FastLog2(totalCount);
-            for (int i = 0; i < dataSize;)
-            {
-                if (data[i] > 0)
-                {
-                    double log2P = log2Total - FastLog.FastLog2(data[i]);
-                    nuint depth = (nuint)(log2P + 0.5);
-                    bits += data[i] * log2P;
-                    if (depth > 15)
-                    {
-                        depth = 15;
-                    }
-
-                    if (depth > maxDepth)
-                    {
-                        maxDepth = depth;
-                    }
-
-                    ++depthHisto[depth];
-                    ++i;
-                }
-                else
-                {
-                    uint reps = (uint)ZeroRun(data, i + 1, dataSize) + 1;
-
-                    i += (int)reps;
-                    if (i == dataSize)
-                    {
-                        // The last run of zeros costs nothing: it is implicit.
-                        break;
-                    }
-
-                    if (reps < 3)
-                    {
-                        depthHisto[0] += reps;
-                    }
-                    else
-                    {
-                        reps -= 2;
-                        while (reps > 0)
-                        {
-                            ++depthHisto[Prefix.RepeatZeroCodeLength];
-                            bits += 3;
-                            reps >>= 3;
-                        }
-                    }
-                }
-            }
-
-            bits += (double)(18 + (2 * maxDepth));
-            bits += FastLog.BitsEntropy(depthHisto, Prefix.NumCodeLengthCodes);
-        }
-
-        return bits;
-    }
-
-    /// <summary>The indices of the first nonzero counts into <paramref name="s"/>, five at most: their number.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int FirstNonZero(uint* data, int size, int* s)
-    {
-        int count = 0;
-        int i = 0;
-        if (Vector256.IsHardwareAccelerated)
-        {
-            for (; i + 8 <= size; i += 8)
-            {
-                uint mask = ~Vector256.Equals(Vector256.Load(data + i), Vector256<uint>.Zero).ExtractMostSignificantBits() & 0xFF;
-                for (; mask != 0; mask &= mask - 1)
-                {
-                    s[count++] = i + BitOperations.TrailingZeroCount(mask);
-                    if (count > 4)
-                    {
-                        return count;
-                    }
-                }
-            }
-        }
-        else if (Vector128.IsHardwareAccelerated)
-        {
-            for (; i + 4 <= size; i += 4)
-            {
-                uint mask = ~Vector128.Equals(Vector128.Load(data + i), Vector128<uint>.Zero).ExtractMostSignificantBits() & 0xF;
-                for (; mask != 0; mask &= mask - 1)
-                {
-                    s[count++] = i + BitOperations.TrailingZeroCount(mask);
-                    if (count > 4)
-                    {
-                        return count;
-                    }
-                }
-            }
-        }
-
-        for (; i < size; ++i)
-        {
-            if (data[i] > 0)
-            {
-                s[count++] = i;
-                if (count > 4)
-                {
-                    return count;
-                }
-            }
-        }
-
-        return count;
-    }
-
-    /// <summary>The number of zero counts from <paramref name="from"/> on.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int ZeroRun(uint* data, int from, int size)
-    {
-        int k = from;
-        if (Vector256.IsHardwareAccelerated)
-        {
-            for (; k + 8 <= size; k += 8)
-            {
-                uint nonZero = ~Vector256.Equals(Vector256.Load(data + k), Vector256<uint>.Zero).ExtractMostSignificantBits() & 0xFF;
-                if (nonZero != 0)
-                {
-                    return k + BitOperations.TrailingZeroCount(nonZero) - from;
-                }
-            }
-        }
-        else if (Vector128.IsHardwareAccelerated)
-        {
-            for (; k + 4 <= size; k += 4)
-            {
-                uint nonZero = ~Vector128.Equals(Vector128.Load(data + k), Vector128<uint>.Zero).ExtractMostSignificantBits() & 0xF;
-                if (nonZero != 0)
-                {
-                    return k + BitOperations.TrailingZeroCount(nonZero) - from;
-                }
-            }
-        }
-
-        while (k < size && data[k] == 0)
-        {
-            ++k;
-        }
-
-        return k - from;
+        uint h23 = histo[2] + histo[3];
+        uint histomax = Math.Max(h23, histo[0]);
+        return fourSymbolHistogramCost + (3 * h23) + (2 * (histo[0] + histo[1])) - histomax;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -252,7 +250,7 @@ internal static unsafe class Cluster
     }
 
     /// <summary>brotli's <c>BrotliCompareAndPushToQueue</c>.</summary>
-    private static void CompareAndPushToQueue<T>(T* output, T* tmp, uint* clusterSize, uint idx1, uint idx2, nuint maxNumPairs, HistogramPair* pairs, ref nuint numPairs)
+    private static void CompareAndPushToQueue<T>(T* output, uint* clusterSize, uint idx1, uint idx2, nuint maxNumPairs, HistogramPair* pairs, ref nuint numPairs)
         where T : unmanaged, IHistogram
     {
         bool isGoodPair = false;
@@ -286,9 +284,9 @@ internal static unsafe class Cluster
         else
         {
             double threshold = numPairs == 0 ? 1e99 : Math.Max(0.0, pairs[0].CostDiff);
-            Histogram.Sum(tmp, output + idx1, output + idx2);
-            double costCombo = PopulationCost(tmp);
-            if (costCombo < threshold - p.CostDiff)
+            double limit = threshold - p.CostDiff;
+            double costCombo = PopulationCost(output + idx1, output + idx2, 0, limit);
+            if (costCombo < limit)
             {
                 p.CostCombo = costCombo;
                 isGoodPair = true;
@@ -318,7 +316,7 @@ internal static unsafe class Cluster
     }
 
     /// <summary>brotli's <c>BrotliHistogramCombine</c>: merges the best pairs until none saves bits, or to <paramref name="maxClusters"/>.</summary>
-    public static nuint HistogramCombine<T>(T* output, T* tmp, uint* clusterSize, uint* symbols, uint* clusters, HistogramPair* pairs, nuint numClusters, nuint symbolsSize, nuint maxClusters, nuint maxNumPairs)
+    public static nuint HistogramCombine<T>(T* output, uint* clusterSize, uint* symbols, uint* clusters, HistogramPair* pairs, nuint numClusters, nuint symbolsSize, nuint maxClusters, nuint maxNumPairs)
         where T : unmanaged, IHistogram
     {
         double costDiffThreshold = 0.0;
@@ -328,7 +326,7 @@ internal static unsafe class Cluster
         {
             for (nuint idx2 = idx1 + 1; idx2 < numClusters; ++idx2)
             {
-                CompareAndPushToQueue(output, tmp, clusterSize, clusters[idx1], clusters[idx2], maxNumPairs, pairs, ref numPairs);
+                CompareAndPushToQueue(output, clusterSize, clusters[idx1], clusters[idx2], maxNumPairs, pairs, ref numPairs);
             }
         }
 
@@ -396,15 +394,18 @@ internal static unsafe class Cluster
             // The pairs of the merged cluster.
             for (nuint i = 0; i < numClusters; ++i)
             {
-                CompareAndPushToQueue(output, tmp, clusterSize, bestIdx1, clusters[i], maxNumPairs, pairs, ref numPairs);
+                CompareAndPushToQueue(output, clusterSize, bestIdx1, clusters[i], maxNumPairs, pairs, ref numPairs);
             }
         }
 
         return numClusters;
     }
 
-    /// <summary>brotli's <c>BrotliHistogramBitCostDistance</c>: the bits moving a histogram into a candidate costs.</summary>
-    public static double HistogramBitCostDistance<T>(T* histogram, T* candidate, T* tmp)
+    /// <summary>
+    /// brotli's <c>BrotliHistogramBitCostDistance</c>: the bits moving a histogram into a candidate costs, or
+    /// any number not below <paramref name="limit"/> when they are not.
+    /// </summary>
+    public static double HistogramBitCostDistance<T>(T* histogram, T* candidate, double limit)
         where T : unmanaged, IHistogram
     {
         if (*Histogram.TotalCount(histogram) == 0)
@@ -412,21 +413,21 @@ internal static unsafe class Cluster
             return 0.0;
         }
 
-        Histogram.Sum(tmp, histogram, candidate);
-        return PopulationCost(tmp) - *Histogram.BitCost(candidate);
+        double candidateCost = *Histogram.BitCost(candidate);
+        return PopulationCost(histogram, candidate, candidateCost, limit) - candidateCost;
     }
 
     /// <summary>brotli's <c>BrotliHistogramRemap</c>: each input to its best cluster, and the clusters rebuilt.</summary>
-    private static void HistogramRemap<T>(T* input, nuint inSize, uint* clusters, nuint numClusters, T* output, T* tmp, uint* symbols)
+    private static void HistogramRemap<T>(T* input, nuint inSize, uint* clusters, nuint numClusters, T* output, uint* symbols)
         where T : unmanaged, IHistogram
     {
         for (nuint i = 0; i < inSize; ++i)
         {
             uint bestOut = i == 0 ? symbols[0] : symbols[i - 1];
-            double bestBits = HistogramBitCostDistance(input + i, output + bestOut, tmp);
+            double bestBits = HistogramBitCostDistance(input + i, output + bestOut, NoLimit);
             for (nuint j = 0; j < numClusters; ++j)
             {
-                double curBits = HistogramBitCostDistance(input + i, output + clusters[j], tmp);
+                double curBits = HistogramBitCostDistance(input + i, output + clusters[j], bestBits);
                 if (curBits < bestBits)
                 {
                     bestBits = curBits;
@@ -503,7 +504,6 @@ internal static unsafe class Cluster
         const nuint maxInputHistograms = 64;
         nuint pairsCapacity = maxInputHistograms * maxInputHistograms / 2;
         HistogramPair* pairs = arena.Pairs(pairsCapacity + 1);
-        T* tmp = (T*)arena.Tmp((nuint)sizeof(T));
         for (nuint i = 0; i < inSize; ++i)
         {
             clusterSize[i] = 1;
@@ -524,7 +524,7 @@ internal static unsafe class Cluster
                 clusters[numClusters + j] = (uint)(i + j);
             }
 
-            nuint numNewClusters = HistogramCombine(output, tmp, clusterSize, histogramSymbols + i, clusters + numClusters, pairs, numToCombine, numToCombine, maxHistograms, pairsCapacity);
+            nuint numNewClusters = HistogramCombine(output, clusterSize, histogramSymbols + i, clusters + numClusters, pairs, numToCombine, numToCombine, maxHistograms, pairsCapacity);
             numClusters += numNewClusters;
         }
 
@@ -536,10 +536,10 @@ internal static unsafe class Cluster
                 pairs = arena.GrowPairs(pairsCapacity + 1, maxNumPairs + 1);
             }
 
-            numClusters = HistogramCombine(output, tmp, clusterSize, histogramSymbols, clusters, pairs, numClusters, inSize, maxHistograms, maxNumPairs);
+            numClusters = HistogramCombine(output, clusterSize, histogramSymbols, clusters, pairs, numClusters, inSize, maxHistograms, maxNumPairs);
         }
 
-        HistogramRemap(input, inSize, clusters, numClusters, output, tmp, histogramSymbols);
+        HistogramRemap(input, inSize, clusters, numClusters, output, histogramSymbols);
         outSize = HistogramReindex(arena, output, histogramSymbols, inSize);
     }
 }
@@ -553,11 +553,10 @@ internal sealed unsafe class ClusterArena
     private readonly PinnedBuffer<HistogramPair> _pairs = new();
     private readonly PinnedBuffer<HistogramPair> _pairsGrown = new();
     private readonly PinnedBuffer<byte> _histograms = new();
-    private readonly PinnedBuffer<byte> _tmp = new();
 
     /// <summary>The bytes the arena holds.</summary>
     public long RetainedBytes =>
-        _clusterSize.Bytes + _clusters.Bytes + _newIndex.Bytes + _pairs.Bytes + _pairsGrown.Bytes + _histograms.Bytes + _tmp.Bytes;
+        _clusterSize.Bytes + _clusters.Bytes + _newIndex.Bytes + _pairs.Bytes + _pairsGrown.Bytes + _histograms.Bytes;
 
     public uint* ClusterSize(nuint count) => _clusterSize.Ensure(count);
 
@@ -576,6 +575,4 @@ internal sealed unsafe class ClusterArena
     }
 
     public byte* Histograms(nuint bytes) => _histograms.Ensure(bytes);
-
-    public byte* Tmp(nuint bytes) => _tmp.Ensure(bytes);
 }

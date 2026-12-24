@@ -441,7 +441,7 @@ internal sealed unsafe class BlockSplitter
         uint* symbols = u32 + (2 * HistogramsPerBatch);
         uint* remap = u32 + (3 * HistogramsPerBatch);
         uint* blockLengths = u32 + (4 * HistogramsPerBatch);
-        THistogram* tmp = (THistogram*)_tmp.Ensure(2 * (nuint)sizeof(THistogram));
+        THistogram* tmp = (THistogram*)_tmp.Ensure((nuint)sizeof(THistogram));
         new Span<uint>(u32, (int)(numBlocks + (4 * HistogramsPerBatch))).Clear();
 
         {
@@ -476,7 +476,7 @@ internal sealed unsafe class BlockSplitter
                 sizes[j] = 1;
             }
 
-            nuint numNewClusters = Cluster.HistogramCombine(histograms, tmp, sizes, symbols, newClusters, pairs, numToCombine, numToCombine, HistogramsPerBatch, maxNumPairs);
+            nuint numNewClusters = Cluster.HistogramCombine(histograms, sizes, symbols, newClusters, pairs, numToCombine, numToCombine, HistogramsPerBatch, maxNumPairs);
             if (allHistogramsCapacity < allHistogramsSize + numNewClusters)
             {
                 allHistogramsCapacity = Math.Max(allHistogramsSize + numNewClusters, allHistogramsCapacity * 2);
@@ -517,7 +517,7 @@ internal sealed unsafe class BlockSplitter
             clusters[i] = (uint)i;
         }
 
-        nuint numFinalClusters = Cluster.HistogramCombine(allHistograms, tmp, clusterSize, histogramSymbols, clusters, pairs, numClusters, numBlocks, Prefix.MaxBlockTypes, maxNumPairs);
+        nuint numFinalClusters = Cluster.HistogramCombine(allHistograms, clusterSize, histogramSymbols, clusters, pairs, numClusters, numBlocks, Prefix.MaxBlockTypes, maxNumPairs);
 
         // Each block to its final histogram.
         uint* newIndex = _newIndex.Ensure(numClusters);
@@ -539,10 +539,10 @@ internal sealed unsafe class BlockSplitter
 
                 // Among equally good histograms, the last one used.
                 uint bestOut = i == 0 ? histogramSymbols[0] : histogramSymbols[i - 1];
-                double bestBits = Cluster.HistogramBitCostDistance(tmp, allHistograms + bestOut, tmp + 1);
+                double bestBits = Cluster.HistogramBitCostDistance(tmp, allHistograms + bestOut, Cluster.NoLimit);
                 for (nuint j = 0; j < numFinalClusters; ++j)
                 {
-                    double curBits = Cluster.HistogramBitCostDistance(tmp, allHistograms + clusters[j], tmp + 1);
+                    double curBits = Cluster.HistogramBitCostDistance(tmp, allHistograms + clusters[j], bestBits);
                     if (curBits < bestBits)
                     {
                         bestBits = curBits;

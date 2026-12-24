@@ -242,6 +242,15 @@ internal static unsafe class EntropyEncode
     public static uint Present(uint* counts) =>
         ~Vector256.Equals(Vector256.Load(counts), Vector256<uint>.Zero).ExtractMostSignificantBits() & 0xFF;
 
+    /// <summary>A bit for each of 32 symbols that either of two histograms' counts are not zero for.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint Present32(uint* counts, uint* others) =>
+        ~(Absent(counts, others) | (Absent(counts + 8, others + 8) << 8) | (Absent(counts + 16, others + 16) << 16) | (Absent(counts + 24, others + 24) << 24));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Absent(uint* counts, uint* others) =>
+        Vector256.Equals(Vector256.Load(counts) | Vector256.Load(others), Vector256<uint>.Zero).ExtractMostSignificantBits();
+
     private static void Reverse(byte* v, int start, int end)
     {
         --end;

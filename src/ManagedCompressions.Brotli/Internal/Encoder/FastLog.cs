@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -50,13 +51,24 @@ internal static class FastLog
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Log2FloorNonZero(nuint n) => BitOperations.Log2(n);
 
+    /// <summary>The values below which the table has the logarithm.</summary>
+    public const int TableSize = 256;
+
+    /// <summary><see cref="FastLog2"/> of a value below <see cref="TableSize"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static double TableLog2(nuint v)
+    {
+        Debug.Assert(v < TableSize, "a value the table has");
+        return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Table), (nint)v);
+    }
+
     /// <summary>brotli's <c>FastLog2</c>, with <c>FastLog2(0) == 0</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double FastLog2(nuint v)
     {
-        if (v < 256)
+        if (v < TableSize)
         {
-            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Table), (nint)v);
+            return TableLog2(v);
         }
 
         return Slow(v);
