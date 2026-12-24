@@ -274,7 +274,7 @@ internal sealed unsafe partial class EncoderState
                 DecideOverLiteralContextModeling(data, wrappedLastFlushPos, bytes, mask, ref numLiteralContexts, ref literalContextMap);
                 fixed (uint* map = literalContextMap)
                 {
-                    _greedy.Build(data, wrappedLastFlushPos, mask, _prevByte, _prevByte2, BitStream.ContextLut(literalContextMode), numLiteralContexts, map, commands, numCommands, mb);
+                    _greedy.Build(data, wrappedLastFlushPos, mask, _prevByte, _prevByte2, BitStream.ContextLut(literalContextMode), numLiteralContexts, map, commands, numCommands, numLiterals, mb);
                 }
             }
             else

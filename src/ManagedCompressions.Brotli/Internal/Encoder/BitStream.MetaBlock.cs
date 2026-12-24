@@ -646,26 +646,46 @@ internal static unsafe partial class BitStream
     }
 
     /// <summary>brotli's <c>BuildHistograms</c>.</summary>
-    private static void BuildHistograms(byte* input, nuint startPos, nuint mask, Command* commands, nuint numCommands, HistogramLiteral* litHisto, HistogramCommand* cmdHisto, HistogramDistance* distHisto)
+    private static void BuildHistograms(MetaBlockStorage arena, byte* input, nuint startPos, nuint mask, Command* commands, nuint numCommands, HistogramLiteral* litHisto, HistogramCommand* cmdHisto, HistogramDistance* distHisto)
     {
+        byte* literals = arena.Literals;
+        uint* commandCounts = Histogram.Data(cmdHisto);
+        uint* distanceCounts = Histogram.Data(distHisto);
         nuint pos = startPos;
-        for (nuint i = 0; i < numCommands; ++i)
+        nuint count = 0;
+        nuint numDistances = 0;
+        for (Command* cmd = commands; cmd < commands + numCommands; ++cmd)
         {
-            Command* cmd = commands + i;
-            Histogram.Add(cmdHisto, cmd->CmdPrefix);
-            for (nuint j = cmd->InsertLen; j != 0; --j)
+            ++commandCounts[cmd->CmdPrefix];
+            nuint left = cmd->InsertLen;
+            do
             {
-                Histogram.Add(litHisto, input[pos & mask]);
-                ++pos;
+                // SAFETY: the literals, fewer than the ring buffer's tail, are contiguous in it.
+                nuint part = Math.Min(left, Histogram.LiteralsAtOnce - count);
+                Histogram.LineUp(literals + count, input + (pos & mask), part);
+                count += part;
+                pos += part;
+                left -= part;
+                if (count == Histogram.LiteralsAtOnce)
+                {
+                    Histogram.AddLiterals(litHisto, literals, count);
+                    count = 0;
+                }
             }
+            while (left != 0);
 
             uint copyLen = Commands.CopyLen(cmd);
             pos += copyLen;
             if (copyLen != 0 && cmd->CmdPrefix >= 128)
             {
-                Histogram.Add(distHisto, (nuint)(cmd->DistPrefix & 0x3FF));
+                ++distanceCounts[cmd->DistPrefix & 0x3FF];
+                ++numDistances;
             }
         }
+
+        Histogram.AddLiterals(litHisto, literals, count);
+        cmdHisto->TotalCount += numCommands;
+        distHisto->TotalCount += numDistances;
     }
 
     /// <summary>brotli's <c>StoreDataWithHuffmanCodes</c>: the commands, literals and distances, a code each.</summary>
@@ -731,7 +751,7 @@ internal static unsafe partial class BitStream
         Histogram.Clear(litHisto);
         Histogram.Clear(cmdHisto);
         Histogram.Clear(distHisto);
-        BuildHistograms(input, startPos, mask, commands, numCommands, litHisto, cmdHisto, distHisto);
+        BuildHistograms(arena, input, startPos, mask, commands, numCommands, litHisto, cmdHisto, distHisto);
         BitWriter.Write(13, 0, ref storageIx, storage);
         HuffmanTree* tree = arena.Tree;
         BuildAndStoreHuffmanTree(Histogram.Data(litHisto), Prefix.NumLiteralSymbols, Prefix.NumLiteralSymbols, tree, arena.LiteralDepth, arena.LiteralBits, ref storageIx, storage);
@@ -796,7 +816,7 @@ internal static unsafe partial class BitStream
             Histogram.Clear(litHisto);
             Histogram.Clear(cmdHisto);
             Histogram.Clear(distHisto);
-            BuildHistograms(input, startPos, mask, commands, numCommands, litHisto, cmdHisto, distHisto);
+            BuildHistograms(arena, input, startPos, mask, commands, numCommands, litHisto, cmdHisto, distHisto);
             BuildAndStoreHuffmanTreeFast(tree, Histogram.Data(litHisto), *Histogram.TotalCount(litHisto), 8, arena.LiteralDepth, arena.LiteralBits, ref storageIx, storage);
             BuildAndStoreHuffmanTreeFast(tree, Histogram.Data(cmdHisto), *Histogram.TotalCount(cmdHisto), 10, arena.CommandDepth, arena.CommandBits, ref storageIx, storage);
             BuildAndStoreHuffmanTreeFast(tree, Histogram.Data(distHisto), *Histogram.TotalCount(distHisto), distanceAlphabetBits, arena.DistanceDepth, arena.DistanceBits, ref storageIx, storage);
@@ -854,7 +874,8 @@ internal sealed unsafe class MetaBlockStorage
     private const int CommandBitsOffset = CommandDepthOffset + Prefix.NumCommandSymbols;
     private const int DistanceDepthOffset = CommandBitsOffset + (sizeof(ushort) * Prefix.NumCommandSymbols);
     private const int DistanceBitsOffset = DistanceDepthOffset + HistogramDistance.Symbols;
-    private const int FixedSize = DistanceBitsOffset + (sizeof(ushort) * HistogramDistance.Symbols);
+    private const int LiteralsOffset = DistanceBitsOffset + (sizeof(ushort) * HistogramDistance.Symbols);
+    private const int FixedSize = LiteralsOffset + Histogram.LiteralsAtOnce + Histogram.LiteralsSlack;
 
     public MetaBlockStorage()
     {
@@ -890,6 +911,9 @@ internal sealed unsafe class MetaBlockStorage
     public byte* DistanceDepth => _fixedBase + DistanceDepthOffset;
 
     public ushort* DistanceBits => (ushort*)(_fixedBase + DistanceBitsOffset);
+
+    /// <summary>The literals that are lined up to be counted.</summary>
+    public byte* Literals => _fixedBase + LiteralsOffset;
 
     /// <summary>The block switch codes of the category <paramref name="category"/>.</summary>
     public byte* Codes(int category) => _fixedBase + CodesOffset + (category * CodesSize);
