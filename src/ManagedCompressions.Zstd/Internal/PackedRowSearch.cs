@@ -28,6 +28,10 @@ namespace ManagedCompressions.Zstd.Internal;
 /// window, where libzstd stops at the first below it: the entries of a row being the newest first, those past
 /// it are below too.
 /// </para>
+/// <para>
+/// An attached dictionary keeps libzstd's rows, prepared once for every frame: they are searched after the
+/// frame's, as <see cref="RowSearch{THash, TRow, TDictionary}"/> does.
+/// </para>
 /// </remarks>
 internal readonly unsafe struct PackedRowSearch<THash, TRow, TDictionary> : ILazySearch
     where THash : IMatchHash
@@ -74,6 +78,14 @@ internal readonly unsafe struct PackedRowSearch<THash, TRow, TDictionary> : ILaz
         uint* table = state.HashTable;
         uint current = (uint)(ip - @base);
 
+        // An attached dictionary's row, its misses hidden behind the frame's own search.
+        nuint dictionaryHash = 0;
+        if (TDictionary.Mode == AttachedDictionary.Value)
+        {
+            uint read = 0;
+            dictionaryHash = RowSearch<THash, TRow, TDictionary>.DictionaryHash(ref state, ip, ref read);
+        }
+
         // The positions before ip into their rows, then ip's hash, from the cache; while skipping, ip's hash alone.
         nuint hash;
         if (!state.LazySkipping)
@@ -115,7 +127,9 @@ internal readonly unsafe struct PackedRowSearch<THash, TRow, TDictionary> : ILaz
         if (matches == 0)
         {
             Insert(row, current + tag);
-            return bestLength;
+            return TDictionary.Mode != AttachedDictionary.Value
+                ? bestLength
+                : RowSearch<THash, TRow, TDictionary>.SearchDictionary(ref state, ip, end, ref offBase, bestLength, state.RowAttempts, dictionaryHash);
         }
 
         // The candidates, newest first, up to the attempts allowed, gathered before they are compared, as
@@ -169,12 +183,14 @@ internal readonly unsafe struct PackedRowSearch<THash, TRow, TDictionary> : ILaz
                 if (ip + length == end)
                 {
                     // The longest possible, and reading further would pass the end.
-                    break;
+                    return bestLength;
                 }
             }
         }
 
-        return bestLength;
+        return TDictionary.Mode != AttachedDictionary.Value
+            ? bestLength
+            : RowSearch<THash, TRow, TDictionary>.SearchDictionary(ref state, ip, end, ref offBase, bestLength, state.RowAttempts - (uint)count, dictionaryHash);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -185,10 +185,10 @@ internal static unsafe class SequenceEncoder
         return table;
     }
 
-    /// <summary>libzstd's <c>kInverseProbabilityLog256</c>: -log2(x / 256) in 1/256 of a bit, 0 for 0.</summary>
+    /// <summary>libzstd's <c>kInverseProbabilityLog256</c>: -log2(x / 256) in 1/256 of a bit, 0 costing what 1 does.</summary>
     private static ReadOnlySpan<ushort> InverseProbabilityLog256 =>
     [
-        0, 2048, 1792, 1642, 1536, 1453, 1386, 1329, 1280, 1236, 1197, 1162,
+        2048, 2048, 1792, 1642, 1536, 1453, 1386, 1329, 1280, 1236, 1197, 1162,
         1130, 1100, 1073, 1047, 1024, 1001, 980, 960, 941, 923, 906, 889,
         874, 859, 844, 830, 817, 804, 791, 779, 768, 756, 745, 734,
         724, 714, 704, 694, 685, 676, 667, 658, 650, 642, 633, 626,
@@ -252,33 +252,37 @@ internal static unsafe class SequenceEncoder
     /// <summary>libzstd's <c>ZSTD_useLowProbCount</c>: -1 for the rare symbols of the larger blocks only.</summary>
     private static bool UseLowProbCount(nuint sequenceCount) => sequenceCount >= 2048;
 
-    /// <summary>libzstd's <c>ZSTD_NCountCost</c>: the size of the description a new table would take.</summary>
-    private static nuint NCountCost(uint* count, uint max, nuint sequenceCount, uint fseLog)
+    /// <summary>libzstd's <c>ZSTD_NCountCost</c>: the size of the description a new table of <paramref name="tableLog"/> would take.</summary>
+    private static nuint NCountCost(uint* count, uint max, nuint sequenceCount, uint tableLog)
     {
-        byte* header = stackalloc byte[FseEncoder.NCountBound];
         short* normalized = stackalloc short[SequenceCodes.MaxMatchLength + 1];
-        uint tableLog = FseEncoder.OptimalTableLog(fseLog, sequenceCount, max);
         FseEncoder.NormalizeCount(normalized, tableLog, count, sequenceCount, max, UseLowProbCount(sequenceCount));
-        return FseEncoder.WriteNCount(header, normalized, max, tableLog);
+        return FseEncoder.DescriptionSize(normalized, max, tableLog);
     }
 
-    /// <summary>libzstd's <c>ZSTD_entropyCost</c>: the bits the distribution itself would take.</summary>
-    private static nuint EntropyCost(uint* count, uint max, nuint total)
+    /// <summary>
+    /// libzstd's <c>ZSTD_entropyCost</c>: the bits the distribution itself would take; and how many
+    /// symbols are <paramref name="present"/>.
+    /// </summary>
+    private static nuint EntropyCost(uint* count, uint max, nuint total, out uint present)
     {
-        uint cost = 0;
+        // 256 * count / total by the total's reciprocal, exact: the total is below 2^18, and the dividend below 2^26.
+        Debug.Assert(total < 1 << 18, "a block's sequences");
+        const int Shift = 44;
+        ulong reciprocal = ((1UL << Shift) / total) + 1;
+        ulong cost = 0;
+        uint symbols = 0;
         ReadOnlySpan<ushort> inverse = InverseProbabilityLog256;
-        for (uint s = 0; s <= max; s++)
+        for (nuint s = 0; s <= max; s++)
         {
-            uint norm = (uint)(256 * count[s] / total);
-            if (count[s] != 0 && norm == 0)
-            {
-                norm = 1;
-            }
-
-            cost += count[s] * inverse[(int)norm];
+            ulong symbolCount = count[s];
+            ulong norm = ((symbolCount << 8) * reciprocal) >> Shift;
+            symbols += symbolCount != 0 ? 1u : 0u;
+            cost += symbolCount * inverse[(int)norm];
         }
 
-        return cost >> 8;
+        present = symbols;
+        return (nuint)(cost >> 8);
     }
 
     /// <summary>
@@ -295,6 +299,36 @@ internal static unsafe class SequenceEncoder
 
         nuint cost = 0;
         uint tableLog = (uint)table.TableLog;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            // FseEncoder.BitCost, four symbols at a time, each in the low half of a 64-bit lane, as their
+            // transforms are; those past the last count for nothing. A block's sequences, at 13 bits each
+            // in 1/256 of a bit, sum in 32 bits.
+            // SAFETY: three counts and three transforms past the last are read at most. The transforms fill
+            // whole lines of 64 bytes, and the arrays of the counts are longer than their alphabets.
+            Vector256<uint> one = Vector256.Create(1UL).AsUInt32();
+            Vector256<uint> size = Vector256.Create(1UL << (int)tableLog).AsUInt32();
+            Vector256<uint> bad = Vector256.Create((ulong)((tableLog + 1) << AccuracyLog)).AsUInt32();
+            Vector256<long> last = Vector256.Create((long)max);
+            Vector256<long> place = Vector256.Create(0L, 1, 2, 3);
+            Vector256<uint> sum = Vector256<uint>.Zero;
+            Vector256<uint> missing = Vector256<uint>.Zero;
+            for (nuint s = 0; s <= max; s += 4)
+            {
+                Vector256<uint> counts = Vector256.WidenLower(Vector128.Load(count + s).ToVector256Unsafe()).AsUInt32();
+                counts = Vector256.AndNot(counts, Vector256.GreaterThan(place, last).AsUInt32());
+                place += Vector256.Create(4L);
+                Vector256<uint> deltaNbBits = (Vector256.Load((ulong*)(table.Symbols + s)) >>> 32).AsUInt32();
+                Vector256<uint> bits = (deltaNbBits >>> 16) + one;
+                Vector256<uint> fromThreshold = (bits << 16) - (deltaNbBits + size);
+                Vector256<uint> bitCost = (bits << AccuracyLog) - ((fromThreshold << AccuracyLog) >>> (int)tableLog);
+                missing |= Vector256.GreaterThanOrEqual(bitCost, bad) & counts;
+                sum += counts * bitCost;
+            }
+
+            return missing == Vector256<uint>.Zero ? Vector256.Sum(sum) >> AccuracyLog : nuint.MaxValue;
+        }
+
         for (uint s = 0; s <= max; s++)
         {
             uint badCost = (tableLog + 1) << AccuracyLog;
@@ -376,8 +410,15 @@ internal static unsafe class SequenceEncoder
         {
             nuint basicCost = isDefaultAllowed ? CrossEntropyCost(defaultNorm, defaultNormLog, count, max) : nuint.MaxValue;
             nuint repeatCost = repeatMode != FseRepeat.None ? FseBitCost(previous, count, max) : nuint.MaxValue;
-            nuint nCountCost = NCountCost(count, max, sequenceCount, fseLog);
-            nuint compressedCost = (nCountCost << 3) + EntropyCost(count, max, sequenceCount);
+            nuint compressedCost = EntropyCost(count, max, sequenceCount, out uint present);
+            uint tableLog = FseEncoder.OptimalTableLog(fseLog, sequenceCount, max);
+
+            // The description of a new table is worked out only where the least it could take leaves the choice
+            // open: with a dictionary's tables, it is settled 19 times out of 20.
+            nuint leastCost = compressedCost + FseEncoder.LeastDescriptionBits(present, max, tableLog);
+            compressedCost = nuint.Min(basicCost, repeatCost) <= leastCost
+                ? leastCost
+                : compressedCost + (NCountCost(count, max, sequenceCount, tableLog) << 3);
             if (basicCost <= repeatCost && basicCost <= compressedCost)
             {
                 repeatMode = FseRepeat.None;

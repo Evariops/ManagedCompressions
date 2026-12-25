@@ -98,7 +98,7 @@ public sealed unsafe partial class ZstdCompressor
     /// <c>ZSTD_indexTooCloseToMax</c> decides, or when the dictionary loaded would take them past it;
     /// and the stream keeps <see cref="_nextIndex"/> at the window's end as its chunks arrive.
     /// </param>
-    /// <param name="plainEntries">Whether a dictionary's tables are to be copied or searched beside, whose entries are not tagged as <see cref="EntryTags"/>.</param>
+    /// <param name="plainEntries">Whether a dictionary's tables are to be copied, or searched beside as the frame's are, whose entries are not tagged as <see cref="EntryTags"/>.</param>
     /// <remarks>
     /// A dictionary loaded from a high index would end past the limit: past 4 GiB for one larger than
     /// libzstd's <c>ZSTD_CHUNKSIZE_MAX</c>, which wrapped its end and read its tables' positions outside
