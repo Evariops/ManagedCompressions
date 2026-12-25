@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 namespace ManagedCompressions.Zlib.Internal;
 
@@ -92,17 +93,32 @@ internal sealed unsafe partial class DecodeEngine
             return ZlibError.TooManyLengthOrDistanceSymbols;
         }
 
+        // Three bits each, 19 at most: all of them but one fit the bits at hand.
         Span<byte> codeLengths = stackalloc byte[DecodeTable.CodeLengthSymbols];
         codeLengths.Clear();
-        ReadOnlySpan<byte> order = DecodeTable.CodeLengthOrder;
-        for (int i = 0; i < codeLengthCount; i++)
+        ReadOnlySpan<byte> order = DecodeTable.CodeLengthOrder[..codeLengthCount];
+        int atOnce = Math.Min(codeLengthCount, DecodeTable.CodeLengthSymbols - 1);
+        if (!Need(ref c, 3 * atOnce))
+        {
+            return ZlibError.Truncated;
+        }
+
+        ulong bits = c.Bits;
+        for (int i = 0; i < atOnce; i++)
+        {
+            codeLengths[order[i]] = (byte)(bits & 7);
+            bits >>= 3;
+        }
+
+        Drop(ref c, 3 * atOnce);
+        if (codeLengthCount != atOnce)
         {
             if (!Need(ref c, 3))
             {
                 return ZlibError.Truncated;
             }
 
-            codeLengths[order[i]] = (byte)(c.Bits & 7);
+            codeLengths[order[atOnce]] = (byte)(c.Bits & 7);
             Drop(ref c, 3);
         }
 
@@ -113,7 +129,7 @@ internal sealed unsafe partial class DecodeEngine
         }
 
         Span<byte> lengths = _lengths.AsSpan(0, literalCount + distanceCount);
-        ZlibError error = ReadCodeLengths(ref c, codeLengthTable, lengths);
+        ZlibError error = ReadCodeLengths(ref c, Pointer(codeLengthTable), Pointer(_lengths), lengths.Length);
         if (error != ZlibError.None)
         {
             return error;
@@ -138,18 +154,25 @@ internal sealed unsafe partial class DecodeEngine
     }
 
     /// <summary>
-    /// The code lengths of the literal/length and distance codes, one sequence: lengths 0 to 15, and
-    /// repeats, of the length before (16, 3 to 6 times) or of zeros (17, 3 to 10; 18, 11 to 138).
+    /// The <paramref name="total"/> code lengths of the literal/length and distance codes, one sequence: lengths
+    /// 0 to 15, and repeats, of the length before (16, 3 to 6 times) or of zeros (17, 3 to 10; 18, 11 to 138).
+    /// <paramref name="lengths"/> has room for <see cref="RoomForARun"/> more.
     /// </summary>
-    private static ZlibError ReadCodeLengths(ref Cursor c, uint[] table, Span<byte> lengths)
+    /// <remarks>
+    /// Which code comes next is hard to predict, so a length and a repeat take the same path: a run of one
+    /// symbol or more, written sixteen at once. Only the long runs of zeros have more to write. What a code
+    /// may not do, repeat a length before the first or go on past the last symbol, is found at the end.
+    /// </remarks>
+    private static ZlibError ReadCodeLengths(ref Cursor c, uint* table, byte* lengths, int total)
     {
+        const int NoLength = 0xF0;
         ulong bits = c.Bits;
         int count = c.Count;
         byte* next = c.In;
         byte* end = c.InEnd;
-        ZlibError result = ZlibError.None;
+        int previous = NoLength;
         int have = 0;
-        while (have < lengths.Length)
+        do
         {
             // A code and its extra bits take 14 bits at most. One read of eight bytes when they are
             // there (the bits above count then are the next bytes', as a read of one byte puts them),
@@ -172,66 +195,38 @@ internal sealed unsafe partial class DecodeEngine
                 }
             }
 
-            uint entry = table[(int)(bits & (DecodeTable.CodeLengthTableSize - 1))];
-            int codeBits = DecodeTable.Consumed(entry);
-            uint symbol = DecodeTable.Value(entry);
-            if (symbol < 16)
+            // SAFETY: the table has an entry for each value of seven bits. A run starts below the total, and
+            // is 138 lengths at most, written by whole vectors: within the room past them.
+            uint entry = table[bits & (DecodeTable.CodeLengthTableSize - 1)];
+            int consumed = DecodeTable.Consumed(entry);
+            if (consumed > count)
             {
-                if (codeBits > count)
-                {
-                    result = ZlibError.Truncated;
-                    break;
-                }
-
-                bits >>= codeBits;
-                count -= codeBits;
-                lengths[have++] = (byte)symbol;
-                continue;
-            }
-
-            int extraBits = symbol == 16 ? 2 : symbol == 17 ? 3 : 7;
-            if (codeBits + extraBits > count)
-            {
-                result = ZlibError.Truncated;
                 break;
             }
 
-            bits >>= codeBits;
-            count -= codeBits;
-            int extra = (int)bits & ((1 << extraBits) - 1);
-            bits >>= extraBits;
-            count -= extraBits;
-            byte value = 0;
-            int repeat;
-            if (symbol == 16)
+            int run = DecodeTable.Run(entry) + (int)((bits & ((1UL << consumed) - 1)) >> DecodeTable.CodeLength(entry));
+            bits >>= consumed;
+            count -= consumed;
+            previous = DecodeTable.RepeatedLength(entry, previous);
+            Vector128<byte> repeated = Vector128.Create((byte)previous);
+            repeated.Store(lengths + have);
+            for (int i = Vector128<byte>.Count; i < run; i += Vector128<byte>.Count)
             {
-                if (have == 0)
-                {
-                    result = ZlibError.InvalidBitLengthRepeat;
-                    break;
-                }
-
-                value = lengths[have - 1];
-                repeat = 3 + extra;
-            }
-            else
-            {
-                repeat = (symbol == 17 ? 3 : 11) + extra;
+                repeated.Store(lengths + have + i);
             }
 
-            if (repeat > lengths.Length - have)
-            {
-                result = ZlibError.InvalidBitLengthRepeat;
-                break;
-            }
-
-            lengths.Slice(have, repeat).Fill(value);
-            have += repeat;
+            have += run;
         }
+        while (have < total);
 
         c.Bits = bits;
         c.Count = count;
         c.In = next;
-        return result;
+        return have > total || (have > 0 && lengths[0] == NoLength) ? ZlibError.InvalidBitLengthRepeat
+            : have < total ? ZlibError.Truncated
+            : ZlibError.None;
     }
+
+    /// <summary>The longest run of <see cref="ReadCodeLengths"/>, in whole vectors.</summary>
+    private const int RoomForARun = 144;
 }

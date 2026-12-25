@@ -44,7 +44,8 @@ namespace ManagedCompressions.Zlib.Internal;
 /// <item>bits 8 to 11: the code's length, the first of the extra bits (<see cref="CodeLength"/>);</item>
 /// <item>bit 31: a literal, whose byte is in bits 16 to 23 (<see cref="LiteralFlag"/>);</item>
 /// <item>bit 15 clear otherwise: a length or a distance, whose base is in bits 16 to 30, or, in a
-/// code length table, the code length symbol, 0 to 18;</item>
+/// code length table, a code length in bits 16 to 19, and in bits 20 to 23 how many symbols have it, before
+/// the extra bits; bit 24 is set for the repeat of the length before;</item>
 /// <item>bit 15 set: an end of block (bit 13), a link (bit 14), whose subtable starts at bits 16 to 30,
 /// or a code that decodes nothing (bit 12): the second half of an incomplete code, or a symbol that only
 /// the fixed code has a code for (286, 287, distances 30 and 31).</item>
@@ -99,6 +100,14 @@ internal static class DecodeTable
     /// <summary>An entry's value: its byte, base, symbol or subtable.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint Value(uint entry) => (entry >> 16) & 0x7FFF;
+
+    /// <summary>In a code length table, how many symbols an entry gives a length, less its extra bits.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int Run(uint entry) => (int)((entry >> 20) & 0xF);
+
+    /// <summary>In a code length table, the length an entry gives, after <paramref name="previous"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int RepeatedLength(uint entry, int previous) => (int)((entry >> 16) & 0xF) | (previous & ((int)(entry << 7) >> 31));
 
     /// <summary>What a table decodes: the symbols it maps to entries, and the incomplete codes it takes.</summary>
     public enum Kind
@@ -172,12 +181,11 @@ internal static class DecodeTable
     /// table needs no clearing before.
     /// </summary>
     /// <remarks>
-    /// The symbols of each length are found 16 at a time by vector compares, and their codes filled in
-    /// RFC 1951's order, by length then by symbol: the codes of a length follow each other, the loops
-    /// that write their entries run the same number of times, and the codes longer than the root that
-    /// share their first bits come one after the other, so that each subtable is started once. The root
-    /// is filled as large as the longest code needs, then copied onto itself up to its full size, which
-    /// repeats it: a small code fills few entries one at a time.
+    /// The symbols of each length are counted 32 at a time by vector compares, then put in RFC 1951's order,
+    /// by length then by symbol, each in the slot its length's count gives. The root is filled in that order:
+    /// each code once, at its bits reversed, and the entries so far copied after themselves from a length
+    /// to the next, up to the root's full size. The codes longer than the root that share their first bits
+    /// come one after the other, so that each subtable is started once.
     /// </remarks>
     /// <param name="lengths">The code length of each symbol, 0 for a symbol without a code, 15 at most; 288 symbols at most.</param>
     /// <param name="kind">What the code decodes.</param>
@@ -190,35 +198,19 @@ internal static class DecodeTable
         int fullRoot = 1 << RootBits(kind);
 
         // The lengths, padded with zeros to whole vectors.
-        int chunks = (lengths.Length + 15) >> 4;
-        Span<byte> padded = stackalloc byte[LiteralSymbols + 16];
-        padded[lengths.Length..(chunks << 4)].Clear();
+        Span<byte> padded = stackalloc byte[LiteralSymbols + Vector256<byte>.Count];
+        padded.Slice(lengths.Length, Vector256<byte>.Count).Clear();
         lengths.CopyTo(padded);
+        padded = padded[..((lengths.Length + Vector256<byte>.Count - 1) & -Vector256<byte>.Count)];
 
-        // For each length, a mask of its symbols per chunk of 16, and how many there are: the lengths
-        // from 1 up, until every symbol with a code is counted.
-        Span<ushort> masks = stackalloc ushort[(MaxCodeLength + 1) * MaxChunks];
+        // How many symbols have each length, from 1 up, until every symbol with a code is counted.
         Span<int> count = stackalloc int[MaxCodeLength + 1];
         count.Clear();
-        int coded = 0;
-        for (int c = 0; c < chunks; c++)
-        {
-            Vector128<byte> v = Vector128.Create(padded.Slice(c << 4, 16));
-            coded += BitOperations.PopCount(~Vector128.ExtractMostSignificantBits(Vector128.Equals(v, Vector128<byte>.Zero)) & 0xFFFF);
-        }
-
+        int coded = padded.Length - Count(padded, 0);
         int max = 0;
         for (int length = 1; length <= MaxCodeLength && coded > 0; length++)
         {
-            Vector128<byte> wanted = Vector128.Create((byte)length);
-            int n = 0;
-            for (int c = 0; c < chunks; c++)
-            {
-                uint mask = Vector128.ExtractMostSignificantBits(Vector128.Equals(Vector128.Create(padded.Slice(c << 4, 16)), wanted));
-                masks[(length * MaxChunks) + c] = (ushort)mask;
-                n += BitOperations.PopCount(mask);
-            }
-
+            int n = Count(padded, length);
             count[length] = n;
             coded -= n;
             if (n != 0)
@@ -242,7 +234,7 @@ internal static class DecodeTable
         {
             // No code at all. zlib-ng takes it, and decodes every one-bit code: as nothing for a
             // literal/length or distance code, as a code length of 0 for a code length code.
-            uint none = kind == Kind.CodeLengths ? 1u | (1u << 8) : SpecialFlag | NothingFlag | (1u << 8) | 1u;
+            uint none = kind == Kind.CodeLengths ? CodeLengthEntries[0] + 0x101 : SpecialFlag | NothingFlag | (1u << 8) | 1u;
             table[..fullRoot].Fill(none);
             return Outcome.Built;
         }
@@ -268,71 +260,134 @@ internal static class DecodeTable
             return Outcome.Built;
         }
 
-        int rootBits = Math.Min(max, RootBits(kind));
-        int subtableBits = max - rootBits;
-        int rootSize = 1 << rootBits;
-        Span<uint> root = table[..rootSize];
-        subtableMask = (1u << subtableBits) - 1;
+        Span<ushort> sorted = stackalloc ushort[LiteralSymbols];
+        Sort(padded, count, sorted);
 
-        int end = rootSize;
-        int prefix = -1;
-        int subtable = 0;
+        int rootBits = Math.Min(max, RootBits(kind));
         int code = 0;
-        for (int length = 1; length <= max; length++)
+        for (int length = 1; length <= rootBits; length++)
         {
             // The first code of a length follows the last of the length before, doubled (RFC 1951, 3.2.2).
-            code = (code + count[length - 1]) << 1;
-            if (count[length] == 0)
+            if (code != 0)
             {
-                continue;
+                Double(table, 1 << (length - 1));
             }
 
-            int next = code;
-            for (int c = 0; c < chunks; c++)
+            code <<= 1;
+            foreach (ushort symbol in sorted[..count[length]])
             {
-                uint mask = masks[(length * MaxChunks) + c];
-                while (mask != 0)
-                {
-                    int symbol = (c << 4) + BitOperations.TrailingZeroCount(mask);
-                    mask &= mask - 1;
-                    int reversed = Reverse(next, length);
-                    uint entry = entries[symbol] + ((uint)length << 8) + (uint)length;
-                    if (length <= rootBits)
-                    {
-                        for (uint i = (uint)reversed; i < (uint)root.Length; i += 1u << length)
-                        {
-                            root[(int)i] = entry;
-                        }
-                    }
-                    else
-                    {
-                        // The codes that share their first root bits are consecutive: a new prefix starts a subtable.
-                        int first = next >> (length - rootBits);
-                        if (first != prefix)
-                        {
-                            prefix = first;
-                            subtable = end;
-                            end += 1 << subtableBits;
-                            Debug.Assert(end <= table.Length, "the subtables within the table's size");
-                            table[reversed & (rootSize - 1)] = SpecialFlag | LinkFlag | ((uint)subtable << 16);
-                        }
-
-                        Span<uint> slots = table.Slice(subtable, 1 << subtableBits);
-                        for (uint i = (uint)reversed >> rootBits; i < (uint)slots.Length; i += 1u << (length - rootBits))
-                        {
-                            slots[(int)i] = entry;
-                        }
-                    }
-
-                    next++;
-                }
+                table[Reverse(code, length)] = entries[symbol] + ((uint)length * 0x101);
+                code++;
             }
 
-            code = next - count[length];
+            sorted = sorted[count[length]..];
         }
 
-        Repeat(table, rootSize, fullRoot);
+        if (max > rootBits)
+        {
+            subtableMask = BuildSubtables(table, rootBits, max, code, count, sorted, entries);
+        }
+
+        Repeat(table, 1 << rootBits, fullRoot);
         return Outcome.Built;
+    }
+
+    /// <summary>
+    /// The subtables of the codes longer than the root, from <paramref name="code"/> on, whose symbols
+    /// are <paramref name="sorted"/>. Returns the mask of the bits that index them.
+    /// </summary>
+    private static uint BuildSubtables(Span<uint> table, int rootBits, int max, int code, ReadOnlySpan<int> count, ReadOnlySpan<ushort> sorted, ReadOnlySpan<uint> entries)
+    {
+        int rootSize = 1 << rootBits;
+        int subtableSize = 1 << (max - rootBits);
+        int end = rootSize;
+        int prefix = -1;
+        Span<uint> slots = default;
+        for (int length = rootBits + 1; length <= max; length++)
+        {
+            code <<= 1;
+            foreach (ushort symbol in sorted[..count[length]])
+            {
+                // The codes that share their first root bits are consecutive: a new prefix starts a subtable.
+                int reversed = Reverse(code, length);
+                int first = code >> (length - rootBits);
+                if (first != prefix)
+                {
+                    prefix = first;
+                    slots = table.Slice(end, subtableSize);
+                    table[reversed & (rootSize - 1)] = SpecialFlag | LinkFlag | ((uint)end << 16);
+                    end += subtableSize;
+                }
+
+                uint entry = entries[symbol] + ((uint)length * 0x101);
+                for (uint i = (uint)reversed >> rootBits; i < (uint)slots.Length; i += 1u << (length - rootBits))
+                {
+                    slots[(int)i] = entry;
+                }
+
+                code++;
+            }
+
+            sorted = sorted[count[length]..];
+        }
+
+        return (uint)subtableSize - 1;
+    }
+
+    /// <summary>How many of the lengths are <paramref name="length"/>: whole vectors of them.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Count(ReadOnlySpan<byte> lengths, int length)
+    {
+        Vector256<byte> wanted = Vector256.Create((byte)length);
+        int count = 0;
+        for (; lengths.Length >= Vector256<byte>.Count; lengths = lengths[Vector256<byte>.Count..])
+        {
+            count += BitOperations.PopCount(Vector256.Equals(Vector256.Create(lengths), wanted).ExtractMostSignificantBits());
+        }
+
+        return count;
+    }
+
+    /// <summary>The symbols that have a code, by length then by symbol, from the lengths, whole vectors of them, and the <paramref name="count"/> of each.</summary>
+    private static void Sort(ReadOnlySpan<byte> lengths, ReadOnlySpan<int> count, Span<ushort> sorted)
+    {
+        Span<int> offsets = stackalloc int[MaxCodeLength + 1];
+        int offset = 0;
+        for (int length = 1; length < offsets.Length; length++)
+        {
+            offsets[length] = offset;
+            offset += count[length];
+        }
+
+        for (int i = 0; i <= lengths.Length - Vector256<byte>.Count; i += Vector256<byte>.Count)
+        {
+            uint coded = ~Vector256.Equals(Vector256.Create(lengths[i..]), Vector256<byte>.Zero).ExtractMostSignificantBits();
+            for (; coded != 0; coded &= coded - 1)
+            {
+                int symbol = i + BitOperations.TrailingZeroCount(coded);
+                ref int slot = ref offsets[lengths[symbol] & MaxCodeLength];
+                sorted[slot++] = (ushort)symbol;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Copies the first <paramref name="size"/> entries after themselves, eight at a time: what goes past them
+    /// is written over as they double in turn.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Double(Span<uint> table, int size)
+    {
+        if (size >= 64)
+        {
+            table[..size].CopyTo(table[size..]);
+            return;
+        }
+
+        for (int i = 0; i < size; i += Vector256<uint>.Count)
+        {
+            Vector256.Create<uint>(table.Slice(i, Vector256<uint>.Count)).CopyTo(table.Slice(size + i, Vector256<uint>.Count));
+        }
     }
 
     /// <summary>Copies the first <paramref name="size"/> entries onto those that follow until <paramref name="fullSize"/>: a root indexed by more bits than its codes have.</summary>
@@ -340,12 +395,9 @@ internal static class DecodeTable
     {
         for (; size < fullSize; size <<= 1)
         {
-            table[..size].CopyTo(table[size..]);
+            Double(table, size);
         }
     }
-
-    /// <summary>The chunks of 16 symbols a code may span: 288 symbols.</summary>
-    private const int MaxChunks = LiteralSymbols / 16;
 
     /// <summary>The <paramref name="length"/> low bits of <paramref name="code"/>, in the reverse order.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -396,7 +448,13 @@ internal static class DecodeTable
         {
             entries[symbol] = kind switch
             {
-                Kind.CodeLengths => (uint)symbol << 16,
+                Kind.CodeLengths when symbol < 16 => ((uint)symbol << 16) | (1u << 20),
+                Kind.CodeLengths => symbol switch
+                {
+                    16 => (1u << 24) | (3u << 20) | 2,
+                    17 => (3u << 20) | 3,
+                    _ => (11u << 20) | 7,
+                },
                 Kind.Literals when symbol < 256 => LiteralFlag | ((uint)symbol << 16),
                 Kind.Literals when symbol == 256 => SpecialFlag | EndOfBlockFlag,
                 Kind.Literals when symbol >= 286 => SpecialFlag | NothingFlag,
