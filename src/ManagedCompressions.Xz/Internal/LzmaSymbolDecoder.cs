@@ -1,6 +1,7 @@
 using System;
+using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
@@ -79,11 +80,8 @@ internal sealed unsafe class LzmaSymbolDecoder
     private const uint BitModelTotal = 1u << BitModelTotalBits;
     private const int MoveBits = 5;
 
-    /// <summary>
-    /// What a zero adds to a probability before the shift that both bits share: <c>p - (p >> 5)</c> after a one
-    /// becomes <c>p + ((2048 - p) >> 5)</c>, so that the update has no branch.
-    /// </summary>
-    private const uint ZeroStep = unchecked((1u << MoveBits) - 1 - BitModelTotal);
+    /// <summary>What a zero adds to a probability before the shift that both bits share (<see cref="Updated"/>).</summary>
+    private const int ZeroStep = (1 << MoveBits) - 1 - (int)BitModelTotal;
     private const int MatchLenMin = 2;
     private const int DistStates = 4;
     private const int DistModelStart = 4;
@@ -110,12 +108,6 @@ internal sealed unsafe class LzmaSymbolDecoder
     private const int LiteralCoderSize = 0x300;
     private const int ProbabilityCount = Literal + (LiteralCoderSize << 4);
 
-    /// <summary>
-    /// What <see cref="DecodeMatched"/> reads past a literal coder, and discards: at the last bit, the
-    /// children of a node that has none. After the last coder, the table holds as much.
-    /// </summary>
-    private const int LiteralReadAhead = 0x100;
-
     // A length coder: choice, choice2, low[16][8], mid[16][8], high[256].
     private const int LenChoice = 0;
     private const int LenChoice2 = 1;
@@ -125,7 +117,7 @@ internal sealed unsafe class LzmaSymbolDecoder
     private const int LenCoderSize = LenHigh + 256;
 
     /// <summary>The probabilities, pinned for the life of the decoder.</summary>
-    private readonly ushort[] _probabilities = GC.AllocateUninitializedArray<ushort>(ProbabilityCount + LiteralReadAhead, pinned: true);
+    private readonly ushort[] _probabilities = GC.AllocateUninitializedArray<ushort>(ProbabilityCount, pinned: true);
 
     /// <summary>The input's last bytes, followed by zeros, for the loop to run to their end.</summary>
     private readonly byte[] _tail = GC.AllocateArray<byte>(InputRequired + 64, pinned: true);
@@ -211,43 +203,15 @@ internal sealed unsafe class LzmaSymbolDecoder
     /// <param name="flags">LZMA1 and streaming: how the range decoder starts, where the decoding pauses, how the data ends.</param>
     public LzmaStatus DecodeChunk(
         byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd,
-        LzmaFlags flags = LzmaFlags.None) =>
-        flags == LzmaFlags.None
-            ? Decode<Chunk>(input, inputEnd, out consumed, sinceReset, dictionarySize, ref position, chunkEnd, outputEnd, LzmaFlags.None)
-            : Decode<Flagged>(input, inputEnd, out consumed, sinceReset, dictionarySize, ref position, chunkEnd, outputEnd, flags);
-
-    /// <summary>How <see cref="Decode"/> is compiled: for LZMA2's chunks, without flags, or for any flags.</summary>
-    private interface IMode
-    {
-        /// <summary>No flag: what the JIT then leaves out of the loop, the pauses and the end of payload marker.</summary>
-        static abstract bool Plain { get; }
-    }
-
-    private struct Chunk : IMode
-    {
-        public static bool Plain => true;
-    }
-
-    private struct Flagged : IMode
-    {
-        public static bool Plain => false;
-    }
-
-    /// <inheritdoc cref="DecodeChunk"/>
-    private LzmaStatus Decode<TMode>(
-        byte* input, byte* inputEnd, out nint consumed, long sinceReset, nint dictionarySize, ref byte* position, byte* chunkEnd, byte* outputEnd,
-        LzmaFlags flags)
-        where TMode : struct, IMode
+        LzmaFlags flags = LzmaFlags.None)
     {
         consumed = 0;
-        uint range;
-        uint code;
-        byte* inp;
-        if (!TMode.Plain && (flags & LzmaFlags.Resume) != 0)
+        SymbolState s = new() { State = _state, Rep0 = _rep0, Rep1 = _rep1, Rep2 = _rep2, Rep3 = _rep3, Position = position };
+        if ((flags & LzmaFlags.Resume) != 0)
         {
-            range = _range;
-            code = _code;
-            inp = input;
+            s.Range = _range;
+            s.Code = _code;
+            s.Input = input;
         }
         else
         {
@@ -268,22 +232,21 @@ internal sealed unsafe class LzmaSymbolDecoder
                 return LzmaStatus.Corrupt;
             }
 
-            range = uint.MaxValue;
-            code = (uint)((input[1] << 24) | (input[2] << 16) | (input[3] << 8) | input[4]);
-            inp = input + 5;
+            s.Range = uint.MaxValue;
+            s.Code = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(input + 1));
+            s.Input = input + 5;
         }
 
         bool finishing = chunkEnd <= outputEnd;
         byte* limit = finishing ? chunkEnd : outputEnd;
-        byte* pos = position;
 
         // Streaming: the decoding pauses between symbols short of input or of room for the longest match.
-        bool moreInput = !TMode.Plain && (flags & LzmaFlags.MoreInput) != 0;
-        byte* roomEnd = !TMode.Plain && (flags & LzmaFlags.KeepRoom) != 0 ? outputEnd - LzmaSymbolEncoder.MatchLenMax : null;
+        bool moreInput = (flags & LzmaFlags.MoreInput) != 0;
+        byte* roomEnd = (flags & LzmaFlags.KeepRoom) != 0 ? outputEnd - LzmaSymbolEncoder.MatchLenMax : null;
 
         // LZMA1: the end of payload marker, a match at the distance 2^32 - 1, ends data of an unknown
         // size, or may come once a known size is decoded; once it is, any symbol but the marker is corrupt.
-        bool endMarkerValid = !TMode.Plain && (flags & LzmaFlags.EndMarkerRequired) != 0;
+        bool endMarkerValid = (flags & LzmaFlags.EndMarkerRequired) != 0;
         bool sizeEnded = false;
 
         // The input runs without checks up to fastEnd; past it, from the tail's copy of the last bytes.
@@ -291,61 +254,48 @@ internal sealed unsafe class LzmaSymbolDecoder
         byte* fastEnd = inputEnd - InputRequired;
         nint switchConsumed = 0;
         bool inTail = false;
-        bool extra;
-
-        uint state = _state;
-        uint rep0 = _rep0;
-        uint rep1 = _rep1;
-        uint rep2 = _rep2;
-        uint rep3 = _rep3;
-        uint posMask = _posMask;
-        int lc = _lc;
-        uint literalMask = _literalMask;
-        LzmaStatus status;
 
         // Positions count from the last dictionary reset, wherever it lies; before the first byte
         // after it, there is no previous byte and nothing to repeat.
-        uint originLow = (uint)sinceReset - (uint)(nuint)position;
-        long originSince = sinceReset - (long)(nint)position;
+        long origin = sinceReset - (long)(nint)position;
         byte* firstByte = sinceReset == 0 ? position : null;
-
-        // LZMA2's chunks: far from every end, symbols go through a loop of their own (FastSymbols).
-        byte* fastLimit = limit - (LzmaSymbolEncoder.MatchLenMax + 16);
+        byte* historyStart = position - (nint)Math.Min(sinceReset, (long)dictionarySize);
+        byte* fastLimit = roomEnd != null && !finishing && roomEnd < limit ? roomEnd + 1 : limit;
+        LzmaStatus status;
 
         fixed (ushort* probs = _probabilities)
         fixed (byte* tail = _tail)
         {
             while (true)
             {
-                // Not in the tail's copy, whose zeros after the last bytes only the checks below catch.
-                if (TMode.Plain && !inTail && inp < fastEnd && pos < fastLimit && pos != firstByte)
+                // All but the first symbol after a dictionary reset and the one past the output's end.
+                if (s.Input < fastEnd && s.Position < fastLimit && s.Position != firstByte)
                 {
-                    // Through a copy: the locals passed by reference would live in memory in this loop too.
-                    FastState fast = new()
+                    SymbolStop stop = DecodeSymbols(probs, ref s, fastEnd, fastLimit, limit, origin, dictionarySize, historyStart);
+                    if (inTail && s.Input > realEnd)
                     {
-                        State = state, Rep0 = rep0, Rep1 = rep1, Rep2 = rep2, Rep3 = rep3, Range = range, Code = code, Inp = inp, Pos = pos,
-                    };
-                    bool valid = FastSymbols(
-                        probs, ref fast, fastEnd, fastLimit, posMask, lc, literalMask, originLow, originSince, dictionarySize, HistoryStart(position, sinceReset, dictionarySize));
-                    state = fast.State;
-                    rep0 = fast.Rep0;
-                    rep1 = fast.Rep1;
-                    rep2 = fast.Rep2;
-                    rep3 = fast.Rep3;
-                    range = fast.Range;
-                    code = fast.Code;
-                    inp = fast.Inp;
-                    pos = fast.Pos;
-                    if (!valid)
+                        // The last symbol read past the input: whatever it decoded to, it does not count.
+                        s.Position = s.SymbolStart;
+                        status = LzmaStatus.InputEnd;
+                        break;
+                    }
+
+                    if (stop == SymbolStop.Distance)
                     {
-                        status = LzmaStatus.Corrupt;
+                        status = EndMarker(ref s, endMarkerValid, realEnd);
+                        break;
+                    }
+
+                    if (stop == SymbolStop.Length)
+                    {
+                        status = finishing ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
                         break;
                     }
 
                     continue;
                 }
 
-                if (inp >= fastEnd)
+                if (s.Input >= fastEnd)
                 {
                     if (moreInput)
                     {
@@ -356,46 +306,32 @@ internal sealed unsafe class LzmaSymbolDecoder
                     if (!inTail)
                     {
                         // The last bytes, then zeros: the loop runs on, and stops when a symbol has read past them.
-                        nint left = (nint)(realEnd - inp);
+                        nint left = (nint)(realEnd - s.Input);
                         Bounds.Range(0, Math.Max(left, 0) + InputRequired, _tail.Length);
                         new Span<byte>(tail, _tail.Length).Clear();
                         if (left > 0)
                         {
-                            Buffer.MemoryCopy(inp, tail, _tail.Length, left);
+                            Buffer.MemoryCopy(s.Input, tail, _tail.Length, left);
                         }
 
-                        switchConsumed = (nint)(inp - input);
-                        inp = tail;
+                        switchConsumed = (nint)(s.Input - input);
+                        s.Input = tail;
                         realEnd = tail + Math.Max(left, 0);
                         fastEnd = realEnd + 1;
                         inTail = true;
+                        continue;
                     }
 
-                    if (inp > realEnd)
-                    {
-                        status = LzmaStatus.InputEnd;
-                        break;
-                    }
+                    status = LzmaStatus.InputEnd;
+                    break;
                 }
 
-                if (pos == limit && finishing)
+                if (s.Position == limit && finishing)
                 {
-                    // The chunk's end: one more byte when the range is low, then a code of zero.
-                    if (range < TopValue)
+                    // The chunk's end, where the range decoder ends.
+                    status = Finish(ref s, realEnd);
+                    if (status != LzmaStatus.Corrupt || (flags & LzmaFlags.EndMarkerAllowed) == 0)
                     {
-                        if (inp >= realEnd)
-                        {
-                            status = LzmaStatus.InputEnd;
-                            break;
-                        }
-
-                        range <<= 8;
-                        code = (code << 8) | *inp++;
-                    }
-
-                    if (code == 0 || TMode.Plain || (flags & LzmaFlags.EndMarkerAllowed) == 0)
-                    {
-                        status = code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
                         break;
                     }
 
@@ -405,255 +341,59 @@ internal sealed unsafe class LzmaSymbolDecoder
                     sizeEnded = true;
                     finishing = false;
                 }
-                else if (pos > roomEnd && roomEnd != null && !finishing)
+                else if (s.Position > roomEnd && roomEnd != null && !finishing)
                 {
                     status = LzmaStatus.Paused;
                     break;
                 }
 
-                // The output full before the chunk's end, liblzma decodes the next symbol before it
-                // finds no room for it, with every check on the way, and so does this: the symbol
-                // stops where it would write.
-                extra = pos == limit;
-
-                // SAFETY: the caller keeps the dictionary in the output before `position`, and distances are
-                // checked against it: reads stay from HistoryStart to `pos`.
-                uint offset = (uint)(nuint)pos + originLow;
-                uint posState = offset & posMask;
-                ushort* prob = probs + IsMatch + (state << 4) + posState;
-                if (DecodeBit(prob, ref range, ref code, ref inp) == 0)
+                // One symbol with every check. The output full before the chunk's end, liblzma decodes the
+                // next symbol before it finds no room for it, with every check on the way, and so does this:
+                // the symbol stops where it would write.
+                byte* pos = s.Position;
+                uint offset = (uint)(origin + (long)(nint)pos);
+                uint posState = offset & _posMask;
+                bool literal = DecodeBit(probs + IsMatch + (s.State << 4) + posState, ref s) == 0;
+                uint symbol = 0;
+                nint length = 1;
+                if (literal)
                 {
-                    // A literal, in the coder of its position's low bits and the previous byte's high ones.
                     uint previous = pos == firstByte ? 0u : pos[-1];
-                    ushort* literal = probs + Literal + (3 * ((((offset << 8) + previous) & literalMask) << lc));
-                    uint symbol = 1;
-                    if (state < LiteralStates)
-                    {
-                        state = state <= 3 ? 0 : state - 3;
-                        symbol = DecodeTreeFrom(literal, 1, 0x100, ref range, ref code, ref inp);
-                    }
-                    else
-                    {
-                        state = state <= 9 ? state - 3 : state - 6;
-                        Bounds.Within(pos - rep0 - 1, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
-                        uint matchByte = pos[-(nint)rep0 - 1];
-                        symbol = DecodeMatched(literal, matchByte, ref range, ref code, ref inp);
-                    }
-
-                    if (inTail && inp > realEnd)
-                    {
-                        status = LzmaStatus.InputEnd;
-                        break;
-                    }
-
-                    if (extra)
-                    {
-                        status = sizeEnded ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
-                        break;
-                    }
-
-                    Bounds.Within(pos, 1, pos, limit);
-                    *pos++ = (byte)symbol;
-                    continue;
+                    symbol = DecodeLiteral(LiteralCoder(probs, offset, previous, _literalMask, _lc), pos, historyStart, ref s);
+                }
+                else if (DecodeBit(probs + IsRep + s.State, ref s) == 0)
+                {
+                    length = (nint)DecodeMatch(probs, posState, ref s);
+                }
+                else if (pos != firstByte)
+                {
+                    length = (nint)DecodeRepeat(probs, posState, ref s);
                 }
 
-                uint length;
-                if (DecodeBit(probs + IsRep + state, ref range, ref code, ref inp) == 0)
+                if (inTail && s.Input > realEnd)
                 {
-                    // A match: its length, then its distance.
-                    state = state < LiteralStates ? 7u : 10u;
-                    rep3 = rep2;
-                    rep2 = rep1;
-                    rep1 = rep0;
-                    length = DecodeLength(probs + MatchLen, posState, ref range, ref code, ref inp);
+                    status = LzmaStatus.InputEnd;
+                    break;
+                }
 
-                    ushort* slotProbs = probs + DistSlot + ((length < DistStates + MatchLenMin ? length - MatchLenMin : DistStates - 1) << 6);
-                    uint slot = DecodeTreeFlat(slotProbs, 6, ref range, ref code, ref inp);
-                    if (slot < DistModelStart)
-                    {
-                        rep0 = slot;
-                    }
-                    else
-                    {
-                        int limitBits = (int)(slot >> 1) - 1;
-                        rep0 = (2 | (slot & 1)) << limitBits;
-                        if (slot < DistModelEnd)
-                        {
-                            // A reverse tree of 1 to 5 bits, in the special distances' probabilities.
-                            ushort* special = probs + DistSpecial + ((nint)rep0 - (nint)slot - 1);
-                            uint symbol = 1;
-                            uint add = 1;
-                            do
-                            {
-                                uint bit = DecodeBit(special + symbol, ref range, ref code, ref inp);
-                                symbol = (symbol << 1) | bit;
-                                rep0 += bit == 0 ? 0 : add;
-                                add <<= 1;
-                            }
-                            while (--limitBits > 0);
-                        }
-                        else
-                        {
-                            // Direct bits, then four aligned ones in a reverse tree.
-                            int direct = limitBits - AlignBits;
-                            uint high = 0;
-                            do
-                            {
-                                if (range < TopValue)
-                                {
-                                    range <<= 8;
-                                    code = (code << 8) | *inp++;
-                                }
+                // Before the first byte, nothing to repeat either.
+                if (!literal && !IsDistanceValid(s.Rep0, origin + (long)(nint)pos, dictionarySize))
+                {
+                    status = EndMarker(ref s, endMarkerValid, realEnd);
+                    break;
+                }
 
-                                range >>= 1;
-                                code -= range;
-                                uint mask = 0u - (code >> 31);
-                                code += range & mask;
-                                high = (high << 1) + (mask + 1);
-                            }
-                            while (--direct > 0);
-
-                            rep0 += high << AlignBits;
-                            ushort* align = probs + Align;
-                            uint b0 = 1 + DecodeBitFlat(align + 1, ref range, ref code, ref inp);
-                            uint b1 = 1 + DecodeBitFlat(align + 2 + b0, ref range, ref code, ref inp);
-                            uint b2 = 1 + DecodeBitFlat(align + 4 + b0 + (b1 << 1), ref range, ref code, ref inp);
-                            uint b3 = 1 + DecodeBitFlat(align + 8 + b0 + (b1 << 1) + (b2 << 2), ref range, ref code, ref inp);
-                            rep0 += b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
-                        }
-                    }
-
-                    if (inTail && inp > realEnd)
-                    {
-                        status = LzmaStatus.InputEnd;
-                        break;
-                    }
-
-                    // dict_is_distance_valid: within what the dictionary holds. The end of payload
-                    // marker, a distance of 2^32 - 1, is refused here too unless it may end the data:
-                    // then the range decoder ends there, its code at zero.
-                    long since = originSince + (long)(nint)pos;
-                    nint full = since < dictionarySize ? (nint)since : dictionarySize;
-                    if (rep0 >= (nuint)full)
-                    {
-                        status = LzmaStatus.Corrupt;
-                        if (rep0 == uint.MaxValue && endMarkerValid)
-                        {
-                            if (range < TopValue)
-                            {
-                                if (inp >= realEnd)
-                                {
-                                    status = LzmaStatus.InputEnd;
-                                    break;
-                                }
-
-                                range <<= 8;
-                                code = (code << 8) | *inp++;
-                            }
-
-                            status = code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
-                        }
-
-                        break;
-                    }
+                nint count = Math.Min(length, (nint)(limit - pos));
+                if (literal && count > 0)
+                {
+                    *pos = (byte)symbol;
                 }
                 else
                 {
-                    // A repeated match: nothing to repeat before the first byte.
-                    if (pos == firstByte)
-                    {
-                        status = inTail && inp > realEnd ? LzmaStatus.InputEnd : LzmaStatus.Corrupt;
-                        break;
-                    }
-
-                    if (DecodeBit(probs + IsRep0 + state, ref range, ref code, ref inp) == 0)
-                    {
-                        if (DecodeBit(probs + IsRep0Long + (state << 4) + posState, ref range, ref code, ref inp) == 0)
-                        {
-                            // A short repeat: one byte at rep0.
-                            state = state < LiteralStates ? 9u : 11u;
-                            if (inTail && inp > realEnd)
-                            {
-                                status = LzmaStatus.InputEnd;
-                                break;
-                            }
-
-                            if (extra)
-                            {
-                                status = sizeEnded ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
-                                break;
-                            }
-
-                            Bounds.Within(pos - rep0 - 1, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
-                            Bounds.Within(pos, 1, pos, limit);
-                            *pos = pos[-(nint)rep0 - 1];
-                            pos++;
-                            continue;
-                        }
-                    }
-                    else
-                    {
-                        uint distance;
-                        if (DecodeBit(probs + IsRep1 + state, ref range, ref code, ref inp) == 0)
-                        {
-                            distance = rep1;
-                        }
-                        else
-                        {
-                            if (DecodeBit(probs + IsRep2 + state, ref range, ref code, ref inp) == 0)
-                            {
-                                distance = rep2;
-                            }
-                            else
-                            {
-                                distance = rep3;
-                                rep3 = rep2;
-                            }
-
-                            rep2 = rep1;
-                        }
-
-                        rep1 = rep0;
-                        rep0 = distance;
-                    }
-
-                    state = state < LiteralStates ? 8u : 11u;
-                    length = DecodeLength(probs + RepLen, posState, ref range, ref code, ref inp);
-                    if (inTail && inp > realEnd)
-                    {
-                        status = LzmaStatus.InputEnd;
-                        break;
-                    }
+                    CopyBytes(pos, pos - s.Rep0 - 1, count);
                 }
 
-                // dict_repeat: the match up to the limit. Past the chunk's end, the chunk is corrupt.
-                nint room = (nint)(limit - pos);
-                nint count = Math.Min((nint)length, room);
-                byte* from = pos - rep0 - 1;
-                Bounds.Within(from, 1, HistoryStart(position, sinceReset, dictionarySize), pos);
-                Bounds.Within(pos, count, pos, limit);
-                if (room - count >= 16)
-                {
-                    // A match is a few bytes: copied in wide steps, each read after the step before it is
-                    // written, up to 15 bytes past its end, which the output has room for below its limit
-                    // and which the next symbols write over.
-                    Bounds.Within(pos, count + 15, pos, limit);
-                    Bounds.Within(from, count + 15, HistoryStart(position, sinceReset, dictionarySize), limit);
-                    CopyMatch(pos, from, count, rep0);
-                }
-                else if (rep0 + 1 >= (nuint)count)
-                {
-                    Buffer.MemoryCopy(from, pos, count, count);
-                }
-                else
-                {
-                    for (nint i = 0; i < count; i++)
-                    {
-                        pos[i] = from[i];
-                    }
-                }
-
-                pos += count;
+                s.Position += count;
                 if (count < length)
                 {
                     status = finishing || sizeEnded ? LzmaStatus.Corrupt : LzmaStatus.OutputFull;
@@ -661,224 +401,173 @@ internal sealed unsafe class LzmaSymbolDecoder
                 }
             }
 
-            consumed = (nint)(inTail ? switchConsumed + ((inp < realEnd ? inp : realEnd) - tail) : inp - input);
+            consumed = (nint)(inTail ? switchConsumed + ((s.Input < realEnd ? s.Input : realEnd) - tail) : s.Input - input);
         }
 
-        _state = state;
-        _rep0 = rep0;
-        _rep1 = rep1;
-        _rep2 = rep2;
-        _rep3 = rep3;
-        _range = range;
-        _code = code;
-        position = pos;
+        _state = s.State;
+        _rep0 = s.Rep0;
+        _rep1 = s.Rep1;
+        _rep2 = s.Rep2;
+        _rep3 = s.Rep3;
+        _range = (uint)s.Range;
+        _code = (uint)s.Code;
+        position = s.Position;
         return status;
     }
 
     /// <summary>
-    /// The symbols of an LZMA2 chunk while the input holds the most a symbol reads
-    /// (<paramref name="fastEnd"/>) and the output the longest match and its copy's excess
-    /// (<paramref name="fastLimit"/>), past the first byte after a dictionary reset: none of
-    /// <see cref="Decode"/>'s other checks can fire, and this loop leaves them out, with the variables
-    /// they keep alive. False on a distance beyond the dictionary; the state is written back either way.
+    /// The range decoder's end, at a chunk's end or after the end of payload marker: one more byte when the
+    /// range is low, then a code of zero.
     /// </summary>
-    /// <remarks>
-    /// rep1 to rep3, which only matches and repeated matches touch, stay in <paramref name="fast"/>, in
-    /// memory, as liblzma's assembly keeps them: the registers go to the values every bit uses. With them
-    /// in locals, the loop spilled in its literals' bits and gained 0.5 to 2% where this one gains 2.5 to
-    /// 7% (x64, .NET 11).
-    /// </remarks>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool FastSymbols(
-        ushort* probs, ref FastState fast,
-        byte* fastEnd, byte* fastLimit, uint posMask, int lc, uint literalMask, uint originLow, long originSince, nint dictionarySize, byte* historyStart)
+    private static LzmaStatus Finish(ref SymbolState s, byte* inputEnd)
     {
-        uint state = fast.State;
-        uint rep0 = fast.Rep0;
-        uint range = fast.Range;
-        uint code = fast.Code;
-        byte* inp = fast.Inp;
-        byte* pos = fast.Pos;
-        bool valid = true;
-        do
+        if (s.Range < TopValue)
         {
-            uint offset = (uint)(nuint)pos + originLow;
-            uint posState = offset & posMask;
-            if (DecodeBit(probs + IsMatch + (state << 4) + posState, ref range, ref code, ref inp) == 0)
+            if (s.Input >= inputEnd)
             {
-                Bounds.Within(pos - 1, 1, historyStart, pos);
-                ushort* literal = probs + Literal + (3 * ((((offset << 8) + pos[-1]) & literalMask) << lc));
-                uint symbol = 1;
-                if (state < LiteralStates)
-                {
-                    state = state <= 3 ? 0 : state - 3;
-                    symbol = DecodeTreeFrom(literal, 1, 0x100, ref range, ref code, ref inp);
-                }
-                else
-                {
-                    state = state <= 9 ? state - 3 : state - 6;
-                    Bounds.Within(pos - rep0 - 1, 1, historyStart, pos);
-                    uint matchByte = pos[-(nint)rep0 - 1];
-                    symbol = DecodeMatched(literal, matchByte, ref range, ref code, ref inp);
-                }
-
-                Bounds.Within(pos, 1, pos, fastLimit);
-                *pos++ = (byte)symbol;
-                continue;
+                return LzmaStatus.InputEnd;
             }
 
-            uint length;
-            if (DecodeBit(probs + IsRep + state, ref range, ref code, ref inp) == 0)
-            {
-                state = state < LiteralStates ? 7u : 10u;
-                fast.Rep3 = fast.Rep2;
-                fast.Rep2 = fast.Rep1;
-                fast.Rep1 = rep0;
-                length = DecodeLength(probs + MatchLen, posState, ref range, ref code, ref inp);
-                ushort* slotProbs = probs + DistSlot + ((length < DistStates + MatchLenMin ? length - MatchLenMin : DistStates - 1) << 6);
-                uint slot = DecodeTreeFlat(slotProbs, 6, ref range, ref code, ref inp);
-                if (slot < DistModelStart)
-                {
-                    rep0 = slot;
-                }
-                else
-                {
-                    int limitBits = (int)(slot >> 1) - 1;
-                    rep0 = (2 | (slot & 1)) << limitBits;
-                    if (slot < DistModelEnd)
-                    {
-                        ushort* special = probs + DistSpecial + ((nint)rep0 - (nint)slot - 1);
-                        uint symbol = 1;
-                        uint add = 1;
-                        do
-                        {
-                            uint bit = DecodeBit(special + symbol, ref range, ref code, ref inp);
-                            symbol = (symbol << 1) | bit;
-                            rep0 += bit == 0 ? 0 : add;
-                            add <<= 1;
-                        }
-                        while (--limitBits > 0);
-                    }
-                    else
-                    {
-                        int direct = limitBits - AlignBits;
-                        uint high = 0;
-                        do
-                        {
-                            if (range < TopValue)
-                            {
-                                range <<= 8;
-                                code = (code << 8) | *inp++;
-                            }
-
-                            range >>= 1;
-                            code -= range;
-                            uint mask = 0u - (code >> 31);
-                            code += range & mask;
-                            high = (high << 1) + (mask + 1);
-                        }
-                        while (--direct > 0);
-
-                        rep0 += high << AlignBits;
-                        ushort* align = probs + Align;
-                        uint b0 = 1 + DecodeBitFlat(align + 1, ref range, ref code, ref inp);
-                        uint b1 = 1 + DecodeBitFlat(align + 2 + b0, ref range, ref code, ref inp);
-                        uint b2 = 1 + DecodeBitFlat(align + 4 + b0 + (b1 << 1), ref range, ref code, ref inp);
-                        uint b3 = 1 + DecodeBitFlat(align + 8 + b0 + (b1 << 1) + (b2 << 2), ref range, ref code, ref inp);
-                        rep0 += b0 | (b1 << 1) | (b2 << 2) | (b3 << 3);
-                    }
-                }
-
-                // dict_is_distance_valid; LZMA2 has no end of payload marker.
-                long since = originSince + (long)(nint)pos;
-                nint full = since < dictionarySize ? (nint)since : dictionarySize;
-                if (rep0 >= (nuint)full)
-                {
-                    valid = false;
-                    break;
-                }
-            }
-            else
-            {
-                if (DecodeBit(probs + IsRep0 + state, ref range, ref code, ref inp) == 0)
-                {
-                    if (DecodeBit(probs + IsRep0Long + (state << 4) + posState, ref range, ref code, ref inp) == 0)
-                    {
-                        state = state < LiteralStates ? 9u : 11u;
-                        Bounds.Within(pos - rep0 - 1, 1, historyStart, pos);
-                        Bounds.Within(pos, 1, pos, fastLimit);
-                        *pos = pos[-(nint)rep0 - 1];
-                        pos++;
-                        continue;
-                    }
-                }
-                else
-                {
-                    uint distance;
-                    if (DecodeBit(probs + IsRep1 + state, ref range, ref code, ref inp) == 0)
-                    {
-                        distance = fast.Rep1;
-                    }
-                    else
-                    {
-                        if (DecodeBit(probs + IsRep2 + state, ref range, ref code, ref inp) == 0)
-                        {
-                            distance = fast.Rep2;
-                        }
-                        else
-                        {
-                            distance = fast.Rep3;
-                            fast.Rep3 = fast.Rep2;
-                        }
-
-                        fast.Rep2 = fast.Rep1;
-                    }
-
-                    fast.Rep1 = rep0;
-                    rep0 = distance;
-                }
-
-                state = state < LiteralStates ? 8u : 11u;
-                length = DecodeLength(probs + RepLen, posState, ref range, ref code, ref inp);
-            }
-
-            // The whole match fits, its copy's excess too: wide steps.
-            byte* from = pos - rep0 - 1;
-            Bounds.Within(from, 1, historyStart, pos);
-            Bounds.Within(pos, (nint)length + 15, pos, fastLimit + LzmaSymbolEncoder.MatchLenMax + 16);
-            CopyMatch(pos, from, (nint)length, rep0);
-            pos += length;
+            s.Range <<= 8;
+            s.Code = (uint)(s.Code << 8) | *s.Input++;
         }
-        while (inp < fastEnd && pos < fastLimit);
 
-        fast.State = state;
-        fast.Rep0 = rep0;
-        fast.Range = range;
-        fast.Code = code;
-        fast.Inp = inp;
-        fast.Pos = pos;
-        return valid;
+        return s.Code == 0 ? LzmaStatus.Done : LzmaStatus.Corrupt;
     }
 
-    /// <summary>The decoder's state, into <see cref="FastSymbols"/> and back.</summary>
-    private struct FastState
+    /// <summary>
+    /// A distance past the dictionary: corrupt, the end of payload marker, a distance of 2^32 - 1, too
+    /// unless it may end the data, where the range decoder ends as well.
+    /// </summary>
+    private static LzmaStatus EndMarker(ref SymbolState s, bool valid, byte* inputEnd) =>
+        valid && s.Rep0 == uint.MaxValue ? Finish(ref s, inputEnd) : LzmaStatus.Corrupt;
+
+    /// <summary>Why <see cref="DecodeSymbols"/> stopped.</summary>
+    private enum SymbolStop
+    {
+        /// <summary>The end of the input or of the output is near.</summary>
+        End,
+
+        /// <summary>A match's distance is beyond the dictionary.</summary>
+        Distance,
+
+        /// <summary>A match is longer than the output's room, which it has filled.</summary>
+        Length,
+    }
+
+    /// <summary>The decoder between two symbols, or two parts of one.</summary>
+    private struct SymbolState
     {
         public uint State;
         public uint Rep0;
         public uint Rep1;
         public uint Rep2;
         public uint Rep3;
-        public uint Range;
-        public uint Code;
-        public byte* Inp;
-        public byte* Pos;
+
+        /// <summary>The range decoder: 32-bit values, in 64 bits for a difference's sign to be its borrow.</summary>
+        public ulong Range;
+        public ulong Code;
+        public byte* Input;
+        public byte* Position;
+
+        /// <summary>Where the last symbol of <see cref="DecodeSymbols"/> starts.</summary>
+        public byte* SymbolStart;
     }
 
     /// <summary>
+    /// The symbols until the input reaches <paramref name="fastEnd"/> or the output <paramref name="fastLimit"/>,
+    /// none of them the first after a dictionary reset: what is left to check is a match's distance and,
+    /// against <paramref name="limit"/>, its length.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A symbol's bits decode in methods of their own, one for each run of bits without a loop: a literal, a
+    /// literal after a match, a length and its slot, a distance. Each bit waits for the one before it, and
+    /// the wait is the decoder's time: 6 cycles where the range and the code are picked with conditional
+    /// moves, 8 where a mask picks them. The JIT makes conditional moves of <c>condition ? a : b</c> in code
+    /// that no loop goes through again, and in no other; and a method of a few hundred instructions keeps
+    /// its values in registers, where one for the whole symbol spilled hundreds of them (x64, .NET 11).
+    /// </para>
+    /// <para>
+    /// These methods are compiled once, at their first call, and without a profile
+    /// (<see cref="MethodImplOptions.AggressiveOptimization"/>). With one, the JIT moves the range's
+    /// normalization, taken once in ten bits, out of their line: a literal cost 15% more.
+    /// </para>
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private SymbolStop DecodeSymbols(
+        ushort* probs, ref SymbolState s, byte* fastEnd, byte* fastLimit, byte* limit, long origin, nint dictionarySize, byte* historyStart)
+    {
+        uint posMask = _posMask;
+        uint literalMask = _literalMask;
+        int lc = _lc;
+        do
+        {
+            byte* pos = s.Position;
+            s.SymbolStart = pos;
+            uint offset = (uint)(origin + (long)(nint)pos);
+            uint posState = offset & posMask;
+            if (DecodeBit(probs + IsMatch + (s.State << 4) + posState, ref s) == 0)
+            {
+                Bounds.Within(pos - 1, 1, historyStart, pos);
+                Bounds.Within(pos, 1, pos, limit);
+                *pos = (byte)DecodeLiteral(LiteralCoder(probs, offset, pos[-1], literalMask, lc), pos, historyStart, ref s);
+                s.Position = pos + 1;
+                continue;
+            }
+
+            nint length;
+            if (DecodeBit(probs + IsRep + s.State, ref s) == 0)
+            {
+                length = (nint)DecodeMatch(probs, posState, ref s);
+                if (!IsDistanceValid(s.Rep0, origin + (long)(nint)pos, dictionarySize))
+                {
+                    return SymbolStop.Distance;
+                }
+            }
+            else
+            {
+                length = (nint)DecodeRepeat(probs, posState, ref s);
+            }
+
+            uint distance = s.Rep0;
+            byte* from = pos - distance - 1;
+            Bounds.Within(from, 1, historyStart, pos);
+            if (limit - pos < length + CopyExcess)
+            {
+                nint count = Math.Min(length, (nint)(limit - pos));
+                CopyBytes(pos, from, count);
+                s.Position = pos + count;
+                if (count < length)
+                {
+                    return SymbolStop.Length;
+                }
+
+                continue;
+            }
+
+            s.Position = pos + length;
+            CopyMatch(pos, from, length, distance);
+        }
+        while (s.Input < fastEnd && s.Position < fastLimit);
+
+        return SymbolStop.End;
+    }
+
+    /// <summary>dict_is_distance_valid: within what the dictionary holds.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsDistanceValid(uint rep0, long sinceReset, nint dictionarySize) =>
+        rep0 < (nuint)(sinceReset < dictionarySize ? (nint)sinceReset : dictionarySize);
+
+    /// <summary>What <see cref="CopyMatch"/> may write past a match, at most.</summary>
+    private const int CopyExcess = 31;
+
+    /// <summary>
     /// A match of <paramref name="count"/> bytes from <paramref name="from"/>, <paramref name="distance"/> + 1
-    /// bytes back: 16 bytes a step from a distance of 16, 8 from 8, one byte repeated at the distance of 1,
-    /// a byte at a time below. Each step reads what the steps before it wrote, as the format means; the
-    /// steps write up to 15 bytes past the match, which the caller has room for.
+    /// bytes back: 16 bytes a step from a distance of 16, the first two whatever the length, 8 from 8, one
+    /// byte repeated at the distance of 1, a byte at a time below. Each step reads what the steps before it
+    /// wrote, as the format means; the steps write up to <see cref="CopyExcess"/> bytes past the match,
+    /// which the caller has room for.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void CopyMatch(byte* pos, byte* from, nint count, uint distance)
@@ -886,13 +575,12 @@ internal sealed unsafe class LzmaSymbolDecoder
         byte* end = pos + count;
         if (distance >= 15)
         {
-            do
+            Vector128.Store(Vector128.Load(from), pos);
+            Vector128.Store(Vector128.Load(from + 16), pos + 16);
+            for (nint i = 32; i < count; i += 16)
             {
-                Vector128.Store(Vector128.Load(from), pos);
-                pos += 16;
-                from += 16;
+                Vector128.Store(Vector128.Load(from + i), pos + i);
             }
-            while (pos < end);
         }
         else if (distance >= 7)
         {
@@ -918,22 +606,130 @@ internal sealed unsafe class LzmaSymbolDecoder
         }
     }
 
-    /// <summary>The first byte a distance may reach, for the assertions: the dictionary before the chunk.</summary>
-    private static byte* HistoryStart(byte* position, long sinceReset, nint dictionarySize) =>
-        position - (nint)Math.Min(sinceReset, (long)dictionarySize);
-
-    /// <summary>One bit in its probability: <c>rc_if_0</c>, <c>rc_update_0</c>, <c>rc_update_1</c>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint DecodeBit(ushort* prob, ref uint range, ref uint code, ref byte* inp)
+    /// <summary>A match's bytes and no more, near the output's end.</summary>
+    private static void CopyBytes(byte* pos, byte* from, nint count)
     {
-        if (range < TopValue)
+        for (nint i = 0; i < count; i++)
         {
-            range <<= 8;
-            code = (code << 8) | *inp++;
+            pos[i] = from[i];
+        }
+    }
+
+    /// <summary>The coder of a literal: by its position's low bits and the previous byte's high ones.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ushort* LiteralCoder(ushort* probs, uint offset, uint previous, uint literalMask, int lc) =>
+        probs + Literal + (3 * ((((offset << 8) + previous) & literalMask) << lc));
+
+    /// <summary>A literal, and the state after it: its byte in the low 8 bits.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint DecodeLiteral(ushort* coder, byte* pos, byte* historyStart, ref SymbolState s)
+    {
+        uint state = s.State;
+        if (state < LiteralStates)
+        {
+            s.State = state <= 3 ? 0 : state - 3;
+            return DecodeByte(coder, ref s);
         }
 
+        s.State = state <= 9 ? state - 3 : state - 6;
+        Bounds.Within(pos - s.Rep0 - 1, 1, historyStart, pos);
+        return DecodeMatchedByte(coder, pos[-(nint)s.Rep0 - 1], ref s);
+    }
+
+    /// <summary>A match, past its first two bits: its length, its distance into rep0, the state after it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint DecodeMatch(ushort* probs, uint posState, ref SymbolState s)
+    {
+        s.State = s.State < LiteralStates ? 7u : 10u;
+        s.Rep3 = s.Rep2;
+        s.Rep2 = s.Rep1;
+        s.Rep1 = s.Rep0;
+        uint lengthAndSlot = DecodeLengthAndSlot(probs, posState, ref s);
+        uint slot = lengthAndSlot & 63;
+        uint distance = slot;
+        if (slot >= DistModelStart)
+        {
+            int bits = (int)(slot >> 1) - 1;
+            distance = (2 | (slot & 1)) << bits;
+            distance += slot < DistModelEnd
+                ? DecodeNear(probs + DistSpecial + ((nint)distance - (nint)slot - 1), bits, ref s)
+                : DecodeFar(probs + Align, bits - AlignBits, ref s);
+        }
+
+        s.Rep0 = distance;
+        return lengthAndSlot >> 8;
+    }
+
+    /// <summary>
+    /// A repeated match, past its first two bits: its length, 1 for a short repeat, its distance into rep0,
+    /// the state after it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint DecodeRepeat(ushort* probs, uint posState, ref SymbolState s)
+    {
+        uint state = s.State;
+        if (DecodeBit(probs + IsRep0 + state, ref s) == 0)
+        {
+            if (DecodeBit(probs + IsRep0Long + (state << 4) + posState, ref s) == 0)
+            {
+                s.State = state < LiteralStates ? 9u : 11u;
+                return 1;
+            }
+        }
+        else
+        {
+            uint distance;
+            if (DecodeBit(probs + IsRep1 + state, ref s) == 0)
+            {
+                distance = s.Rep1;
+            }
+            else
+            {
+                if (DecodeBit(probs + IsRep2 + state, ref s) == 0)
+                {
+                    distance = s.Rep2;
+                }
+                else
+                {
+                    distance = s.Rep3;
+                    s.Rep3 = s.Rep2;
+                }
+
+                s.Rep2 = s.Rep1;
+            }
+
+            s.Rep1 = s.Rep0;
+            s.Rep0 = distance;
+        }
+
+        s.State = state < LiteralStates ? 8u : 11u;
+        return DecodeRepeatLength(probs + RepLen, posState, ref s);
+    }
+
+    /// <summary>
+    /// One bit in its probability, with a branch on it: <c>rc_if_0</c>, <c>rc_update_0</c>,
+    /// <c>rc_update_1</c>. For the bits that say what a symbol is, which the decoder branches on.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint DecodeBit(ushort* prob, ref SymbolState s)
+    {
+        ulong range = s.Range;
+        ulong code = s.Code;
+        byte* inp = s.Input;
+        uint bit = DecodeBit(prob, ref range, ref code, ref inp);
+        s.Range = range;
+        s.Code = code;
+        s.Input = inp;
+        return bit;
+    }
+
+    /// <inheritdoc cref="DecodeBit(ushort*, ref SymbolState)"/>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint DecodeBit(ushort* prob, ref ulong range, ref ulong code, ref byte* inp)
+    {
+        Normalize(ref range, ref code, ref inp);
         uint p = *prob;
-        uint bound = (range >> BitModelTotalBits) * p;
+        ulong bound = (range >> BitModelTotalBits) * p;
         if (code < bound)
         {
             range = bound;
@@ -947,149 +743,329 @@ internal sealed unsafe class LzmaSymbolDecoder
         return 1;
     }
 
-
-    /// <summary>
-    /// One bit, as <see cref="DecodeBit"/>, without a branch on its value: for the bits that come out either
-    /// way about as often, where a mispredicted branch costs more than both sides. Returns the bit less one,
-    /// 0 for a one and all ones for a zero: the borrow of the 64-bit difference between the code and the
-    /// bound, which the JIT has no branch to make of.
-    /// </summary>
+    /// <summary>One more byte of the input into the code, when the range is low.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint DecodeBitFlat(ushort* prob, ref uint range, ref uint code, ref byte* inp)
+    private static void Normalize(ref ulong range, ref ulong code, ref byte* inp)
     {
         if (range < TopValue)
         {
             range <<= 8;
-            code = (code << 8) | *inp++;
+            code = (uint)(code << 8) | *inp++;
         }
-
-        uint p = *prob;
-        uint bound = (range >> BitModelTotalBits) * p;
-        ulong difference = (ulong)code - bound;
-        uint zero = (uint)(difference >> 32);
-        uint low = bound & zero;
-        range = low | ((range - bound) & ~zero);
-        code = (uint)difference + low;
-        *prob = (ushort)(p - (uint)((int)(p + (zero & ZeroStep)) >> MoveBits));
-        return zero;
-    }
-
-    /// <summary>A tree of <paramref name="bits"/> bits, most significant first: the symbol, less 2^bits.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint DecodeTree(ushort* probs, int bits, ref uint range, ref uint code, ref byte* inp)
-    {
-        uint symbol = 1;
-        uint end = 1u << bits;
-        do
-        {
-            symbol = (symbol << 1) | DecodeBit(probs + symbol, ref range, ref code, ref inp);
-        }
-        while (symbol < end);
-
-        return symbol - end;
-    }
-
-    /// <summary><see cref="DecodeTree"/> without a branch on the bits.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint DecodeTreeFlat(ushort* probs, int bits, ref uint range, ref uint code, ref byte* inp) =>
-        DecodeTreeFrom(probs, 1, 1u << bits, ref range, ref code, ref inp) - (1u << bits);
-
-    /// <summary>
-    /// A literal after a match, its tree picked at each bit by the bit of the byte at rep0, as long as they
-    /// agree; the bits after the first that differs are a plain literal's. A node's children are read before
-    /// the bit is known, as in <see cref="DecodeTreeFrom"/>.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint DecodeMatched(ushort* probs, uint matchByte, ref uint range, ref uint code, ref byte* inp)
-    {
-        // While the literal agrees with the byte at rep0, the tree is that byte's: its bit is at 0x100.
-        uint symbol = 1;
-        matchByte <<= 1;
-        uint at = 0x101 + (matchByte & 0x100);
-        uint p = probs[at];
-        do
-        {
-            if (range < TopValue)
-            {
-                range <<= 8;
-                code = (code << 8) | *inp++;
-            }
-
-            uint matchBit = matchByte & 0x100;
-            matchByte <<= 1;
-            uint next = (2 * symbol) + 0x100 + (matchByte & 0x100);
-            Bounds.Index((nint)at, LiteralCoderSize);
-            Bounds.Range((nint)next, 2, LiteralCoderSize + LiteralReadAhead);
-            uint children = Unsafe.ReadUnaligned<uint>(probs + next);
-            uint bound = (range >> BitModelTotalBits) * p;
-            ulong difference = (ulong)code - bound;
-            uint zero = (uint)(difference >> 32);
-            uint low = bound & zero;
-            range = low | ((range - bound) & ~zero);
-            code = (uint)difference + low;
-            probs[at] = (ushort)(p - (uint)((int)(p + (zero & ZeroStep)) >> MoveBits));
-            symbol = (symbol << 1) + 1 + zero;
-            if (((matchBit ^ zero) & 0x100) == 0)
-            {
-                // The bit differs: a plain literal's from here on.
-                return symbol < 0x100 ? DecodeTreeFrom(probs, symbol, 0x100, ref range, ref code, ref inp) : symbol;
-            }
-
-            at = next + 1 + zero;
-            p = (children << (int)(zero & 16)) >> 16;
-        }
-        while (symbol < 0x100);
-
-        return symbol;
     }
 
     /// <summary>
-    /// A tree's bits from the node <paramref name="symbol"/> down to <paramref name="end"/>, without a branch
-    /// on them. A node's two children lie side by side: both are read before the bit that picks one is known,
-    /// so that no load waits on it.
+    /// One bit of a tree, <paramref name="node"/> going from a node to the child the bit names and
+    /// <paramref name="p"/> to its probability, without a branch on the bit: each comes out about as often,
+    /// where a mispredicted branch costs more than both sides.
+    /// </summary>
+    /// <remarks>
+    /// The order is the JIT's: one comparison serves the three choices when nothing between them changes the
+    /// processor's flags, and the statements between them keep it from making a branch of the three
+    /// together. A node's two children lie side by side: both are read before the bit that picks one is
+    /// known, so that no load waits for it.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DecodeNode(ushort* tree, ref nuint node, ref ulong p, ref ulong range, ref ulong code, ref byte* inp)
+    {
+        Normalize(ref range, ref code, ref inp);
+        ulong bound = (range >> BitModelTotalBits) * p;
+        ulong rest = code - bound;
+        long zero = (long)rest >> 63;
+        tree[node] = Updated(p, zero);
+        range -= bound;
+        node += node;
+        range = code < bound ? bound : range;
+        ulong p0 = tree[node];
+        ulong p1 = tree[node + 1];
+        p = code < bound ? p0 : p1;
+        node = node + (nuint)zero + 1;
+        code = code < bound ? code : rest;
+    }
+
+    /// <summary>The last bit of a tree, as <see cref="DecodeNode"/>: its node has no children to read.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DecodeLastNode(ushort* prob, ref nuint node, ulong p, ref ulong range, ref ulong code, ref byte* inp)
+    {
+        Normalize(ref range, ref code, ref inp);
+        ulong bound = (range >> BitModelTotalBits) * p;
+        ulong rest = code - bound;
+        long zero = (long)rest >> 63;
+        *prob = Updated(p, zero);
+        range -= bound;
+        node += node;
+        range = code < bound ? bound : range;
+        node = node + (nuint)zero + 1;
+        code = code < bound ? code : rest;
+    }
+
+    /// <summary>
+    /// A probability after its bit, all ones in <paramref name="zero"/> for a zero and none for a one:
+    /// <c>p - (p >> 5)</c> after a one becomes <c>p + ((2048 - p) >> 5)</c>, both by one shift.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint DecodeTreeFrom(ushort* probs, uint symbol, uint end, ref uint range, ref uint code, ref byte* inp)
+    private static ushort Updated(ulong p, long zero) => (ushort)(p - (ulong)((long)(p + (ulong)(zero & ZeroStep)) >> MoveBits));
+
+    /// <summary>
+    /// One bit of a literal after a match, as <see cref="DecodeNode"/>. The coder holds three trees: a plain
+    /// literal's, then, as long as the literal agrees with the byte at rep0, those for a zero and for a one
+    /// there. <paramref name="node"/> holds both the tree, from its bit 8, and the node, and
+    /// <paramref name="match"/> the byte at rep0, the bit to come at 0x100.
+    /// </summary>
+    /// <remarks>
+    /// The two nodes that may come next lie in different trees, but both are known before the bit: read
+    /// ahead too, where liblzma's assembly waits for the bit to name one, then for its load.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void DecodeMatchedNode(ushort* coder, ref nuint node, ref nuint match, ref ulong p, ref ulong range, ref ulong code, ref byte* inp)
     {
-        uint p = probs[symbol];
-        do
-        {
-            if (range < TopValue)
-            {
-                range <<= 8;
-                code = (code << 8) | *inp++;
-            }
+        Normalize(ref range, ref code, ref inp);
+        ulong bound = (range >> BitModelTotalBits) * p;
+        ulong rest = code - bound;
+        long zero = (long)rest >> 63;
+        ushort updated = Updated(p, zero);
 
-            uint children = Unsafe.ReadUnaligned<uint>(probs + (2 * (nuint)symbol));
-            uint bound = (range >> BitModelTotalBits) * p;
-            ulong difference = (ulong)code - bound;
-            uint zero = (uint)(difference >> 32);
-            uint low = bound & zero;
-            range = low | ((range - bound) & ~zero);
-            code = (uint)difference + low;
-            probs[symbol] = (ushort)(p - (uint)((int)(p + (zero & ZeroStep)) >> MoveBits));
-            symbol = (symbol << 1) + 1 + zero;
-            p = (children << (int)(zero & 16)) >> 16;
-        }
-        while (symbol < end);
+        // 0x100 where the bit would agree with the byte at rep0, for a zero and for a one.
+        nuint agrees0 = node & 0x100;
+        nuint agrees1 = (node >> 1) & 0x100;
+        nuint child = 2 * (nuint)(byte)node;
+        match += match;
+        nuint node0 = child + agrees0 + (match & agrees0);
+        nuint node1 = child + 1 + agrees1 + (match & agrees1);
+        Bounds.Index((nint)node, LiteralCoderSize);
+        Bounds.Index((nint)node0, LiteralCoderSize);
+        Bounds.Index((nint)node1, LiteralCoderSize);
+        range -= bound;
+        range = code < bound ? bound : range;
+        ulong p0 = coder[node0];
+        ulong p1 = coder[node1];
+        p = code < bound ? p0 : p1;
+        coder[node] = updated;
+        code = code < bound ? code : rest;
+        node = node1 + ((node0 - node1) & (nuint)zero);
+    }
 
-        return symbol;
+    /// <summary>A tree of 8 bits, most significant first: the byte in the result's low 8 bits.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static uint DecodeByte(ushort* tree, ref SymbolState s)
+    {
+        ulong range = s.Range;
+        ulong code = s.Code;
+        byte* inp = s.Input;
+        nuint node = 1;
+        ulong p = tree[1];
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeLastNode(tree + node, ref node, p, ref range, ref code, ref inp);
+        s.Range = range;
+        s.Code = code;
+        s.Input = inp;
+        return (uint)node;
+    }
+
+    /// <summary>A literal after a match, <paramref name="matchByte"/> the byte at rep0: the byte in the result's low 8 bits.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static uint DecodeMatchedByte(ushort* coder, uint matchByte, ref SymbolState s)
+    {
+        ulong range = s.Range;
+        ulong code = s.Code;
+        byte* inp = s.Input;
+        nuint match = (nuint)matchByte << 1;
+        nuint node = 0x101 + (match & 0x100);
+        ulong p = coder[node];
+        DecodeMatchedNode(coder, ref node, ref match, ref p, ref range, ref code, ref inp);
+        DecodeMatchedNode(coder, ref node, ref match, ref p, ref range, ref code, ref inp);
+        DecodeMatchedNode(coder, ref node, ref match, ref p, ref range, ref code, ref inp);
+        DecodeMatchedNode(coder, ref node, ref match, ref p, ref range, ref code, ref inp);
+        DecodeMatchedNode(coder, ref node, ref match, ref p, ref range, ref code, ref inp);
+        DecodeMatchedNode(coder, ref node, ref match, ref p, ref range, ref code, ref inp);
+        DecodeMatchedNode(coder, ref node, ref match, ref p, ref range, ref code, ref inp);
+        nuint symbol = (byte)node;
+        DecodeLastNode(coder + node, ref symbol, p, ref range, ref code, ref inp);
+        s.Range = range;
+        s.Code = code;
+        s.Input = inp;
+        return (uint)symbol;
     }
 
     /// <summary>A match's length, 2 to 273, from a length coder: <c>len_decode_fast</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint DecodeLength(ushort* coder, uint posState, ref uint range, ref uint code, ref byte* inp)
+    private static uint DecodeLength(ushort* coder, uint posState, ref SymbolState s, ref ulong range, ref ulong code, ref byte* inp)
     {
-        if (DecodeBit(coder + LenChoice, ref range, ref code, ref inp) == 0)
+        ushort* tree = coder + LenLow + (posState << 3);
+        uint first = MatchLenMin;
+        if (DecodeBit(coder + LenChoice, ref range, ref code, ref inp) != 0)
         {
-            return MatchLenMin + DecodeTree(coder + LenLow + (posState << 3), 3, ref range, ref code, ref inp);
+            tree += LenMid - LenLow;
+            first = MatchLenMin + 8;
+            if (DecodeBit(coder + LenChoice2, ref range, ref code, ref inp) != 0)
+            {
+                s.Range = range;
+                s.Code = code;
+                s.Input = inp;
+                uint high = (byte)DecodeByte(coder + LenHigh, ref s);
+                range = s.Range;
+                code = s.Code;
+                inp = s.Input;
+                return MatchLenMin + 16 + high;
+            }
         }
 
-        if (DecodeBit(coder + LenChoice2, ref range, ref code, ref inp) == 0)
+        nuint node = 1;
+        ulong p = tree[1];
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeLastNode(tree + node, ref node, p, ref range, ref code, ref inp);
+        return first + (uint)node - 8;
+    }
+
+    /// <summary>A repeated match's length.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static uint DecodeRepeatLength(ushort* coder, uint posState, ref SymbolState s)
+    {
+        ulong range = s.Range;
+        ulong code = s.Code;
+        byte* inp = s.Input;
+        uint length = DecodeLength(coder, posState, ref s, ref range, ref code, ref inp);
+        s.Range = range;
+        s.Code = code;
+        s.Input = inp;
+        return length;
+    }
+
+    /// <summary>A match's length, times 256, and its distance's slot, a tree of 6 bits that the length picks.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static uint DecodeLengthAndSlot(ushort* probs, uint posState, ref SymbolState s)
+    {
+        ulong range = s.Range;
+        ulong code = s.Code;
+        byte* inp = s.Input;
+        uint length = DecodeLength(probs + MatchLen, posState, ref s, ref range, ref code, ref inp);
+        ushort* tree = probs + DistSlot + (Math.Min(length - MatchLenMin, DistStates - 1) << 6);
+        nuint node = 1;
+        ulong p = tree[1];
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        DecodeLastNode(tree + node, ref node, p, ref range, ref code, ref inp);
+        s.Range = range;
+        s.Code = code;
+        s.Input = inp;
+        return (length << 8) + (uint)node - 64;
+    }
+
+    /// <summary>
+    /// The low bits of a distance from 4 to 127, all of them past its slot: a tree of 1 to 5 bits, least
+    /// significant first.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static uint DecodeNear(ushort* tree, int bits, ref SymbolState s)
+    {
+        ulong range = s.Range;
+        ulong code = s.Code;
+        byte* inp = s.Input;
+        nuint node = 1;
+        ulong p = tree[1];
+
+        // A last bit reads the children it has not: the probabilities that follow the tree's, discarded.
+        DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+        if (bits > 1)
         {
-            return MatchLenMin + 8 + DecodeTree(coder + LenMid + (posState << 3), 3, ref range, ref code, ref inp);
+            DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+            if (bits > 2)
+            {
+                DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+                if (bits > 3)
+                {
+                    DecodeNode(tree, ref node, ref p, ref range, ref code, ref inp);
+                    if (bits > 4)
+                    {
+                        DecodeLastNode(tree + node, ref node, p, ref range, ref code, ref inp);
+                    }
+                }
+            }
         }
 
-        return MatchLenMin + 16 + DecodeTree(coder + LenHigh, 8, ref range, ref code, ref inp);
+        s.Range = range;
+        s.Code = code;
+        s.Input = inp;
+        return ReversedBits[(int)((uint)node << (5 - bits)) & 31];
+    }
+
+    /// <summary>The 5 bits of an index, the first of them last.</summary>
+    private static ReadOnlySpan<byte> ReversedBits =>
+        [0, 16, 8, 24, 4, 20, 12, 28, 2, 18, 10, 26, 6, 22, 14, 30, 1, 17, 9, 25, 5, 21, 13, 29, 3, 19, 11, 27, 7, 23, 15, 31];
+
+    /// <summary>
+    /// The low bits of a distance from 128, past its slot: <paramref name="direct"/> bits, 2 to 26, without
+    /// probabilities, then 4 of a tree, least significant first.
+    /// </summary>
+    /// <remarks>
+    /// A bit without a probability halves the range, rounded down, and compares the code with it. Once the
+    /// range is normalized its low 8 bits are zero, and stay so from one normalization to the next: nothing
+    /// is rounded any more, and the bits that remain are the quotient of the code, the input's next bytes
+    /// after it, by what the range becomes. One division reads them, in place of a loop of up to 26 turns
+    /// whose end and whose normalizations no branch predictor sees coming.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static uint DecodeFar(ushort* align, int direct, ref SymbolState s)
+    {
+        ulong range = s.Range;
+        ulong code = s.Code;
+        byte* inp = s.Input;
+        ulong high = 0;
+        while (true)
+        {
+            if (range < TopValue)
+            {
+                Normalize(ref range, ref code, ref inp);
+
+                // The code is below the range but in a corrupt chunk, whose bits then take the loop's way.
+                if (code < range)
+                {
+                    // The range is normalized again before each bit that finds it low: `bytes` times. The four
+                    // bytes read lie within what a symbol may read, InputRequired: at most 15 are read before
+                    // them, for 18 bits of at most 6.05 bits of input each and 8 halvings.
+                    int bytes = (direct + BitOperations.LeadingZeroCount((uint)range) - 1) >> 3;
+                    ulong next = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(inp));
+                    ulong value = (code << (8 * bytes)) | (next >> (32 - (8 * bytes)));
+                    ulong unit = (range << (8 * bytes)) >> direct;
+                    ulong quotient = value / unit;
+                    high = (high << direct) + quotient;
+                    code = value - (quotient * unit);
+                    range = unit;
+                    inp += bytes;
+                    break;
+                }
+            }
+
+            range >>= 1;
+            ulong rest = code - range;
+            long zero = (long)rest >> 63;
+            code = rest + (range & (ulong)zero);
+            high = (high << 1) + (ulong)(zero + 1);
+            if (--direct == 0)
+            {
+                break;
+            }
+        }
+
+        nuint node = 1;
+        ulong p = align[1];
+        DecodeNode(align, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(align, ref node, ref p, ref range, ref code, ref inp);
+        DecodeNode(align, ref node, ref p, ref range, ref code, ref inp);
+        DecodeLastNode(align + node, ref node, p, ref range, ref code, ref inp);
+        s.Range = range;
+        s.Code = code;
+        s.Input = inp;
+        return ((uint)high << AlignBits) + ReversedBits[(int)((uint)node << 1) & 31];
     }
 }

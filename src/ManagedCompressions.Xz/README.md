@@ -230,8 +230,9 @@ at 0.90 to 0.93× on silesia.tar.
 
 A compressor keeps its tables from one input to the next, where `lzma_stream_buffer_encode` makes and
 clears them at every call: on records of 800 bytes, compression runs 1.7× to 22× as fast. The decoder
-decodes a literal's bits without branches, and the CRC-64 folds 64 bytes a step by carry-less
-multiplications (PCLMULQDQ, PMULL).
+decodes the bits of a literal, a length or a distance without branches, one after the other rather than in
+a loop, the next symbol's kind being the only guess the processor makes, and the CRC-64 folds 64 bytes a
+step by carry-less multiplications (PCLMULQDQ, PMULL).
 
 ## What it reads
 
