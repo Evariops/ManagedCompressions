@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
@@ -153,6 +154,28 @@ internal sealed unsafe class Lz4FastEncoder
     }
 
     /// <summary>
+    /// A block under 64 KiB plus 11 bytes on lz4's 16-bit table of 8192 entries, <paramref name="table"/>:
+    /// cleared by the caller and numbered from zero, or, with <paramref name="tagged"/>, numbered on from
+    /// <paramref name="startIndex"/>, past every entry it holds, the last position within 16 bits. The
+    /// caller keeps <paramref name="table"/> and <paramref name="cold"/> pinned and alive.
+    /// </summary>
+    internal static int CompressSmall(Cold* cold, uint* table, uint startIndex, bool tagged, byte* source, int length, byte* destination, int capacity, int acceleration)
+    {
+        Debug.Assert(length > 0 && length < Limit64K, "a block for the 16-bit table");
+        Debug.Assert(tagged ? startIndex + (uint)length <= ushort.MaxValue : startIndex == 0, "positions of 16 bits");
+        if (tagged)
+        {
+            return capacity < CompressBound(length)
+                ? Compress<Tagged16, Limited>(cold, table, startIndex, source, source, length, destination, capacity, acceleration)
+                : Compress<Tagged16, Unlimited>(cold, table, startIndex, source, source, length, destination, capacity, acceleration);
+        }
+
+        return capacity < CompressBound(length)
+            ? Compress<Small16, Limited>(cold, table, 0, source, source, length, destination, capacity, acceleration)
+            : Compress<Small16, Unlimited>(cold, table, 0, source, source, length, destination, capacity, acceleration);
+    }
+
+    /// <summary>
     /// A linked block on lz4's 32-bit table of 4096 entries, <paramref name="table"/>, with
     /// <paramref name="prefix"/> bytes of history right before <paramref name="source"/>, numbered on
     /// from <paramref name="startIndex"/>: lz4's prefix mode, when every entry within 64 KiB lies in the
@@ -195,8 +218,8 @@ internal sealed unsafe class Lz4FastEncoder
 
     /// <summary>
     /// <c>LZ4_compress_generic_validated</c>, for a single block without a dictionary. The bytes read
-    /// at a position serve both its hash and the compare with its candidate, as clang compiles lz4's
-    /// loop: one load a position.
+    /// at a position serve both its hash, computed while the position before it is compared, as lz4 does,
+    /// and the compare with its candidate: one load a position.
     /// </summary>
     private static int Compress<TTable, TLimit>(Cold* cold, uint* table, uint startIndex, byte* low, byte* source, int inputSize, byte* dest, int capacity, int acceleration)
         where TTable : struct, ITable
@@ -213,6 +236,7 @@ internal sealed unsafe class Lz4FastEncoder
         byte* @base = source - startIndex;
         byte* mflimitPlusOne = source + inputSize - MatchFindLimit + 1;
         ulong seq;
+        nuint h;
 
         if (inputSize < MinLength)
         {
@@ -222,6 +246,7 @@ internal sealed unsafe class Lz4FastEncoder
         TTable.Put(table, TTable.Hash(Read64(ip)), startIndex);
         ip++;
         seq = Read64(ip);
+        h = TTable.Hash(seq);
 
         while (true)
         {
@@ -231,20 +256,21 @@ internal sealed unsafe class Lz4FastEncoder
             // table is read for a position before it is written with it, and written before the
             // next position is read, as lz4 does.
             {
-                nuint step = 1;
+                byte* next = ip + 1;
                 nuint searchMatchNb = (nuint)cold->Acceleration << SkipTrigger;
                 while (true)
                 {
                     // lz4 leaves without testing a position whose next would pass the limit.
-                    if (ip + step > mflimitPlusOne)
+                    if (next > mflimitPlusOne)
                     {
                         goto LastLiteralsLabel;
                     }
 
-                    nuint h = TTable.Hash(seq);
                     nuint matchIndex = TTable.Get(table, h);
                     nuint current = (nuint)(ip - @base);
                     TTable.Put(table, h, current);
+                    ulong nextSeq = Read64(next);
+                    h = TTable.Hash(nextSeq);
                     if (TTable.Tagged)
                     {
                         // An entry from an earlier block reads as this block's first position, as a
@@ -261,10 +287,10 @@ internal sealed unsafe class Lz4FastEncoder
                         break;
                     }
 
-                    ip += step;
-                    step = searchMatchNb >> SkipTrigger;
+                    ip = next;
+                    next += searchMatchNb >> SkipTrigger;
                     searchMatchNb++;
-                    seq = Read64(ip);
+                    seq = nextSeq;
                 }
             }
 
@@ -272,23 +298,48 @@ internal sealed unsafe class Lz4FastEncoder
             byte* op = cold->Op;
             byte* token;
 
-            // Catch up: extend the match backwards over the literals.
+            // Catch up: extend the match backwards over the literals. Whether any byte matches is a branch no
+            // processor predicts, but in the smallest blocks, where few do: elsewhere eight bytes are compared
+            // at once, and ip and match stay where the search found them, so that the next position does not
+            // wait for the count.
+            long back = 0;
             {
                 byte* lowLimit = cold->Low;
-                if (match > lowLimit && ip[-1] == match[-1])
+                if (TTable.Tagged)
                 {
-                    do
+                    if (match > lowLimit && ip[-1] == match[-1])
                     {
-                        ip--;
-                        match--;
+                        do
+                        {
+                            ip--;
+                            match--;
+                        }
+                        while (ip > anchor && match > lowLimit && ip[-1] == match[-1]);
                     }
-                    while (ip > anchor && match > lowLimit && ip[-1] == match[-1]);
+                }
+                else if (match - lowLimit >= sizeof(ulong))
+                {
+                    Bounds.Within(ip - sizeof(ulong), sizeof(ulong), lowLimit, cold->End);
+                    Bounds.Within(match - sizeof(ulong), sizeof(ulong), lowLimit, cold->End);
+                    back = BitOperations.LeadingZeroCount(Read64(ip - sizeof(ulong)) ^ Read64(match - sizeof(ulong))) >> 3;
+
+                    // The literals at most.
+                    long room = (long)(ip - anchor) - back;
+                    back += room & (room >> 63);
+                    if (back == sizeof(ulong))
+                    {
+                        back = CountBack(ip, match, anchor, lowLimit, back);
+                    }
+                }
+                else
+                {
+                    back = CountBack(ip, match, anchor, lowLimit, 0);
                 }
             }
 
             // The literals.
             {
-                uint litLength = (uint)(ip - anchor);
+                uint litLength = (uint)(ip - back - anchor);
                 token = op++;
                 if (TLimit.Enabled && op + litLength + (2 + 1 + LastLiterals) + (litLength / 255) > cold->OutputLimit)
                 {
@@ -313,8 +364,9 @@ internal sealed unsafe class Lz4FastEncoder
 
                 // SAFETY: the room was checked above, or the destination holds the bound, which lz4 proves
                 // holds a wide copy's excess: as for every write below. The bound also holds the sixteen
-                // bytes, 28 at least being left of it here: its own 16, and 12 for the input's last bytes.
-                if (!TLimit.Enabled && litLength <= 16 && anchor <= cold->End - 16)
+                // bytes, 28 at least being left of it here: its own 16, and 12 for the input's last bytes;
+                // a smaller destination is checked for them.
+                if (litLength <= 16 && anchor <= cold->End - 16 && (!TLimit.Enabled || op <= cold->OutputLimit - 16))
                 {
                     Bounds.Within(op, Vector128<byte>.Count, dest, cold->OutputLimit);
                     Vector128.Store(Vector128.Load(anchor), op);
@@ -334,8 +386,10 @@ internal sealed unsafe class Lz4FastEncoder
             op += 2;
 
             {
+                // The bytes behind the position found count too.
                 uint matchCode = Count(ip + MinMatch, match + MinMatch, cold->End - LastLiterals);
                 ip += matchCode + MinMatch;
+                matchCode += (uint)back;
                 if (TLimit.Enabled && op + (1 + LastLiterals) + ((matchCode + 240) / 255) > cold->OutputLimit)
                 {
                     return 0;
@@ -377,7 +431,7 @@ internal sealed unsafe class Lz4FastEncoder
             // short matches the table alone yields on periodic data. ip - 1 fills the table meanwhile.
             {
                 ulong next = Read64(ip);
-                nuint h = TTable.Hash(next);
+                h = TTable.Hash(next);
                 nuint current = (nuint)(ip - @base);
                 nuint hPrev = TTable.Hash(Read64(ip - 1));
                 nuint prevIndex = TTable.Get(table, hPrev);
@@ -409,11 +463,13 @@ internal sealed unsafe class Lz4FastEncoder
                 {
                     token = op++;
                     *token = 0;
+                    back = 0;
                     goto NextMatch;
                 }
             }
 
             seq = Read64(++ip);
+            h = TTable.Hash(seq);
         }
 
     LastLiteralsLabel:
@@ -430,6 +486,21 @@ internal sealed unsafe class Lz4FastEncoder
             op = WriteLastLiterals(op, anchor, lastRun);
             return (int)(op - dest);
         }
+    }
+
+    /// <summary>
+    /// The bytes before <paramref name="ip"/>, back to <paramref name="anchor"/>, that match those before
+    /// <paramref name="match"/>, back to <paramref name="low"/>, when the first <paramref name="back"/> do.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long CountBack(byte* ip, byte* match, byte* anchor, byte* low, long back)
+    {
+        while (match - back > low && ip - back > anchor && ip[-back - 1] == match[-back - 1])
+        {
+            back++;
+        }
+
+        return back;
     }
 
     private interface ITable
@@ -459,6 +530,25 @@ internal sealed unsafe class Lz4FastEncoder
     private struct Small16 : ITable
     {
         public static bool Tagged => false;
+
+        public static bool CheckDistance => false;
+
+        public static bool BytesFirst => false;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static nuint Hash(ulong sequence) => (nuint)((sequence * (2654435761UL << 32)) >> (64 - SmallHashLog));
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static nuint Get(uint* table, nuint hash) => ((ushort*)table)[hash];
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static void Put(uint* table, nuint hash, nuint index) => ((ushort*)table)[hash] = (ushort)index;
+    }
+
+    /// <summary>The same table, its entries left by the blocks before, for a frame's blocks too small to clear one.</summary>
+    private struct Tagged16 : ITable
+    {
+        public static bool Tagged => true;
 
         public static bool CheckDistance => false;
 
