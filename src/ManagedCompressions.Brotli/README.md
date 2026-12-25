@@ -182,6 +182,8 @@ has floats: its bytes are brotli's. The speed comes from how the work is laid ou
 - **Several codes per write.** At qualities 0 to 3, a literal's code takes 14 or 15 bits at most, so three
   or four literals go out in one write, and a command's or a distance's code goes out with its extra bits.
   Each code is one word, its bits and its length, read with one load.
+- **No branch on what is left.** At quality 1, the none to three literals left after the writes of four go
+  out in one write whatever their number, which no processor predicts, and a copy goes out with its distance.
 - **Tables fetched ahead.** From quality 4, the hash tables outgrow the caches (4 MiB at quality 4 on a
   large input, 32 MiB at quality 9) and the search waits on them. The lines the next search reads first
   are fetched while the current one runs: the next position's, which is nearly always the next searched,

@@ -93,6 +93,59 @@ internal static unsafe class BitWriter
         }
     }
 
+    /// <summary>
+    /// The codes of the 256 literals for <see cref="WriteRun"/>: each code's bits, and its depth in each
+    /// byte from bit 32. Eight at a time.
+    /// </summary>
+    public static void CombineLiteralCodes(byte* depth, ushort* bits, ulong* codes)
+    {
+        Vector256<byte> fourTimes = Vector256.Create((byte)0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 23, 23, 23, 23);
+        for (int i = 0; i < 256; i += 8)
+        {
+            Vector256<uint> b = Vector256.WidenLower(Vector128.Load(bits + i).ToVector256Unsafe());
+            Vector256<uint> d = Vector256.Shuffle(Vector256.Create(Unsafe.ReadUnaligned<ulong>(depth + i)).AsByte(), fourTimes).AsUInt32();
+            (Vector256.WidenLower(b) | (Vector256.WidenLower(d) << 32)).Store(codes + i);
+            (Vector256.WidenUpper(b) | (Vector256.WidenUpper(d) << 32)).Store(codes + i + 4);
+        }
+    }
+
+    /// <summary>
+    /// The codes of <paramref name="count"/> literals, of 14 bits at most each: four a write, then those that
+    /// remain, none to three, in one write whatever their number, which no processor predicts. Reads up to
+    /// three bytes past the literals.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void WriteRun(ref BitSink sink, byte* literals, nuint count, ulong* codes)
+    {
+        uint sums;
+        ulong value;
+        for (; count >= 4; count -= 4)
+        {
+            value = Three(literals, codes, out sums);
+            int three = (int)(sums >> 24);
+            ulong fourth = codes[literals[3]];
+            sink.Write(three + (int)(fourth >> 56), value | ((ulong)(uint)fourth << three));
+            literals += 4;
+        }
+
+        // The bits that none, one, two or three of them take, a byte of the sums each.
+        value = Three(literals, codes, out sums);
+        int length = (byte)(sums >> (int)(8 * count));
+        sink.Write(length, value & ((1UL << length) - 1));
+    }
+
+    /// <summary>Three literals' codes, one above the other, and the bits that the first none, one, two and three take, a byte each.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Three(byte* literals, ulong* codes, out uint sums)
+    {
+        ulong first = codes[literals[0]];
+        ulong second = codes[literals[1]];
+        ulong third = codes[literals[2]];
+        ulong depths = ((first >> 32) << 8) + ((second >> 32) << 16) + ((third >> 32) << 24);
+        sums = (uint)depths;
+        return (uint)first | ((ulong)(uint)second << (int)(first >> 56)) | ((ulong)(uint)third << (int)(depths >> 16));
+    }
+
     /// <summary>Clears the byte at a byte-aligned position, brotli's <c>BrotliWriteBitsPrepareStorage</c>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void PrepareStorage(int position, byte* storage) => storage[position >> 3] = 0;

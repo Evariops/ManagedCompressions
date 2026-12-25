@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 namespace ManagedCompressions.Brotli.Internal;
 
@@ -10,6 +11,9 @@ internal sealed unsafe class TwoPassArena
 {
     /// <summary>The size of the blocks quality 1 cuts its fragments into, brotli's <c>kCompressFragmentTwoPassBlockSize</c>.</summary>
     public const int BlockSize = 1 << 17;
+
+    /// <summary>The bytes past a block's literals that their copies, 16 bytes at a time, may write.</summary>
+    private const int LiteralSlack = 16;
 
     private const int LitHistoOffset = 0;
     private const int LitDepthOffset = LitHistoOffset + (256 * 4);
@@ -24,7 +28,7 @@ internal sealed unsafe class TwoPassArena
 
     public readonly byte[] Buffer = GC.AllocateArray<byte>(Size, pinned: true);
     public readonly uint[] CommandArray = GC.AllocateUninitializedArray<uint>(BlockSize, pinned: true);
-    public readonly byte[] LiteralArray = GC.AllocateUninitializedArray<byte>(BlockSize, pinned: true);
+    public readonly byte[] LiteralArray = GC.AllocateUninitializedArray<byte>(BlockSize + LiteralSlack, pinned: true);
 
     /// <summary>The bytes the arena holds.</summary>
     public long RetainedBytes => (long)Buffer.Length + (4L * CommandArray.Length) + LiteralArray.Length;
@@ -73,6 +77,12 @@ internal static unsafe class CompressFragmentTwoPass
     private const double MinRatio = 0.98;
     private const int SampleRate = 43;
 
+    /// <summary>The commands below are the literals' counts, those above the copies' lengths and the distances.</summary>
+    private const int InsertCodes = 24;
+
+    /// <summary>The command of the last distance taken again.</summary>
+    private const int LastDistanceCode = 64;
+
     private static ReadOnlySpan<byte> NumExtraBits =>
     [
         0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,
@@ -92,22 +102,16 @@ internal static unsafe class CompressFragmentTwoPass
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Hash(byte* p, int shift, int length) =>
-        (uint)(((Unsafe.ReadUnaligned<ulong>(p) << ((8 - length) * 8)) * HashMul32) >> shift);
+        (uint)((Unsafe.ReadUnaligned<ulong>(p) * ((ulong)HashMul32 << ((8 - length) * 8))) >> shift);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint HashBytesAtOffset(ulong v, int offset, int shift, int length) =>
-        (uint)((((v >> (8 * offset)) << ((8 - length) * 8)) * HashMul32) >> shift);
+        (uint)(((v >> (8 * offset)) * ((ulong)HashMul32 << ((8 - length) * 8))) >> shift);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsMatch(byte* p1, byte* p2, int length)
-    {
-        if (Unsafe.ReadUnaligned<uint>(p1) == Unsafe.ReadUnaligned<uint>(p2))
-        {
-            return length == 4 || (p1[4] == p2[4] && p1[5] == p2[5]);
-        }
-
-        return false;
-    }
+    private static bool IsMatch(byte* p1, byte* p2, int length) => length == 4
+        ? Unsafe.ReadUnaligned<uint>(p1) == Unsafe.ReadUnaligned<uint>(p2)
+        : (Unsafe.ReadUnaligned<ulong>(p1) ^ Unsafe.ReadUnaligned<ulong>(p2)) << 16 == 0;
 
     /// <summary>brotli's <c>BuildAndStoreCommandPrefixCode</c> of quality 1.</summary>
     private static void BuildAndStoreCommandPrefixCode(TwoPassArena s, ref int storageIx, byte* storage)
@@ -357,7 +361,13 @@ internal static unsafe class CompressFragmentTwoPass
                     int insert = (int)(baseMatch - nextEmit);
                     ip += matched;
                     EmitInsertLen((uint)insert, ref commands);
-                    Buffer.MemoryCopy(nextEmit, literals, insert, insert);
+
+                    // Within the input, whose last 16 bytes no match starts in, and within the arena's slack.
+                    for (nint i = 0; i < insert; i += 16)
+                    {
+                        Vector128.Store(Vector128.Load(nextEmit + i), literals + i);
+                    }
+
                     literals += insert;
                     if (distance == lastDistance)
                     {
@@ -446,25 +456,40 @@ internal static unsafe class CompressFragmentTwoPass
         }
 
         BitStream.BuildAndStoreHuffmanTreeFast(s.TmpTree, s.LitHisto, (nuint)numLiterals, 8, s.LitDepth, s.LitBits, ref storageIx, storage);
-        for (int i = 0; i < numCommands; ++i)
+
+        // The commands in two histograms, for the same reason.
+        uint* cmdHisto = s.CmdHisto;
+        new Span<uint>(parts, 128).Clear();
+        at = 0;
+        for (; at + 2 <= numCommands; at += 2)
         {
-            ++s.CmdHisto[commands[i] & 0xFF];
+            ++cmdHisto[(byte)commands[at]];
+            ++parts[(byte)commands[at + 1]];
         }
 
-        s.CmdHisto[1] += 1;
-        s.CmdHisto[2] += 1;
-        s.CmdHisto[64] += 1;
-        s.CmdHisto[84] += 1;
+        if (at < numCommands)
+        {
+            ++cmdHisto[(byte)commands[at]];
+        }
+
+        for (int i = 0; i < 128; ++i)
+        {
+            cmdHisto[i] += parts[i];
+        }
+
+        cmdHisto[1] += 1;
+        cmdHisto[2] += 1;
+        cmdHisto[64] += 1;
+        cmdHisto[84] += 1;
         BuildAndStoreCommandPrefixCode(s, ref storageIx, storage);
 
-        // The codes combined: a literal's bits with its depth from bit 16; a command's bits, its depth from
-        // bit 16 and its extra bits' count from bit 24. A symbol is then one load, a command one write with
-        // its extra bits, and four literals, of 14 bits at most each, one write.
+        // The codes combined, so that a symbol is one load: a literal's bits with its depth, and a command's
+        // bits, its depth from bit 16 and its extra bits' count from bit 24.
         ReadOnlySpan<byte> numExtraBits = NumExtraBits;
         ReadOnlySpan<uint> insertOffset = InsertOffset;
-        uint* litCodes = stackalloc uint[256];
+        ulong* litCodes = stackalloc ulong[256];
         uint* cmdCodes = stackalloc uint[128];
-        BitWriter.CombineCodes(s.LitDepth, s.LitBits, litCodes, 256);
+        BitWriter.CombineLiteralCodes(s.LitDepth, s.LitBits, litCodes);
         BitWriter.CombineCodes(s.CmdDepth, s.CmdBits, cmdCodes, 128);
         for (int i = 0; i < 128; ++i)
         {
@@ -472,43 +497,59 @@ internal static unsafe class CompressFragmentTwoPass
         }
 
         var sink = new BitSink(storageIx, storage);
-        for (int i = 0; i < numCommands; ++i)
+        uint* command = commands;
+        uint* end = commands + numCommands;
+        while (command < end)
         {
-            uint cmd = commands[i];
-            uint code = cmd & 0xFF;
-            uint extra = cmd >> 8;
-            uint combined = cmdCodes[code];
-            int depth = (int)((combined >> 16) & 0xFF);
-            sink.Write(depth + (int)(combined >> 24), (combined & 0xFFFF) | ((ulong)extra << depth));
-            if (code < 24)
+            // A match: its literals, if any, then its copy and its distance, in one order or the other, which
+            // take one write together, then the last distance's code again after some of the longer copies.
+            uint cmd = *command++;
+            ulong value = Command(cmdCodes, cmd, out int count);
+            if ((byte)cmd < InsertCodes)
             {
-                byte* end = literals + insertOffset[(int)code] + extra;
-                for (; literals + 4 <= end; literals += 4)
+                sink.Write(count, value);
+                nuint insert = insertOffset[(byte)cmd] + (cmd >> 8);
+                BitWriter.WriteRun(ref sink, literals, insert, litCodes);
+                literals += insert;
+                if (command == end)
                 {
-                    uint lit = litCodes[literals[0]];
-                    ulong bits = lit & 0xFFFF;
-                    int count = (int)(lit >> 16);
-                    lit = litCodes[literals[1]];
-                    bits |= (ulong)(lit & 0xFFFF) << count;
-                    count += (int)(lit >> 16);
-                    lit = litCodes[literals[2]];
-                    bits |= (ulong)(lit & 0xFFFF) << count;
-                    count += (int)(lit >> 16);
-                    lit = litCodes[literals[3]];
-                    bits |= (ulong)(lit & 0xFFFF) << count;
-                    count += (int)(lit >> 16);
-                    sink.Write(count, bits);
+                    // The literals that end a block.
+                    break;
                 }
 
-                for (; literals < end; literals++)
-                {
-                    uint lit = litCodes[*literals];
-                    sink.Write((int)(lit >> 16), lit & 0xFFFF);
-                }
+                value = Command(cmdCodes, *command++, out count);
+            }
+
+            Debug.Assert(command < end && (byte)*command >= InsertCodes, "a copy with its distance");
+            ulong second = Command(cmdCodes, *command++, out int secondCount);
+            if (count + secondCount <= 56)
+            {
+                sink.Write(count + secondCount, value | (second << count));
+            }
+            else
+            {
+                sink.Write(count, value);
+                sink.Write(secondCount, second);
+            }
+
+            if (command < end && (byte)*command == LastDistanceCode)
+            {
+                value = Command(cmdCodes, *command++, out count);
+                sink.Write(count, value);
             }
         }
 
         storageIx = sink.Finish(storage);
+    }
+
+    /// <summary>A command's code and extra bits, of <paramref name="count"/> bits together, 39 at most.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Command(uint* codes, uint command, out int count)
+    {
+        uint code = codes[(byte)command];
+        int depth = (byte)(code >> 16);
+        count = depth + (int)(code >> 24);
+        return (code & 0xFFFF) | ((ulong)(command >> 8) << depth);
     }
 
     private static bool ShouldCompress(TwoPassArena s, byte* input, int inputSize, int numLiterals)
