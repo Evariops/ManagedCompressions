@@ -841,7 +841,7 @@ internal static class Lz4Targets
     /// <see cref="InvalidDataException"/> alone.
     /// </summary>
     /// <remarks>
-    /// The decoder and lz4 differ on three kinds of blocks, all found at once, all by design:
+    /// The decoder and lz4 differ on two kinds of blocks, both found at once, both by design:
     /// <list type="bullet">
     /// <item>lz4 refuses the blocks that break the format's end-of-block rules: the last five bytes
     /// literals, the last match twelve bytes before the end. They are rules for encoders, which this
@@ -849,8 +849,6 @@ internal static class Lz4Targets
     /// spans and the block ends with literals.</item>
     /// <item>lz4 decodes a match at offset zero, from bytes the block has not written; this decoder
     /// refuses it (SECURITY.md).</item>
-    /// <item>Into an empty destination, both take only the block that is a single zero token, so a
-    /// block that decodes to nothing with room to spare can be refused without it.</item>
     /// </list>
     /// </remarks>
     public static void Decompress(ReadOnlySpan<byte> input)

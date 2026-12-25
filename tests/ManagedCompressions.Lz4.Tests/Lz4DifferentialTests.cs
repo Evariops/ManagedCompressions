@@ -42,6 +42,53 @@ public sealed class Lz4DifferentialTests
         }
     }
 
+    /// <summary>
+    /// Runs of a byte of 4 to 40 bytes: levels 9 and 10 measure the ones of 24 bytes at least and follow
+    /// the chain through the others, levels 11 and 12 measure them all, the levels below none.
+    /// </summary>
+    [Theory]
+    [InlineData(8)]
+    [InlineData(9)]
+    [InlineData(10)]
+    [InlineData(11)]
+    [InlineData(12)]
+    public void RunsAroundTheLengthLevels9And10MeasureWriteLz4sBlocks(int level)
+    {
+        Random random = new(400 + level);
+        var compressor = new Lz4Compressor(level);
+        for (int round = 0; round < 120; round++)
+        {
+            byte[] data = Runs(random, random.Next(4) == 0 ? random.Next(20, 200) : random.Next(200, 40_000));
+            byte[] expected = NativeLz4.Compress(data, level);
+            byte[] actual = Managed(compressor, data);
+            Assert.True(expected.AsSpan().SequenceEqual(actual), $"level {level}, round {round}, length {data.Length}: {actual.Length} bytes against lz4's {expected.Length}");
+        }
+    }
+
+    /// <summary>
+    /// Runs of three byte values, of 4 to 40 bytes, half of them of 22 to 26, between a few bytes of noise or
+    /// of a small alphabet: <paramref name="length"/> bytes, whose end cuts a run or not.
+    /// </summary>
+    internal static byte[] Runs(Random random, int length)
+    {
+        byte[] data = new byte[length];
+        for (int i = 0; i < length;)
+        {
+            int run = Math.Min(length - i, random.Next(2) == 0 ? random.Next(22, 27) : random.Next(4, 41));
+            data.AsSpan(i, run).Fill(random.Next(3) switch { 0 => 0, 1 => 0xFF, _ => 0x20 });
+            i += run;
+            int between = Math.Min(length - i, random.Next(1, 7));
+            for (int j = 0; j < between; j++)
+            {
+                data[i + j] = (byte)(random.Next(2) == 0 ? random.Next(256) : random.Next(1, 4));
+            }
+
+            i += between;
+        }
+
+        return data;
+    }
+
     [Theory]
     [MemberData(nameof(Levels))]
     public void AReusedCompressorWritesWhatAFreshOneWrites(int level)

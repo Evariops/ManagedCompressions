@@ -7,7 +7,7 @@ using static ManagedCompressions.Lz4.Tests.NativeLz4;
 namespace ManagedCompressions.Lz4.Tests;
 
 /// <summary>
-/// The frame decoder against lz4 1.11.1's lz4frame: every frame lz4 writes, cut anywhere and decoded
+/// The frame decoder against lz4 1.12.0's lz4frame: every frame lz4 writes, cut anywhere and decoded
 /// into destinations of any size, reads back; a corrupt frame gets lz4's verdict, and its error.
 /// </summary>
 public sealed class Lz4FrameDecoderTests
@@ -231,13 +231,6 @@ public sealed class Lz4FrameDecoderTests
                 continue;
             }
 
-            // lz4 1.11.1 refuses a frame whose blocks hold more than it declares only at its end mark;
-            // this decoder, as lz4 since its commit 1fe360b, at the first block past it.
-            if (Lz4Scan.RefusedPastDeclaredSize(frame, status, error, expected.Content.Length))
-            {
-                continue;
-            }
-
             if (expected.Error != 0)
             {
                 // A block lz4 refuses for its end-of-block rules, this decoder may decode (see the
@@ -411,10 +404,10 @@ public sealed class Lz4FrameDecoderTests
     }
 
     /// <summary>
-    /// A frame that declares less content than its blocks hold, its header's checksum made to match: lz4
-    /// 1.11.1 gives it all out and refuses it at the end mark; this decoder, as lz4 since its commit
-    /// 1fe360b, refuses the first block past the declared size, a compressed one once decoded, a stored
-    /// one at its header, and gives out nothing of it: the content before it alone, the same error.
+    /// A frame that declares less content than its blocks hold, its header's checksum made to match: this
+    /// decoder, as lz4 since 1.12.0, refuses the first block past the declared size, a compressed one once
+    /// decoded, a stored one at its header, and gives out nothing of it: the content before it alone, with
+    /// lz4's error.
     /// </summary>
     [Theory]
     [InlineData(2)]
@@ -435,7 +428,7 @@ public sealed class Lz4FrameDecoderTests
 
         FrameResult lz4 = DecompressFrame(frame);
         Assert.Equal(Lz4Error.FrameSizeWrong, Lz4Scan.FromLz4(lz4.Error));
-        Assert.Equal(data.Length, lz4.Content.Length);
+        Assert.True(data.AsSpan(0, 65_536).SequenceEqual(lz4.Content), $"lz4: {lz4.Content.Length} bytes out");
 
         foreach (int chunk in (int[])[int.MaxValue, 1000, 1])
         {
