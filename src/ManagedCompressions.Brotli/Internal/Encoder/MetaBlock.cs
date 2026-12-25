@@ -503,13 +503,12 @@ internal sealed unsafe class GreedyMetaBlockBuilder
     private readonly PinnedBuffer<HistogramCommand> _commandCombined = new();
     private readonly PinnedBuffer<HistogramDistance> _distanceCombined = new();
     private readonly PinnedBuffer<double> _lastEntropy = new();
-    private readonly PinnedBuffer<byte> _goodForRle = new();
     /// <summary>The numbers of histograms the splitters update: pinned, as the splitters hold pointers to them.</summary>
     private readonly PinnedBuffer<nuint> _histogramsSizes = new();
 
     /// <summary>The bytes the builder's buffers hold.</summary>
     public long RetainedBytes =>
-        _literalCombined.Bytes + _commandCombined.Bytes + _distanceCombined.Bytes + _lastEntropy.Bytes + _goodForRle.Bytes
+        _literalCombined.Bytes + _commandCombined.Bytes + _distanceCombined.Bytes + _lastEntropy.Bytes
         + _histogramsSizes.Bytes;
 
     /// <summary>brotli's <c>BrotliBuildMetaBlockGreedy</c>.</summary>
@@ -628,20 +627,19 @@ internal sealed unsafe class GreedyMetaBlockBuilder
     /// <summary>brotli's <c>BrotliOptimizeHistograms</c>.</summary>
     public void OptimizeHistograms(uint numDistanceCodes, MetaBlockSplit mb)
     {
-        byte* goodForRle = _goodForRle.Ensure(Prefix.NumCommandSymbols);
         for (nuint i = 0; i < mb.LiteralHistogramsSize; ++i)
         {
-            EntropyEncode.OptimizeHuffmanCountsForRle(256, Histogram.Data(mb.LiteralHistograms + i), goodForRle);
+            EntropyEncode.OptimizeHuffmanCountsForRle(256, Histogram.Data(mb.LiteralHistograms + i));
         }
 
         for (nuint i = 0; i < mb.CommandHistogramsSize; ++i)
         {
-            EntropyEncode.OptimizeHuffmanCountsForRle(Prefix.NumCommandSymbols, Histogram.Data(mb.CommandHistograms + i), goodForRle);
+            EntropyEncode.OptimizeHuffmanCountsForRle(Prefix.NumCommandSymbols, Histogram.Data(mb.CommandHistograms + i));
         }
 
         for (nuint i = 0; i < mb.DistanceHistogramsSize; ++i)
         {
-            EntropyEncode.OptimizeHuffmanCountsForRle((int)numDistanceCodes, Histogram.Data(mb.DistanceHistograms + i), goodForRle);
+            EntropyEncode.OptimizeHuffmanCountsForRle((int)numDistanceCodes, Histogram.Data(mb.DistanceHistograms + i));
         }
     }
 }

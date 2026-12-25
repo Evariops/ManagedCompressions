@@ -90,7 +90,7 @@ internal unsafe struct HashForgetfulChain<TParams> : IHasher
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static nuint HashBytes(byte* data) => (Unsafe.ReadUnaligned<uint>(data) * HasherCommon.HashMul32) >> (32 - BucketBits);
 
-    public void Prepare(bool oneShot, nuint inputSize, byte* data)
+    public void Prepare(HasherMemory memory, bool oneShot, nuint inputSize, byte* data)
     {
         nuint partialPrepareThreshold = BucketSize >> 6;
         if (oneShot && inputSize <= partialPrepareThreshold)

@@ -209,7 +209,7 @@ than their window; a smaller input takes less:
 |:--|:--|
 | `ZstdCompressor` | its level's tables: 1 MiB at level 1, 2 MiB at level 3, 11 MiB at level 9, 82 MiB at level 19, 706 MiB at level 22. A larger `WindowLog` and long-distance matching add to it. `CompressAsync` on several threads holds as much for each worker, and the jobs in flight |
 | `ZstdEncoder` | the same and its window: 2 MiB at level 1, 4 MiB at level 3, 15 MiB at level 9, 90 MiB at level 19, 834 MiB at level 22 |
-| `BrotliCompressor`, `BrotliStreamEncoder` | with the default window, 4 MiB: under 2 MiB at qualities 0 and 1, 43 MiB at 4, 73 MiB at 9, 153 MiB at 11. With the largest, 16 MiB: 106 MiB at quality 4, 139 MiB at 9, up to 373 MiB at 10 and 11 |
+| `BrotliCompressor`, `BrotliStreamEncoder` | with the default window, 4 MiB: under 2 MiB at qualities 0 and 1, 43 MiB at 4, 89 MiB at 9, 153 MiB at 11. With the largest, 16 MiB: 106 MiB at quality 4, 155 MiB at 9, up to 373 MiB at 10 and 11 |
 | `Lz4Compressor` | 48 KiB up to level 1, 256 KiB at levels 2 to 9, 320 KiB from level 10 |
 | `XzCompressor`, `LzmaEncoder`, `LzmaRawEncoder` | at most what liblzma's encoder takes for the same options: about 94 MiB at presets 5 and 6, 674 MiB at preset 9. The hash tables (16 and 64 MiB) from the start, the rest as the input grows. The `Hc4` match finder, presets 1 to 3's, takes up to twice liblzma's past 256 KiB of input: 17, 33 and 64 MiB |
 | `XzEncoder`, `XzStream`, `XzCompressor.CompressAsync` on several threads | the degree's compressors and up to twice the degree's blocks with their output: some 1.5 GiB at preset 6 on 8 threads. The degree bounds it, as it bounds liblzma's `lzma_stream_encoder_mt`; with 0 or less it is the machine's processor count. |

@@ -2,6 +2,7 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace ManagedCompressions.Brotli.Internal;
 
@@ -69,7 +70,20 @@ internal static class FastLog
     {
         nuint sum = 0;
         double result = 0;
-        for (int i = 0; i < size; i++)
+        int i = 0;
+
+        // The symbols that do not occur add nothing, and are most of them: passed over eight at a time.
+        for (; i <= size - Vector256<uint>.Count; i += Vector256<uint>.Count)
+        {
+            for (uint present = EntropyEncode.Present(population + i); present != 0; present &= present - 1)
+            {
+                nuint p = population[i + BitOperations.TrailingZeroCount(present)];
+                sum += p;
+                result -= (double)p * FastLog2(p);
+            }
+        }
+
+        for (; i < size; i++)
         {
             nuint p = population[i];
             sum += p;

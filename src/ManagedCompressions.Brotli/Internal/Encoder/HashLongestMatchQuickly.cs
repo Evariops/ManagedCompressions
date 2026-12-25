@@ -14,6 +14,30 @@ internal interface IQuicklyParams
     static abstract int HashLen { get; }
 
     static abstract bool UseDictionary { get; }
+
+    /// <summary>Whether an input's positions go past the last one's in the table, rather than in a cleared one.</summary>
+    static virtual bool Continues => false;
+}
+
+/// <summary>
+/// The parameters of <typeparamref name="TParams"/>, for small inputs that come in one piece: clearing the table
+/// takes as long as a third of the compression of a page, telling the inputs' positions apart a few percent.
+/// </summary>
+internal struct Small<TParams> : IQuicklyParams
+    where TParams : struct, IQuicklyParams
+{
+    /// <summary>The largest of them.</summary>
+    public const int MaxInputSize = 1 << 14;
+
+    public static int BucketBits => TParams.BucketBits;
+
+    public static int BucketSweepBits => TParams.BucketSweepBits;
+
+    public static int HashLen => TParams.HashLen;
+
+    public static bool UseDictionary => TParams.UseDictionary;
+
+    public static bool Continues => true;
 }
 
 /// <summary>Quality 2's hasher.</summary>
@@ -83,6 +107,9 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
     private nuint _dictNumLookups;
     private nuint _dictNumMatches;
 
+    // What the table adds to this input's positions, with Continues.
+    private nuint _origin;
+
     public static int HashTypeLength => 8;
 
     public static int StoreLookahead => 8;
@@ -93,7 +120,7 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
     /// <summary>brotli's <c>Initialize</c>, and <c>HasherSetup</c>'s counters.</summary>
     public void Initialize(HasherMemory memory)
     {
-        _buckets = (uint*)memory.Get(0, AllocSize);
+        _buckets = (uint*)memory.QuickTable(AllocSize);
         _dictNumLookups = 0;
         _dictNumMatches = 0;
     }
@@ -105,11 +132,35 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
         return (uint)(h >> (64 - TParams.BucketBits));
     }
 
-    public void Prepare(bool oneShot, nuint inputSize, byte* data)
+    private readonly nuint Origin
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => TParams.Continues ? _origin : 0;
+    }
+
+    /// <summary>
+    /// brotli clears the table for each input, or, for a small one, the slots its positions hash to. With
+    /// <see cref="IQuicklyParams.Continues"/>, an input stores its positions past those of the one before, wherever
+    /// they are, and <see cref="Position"/> reads any lower one as brotli reads a cleared slot.
+    /// </summary>
+    public void Prepare(HasherMemory memory, bool oneShot, nuint inputSize, byte* data)
     {
         uint* buckets = _buckets;
-        nuint partialPrepareThreshold = (nuint)BucketSize >> 5;
-        if (oneShot && inputSize <= partialPrepareThreshold)
+        _origin = 0;
+        if (!TParams.Continues)
+        {
+            memory.ForgetQuickTable();
+            new Span<uint>(buckets, BucketSize).Clear();
+            return;
+        }
+
+        if (memory.TryContinueQuickTable(AllocSize, inputSize, out nuint origin))
+        {
+            _origin = origin;
+            return;
+        }
+
+        if (inputSize <= (nuint)BucketSize >> 5 && !memory.IsWorthClearing(AllocSize, inputSize))
         {
             for (nuint i = 0; i < inputSize; ++i)
             {
@@ -126,11 +177,26 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
                     }
                 }
             }
+
+            return;
         }
-        else
+
+        new Span<uint>(buckets, BucketSize).Clear();
+        memory.StartQuickTable(AllocSize, inputSize);
+    }
+
+    /// <summary>The position a slot holds: 0, as in a cleared one, when it is another input's.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static nuint Position(uint slot, nuint origin)
+    {
+        if (!TParams.Continues)
         {
-            new Span<uint>(buckets, BucketSize).Clear();
+            return slot;
         }
+
+        // Without a branch, which other inputs' positions would make a coin toss.
+        long position = (long)slot - (long)origin;
+        return (nuint)(position & ~(position >> 63));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -139,12 +205,12 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
         uint key = HashBytes(data + (ix & mask));
         if (BucketSweep == 1)
         {
-            _buckets[key] = (uint)ix;
+            _buckets[key] = (uint)(ix + Origin);
         }
         else
         {
             uint off = (uint)ix & BucketSweepMask;
-            _buckets[(key + off) & BucketMask] = (uint)ix;
+            _buckets[(key + off) & BucketMask] = (uint)(ix + Origin);
         }
     }
 
@@ -190,6 +256,7 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
     public void FindLongestMatch(byte* data, nuint ringBufferMask, int* distanceCache, nuint curIx, nuint maxLength, nuint maxBackward, nuint dictionaryDistance, nuint maxDistance, ref HasherSearchResult result)
     {
         uint* buckets = _buckets;
+        nuint origin = Origin;
         nuint bestLenIn = result.Len;
         nuint curIxMasked = curIx & ringBufferMask;
         Prefetch(data, ringBufferMask, curIx + 1);
@@ -218,7 +285,7 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
                         result.Score = score;
                         if (BucketSweep == 1)
                         {
-                            buckets[key] = (uint)curIx;
+                            buckets[key] = (uint)(curIx + origin);
                             return;
                         }
 
@@ -232,8 +299,8 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
 
         if (BucketSweep == 1)
         {
-            prevIx = buckets[key];
-            buckets[key] = (uint)curIx;
+            prevIx = Position(buckets[key], origin);
+            buckets[key] = (uint)(curIx + origin);
             nuint backward = curIx - prevIx;
             prevIx &= (uint)ringBufferMask;
             if (compareChar != data[prevIx + bestLenIn])
@@ -264,7 +331,7 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
             keyOut = (key + ((curIx & BucketSweepMask) >> 3 << 3)) & BucketMask;
             for (int i = 0; i < BucketSweep; ++i)
             {
-                prevIx = buckets[(key + ((nuint)i << 3)) & BucketMask];
+                prevIx = Position(buckets[(key + ((nuint)i << 3)) & BucketMask], origin);
                 nuint backward = curIx - prevIx;
                 prevIx &= (uint)ringBufferMask;
                 if (compareChar != data[prevIx + bestLen])
@@ -301,7 +368,7 @@ internal unsafe struct HashLongestMatchQuickly<TParams> : IHasher
 
         if (BucketSweep != 1)
         {
-            buckets[keyOut] = (uint)curIx;
+            buckets[keyOut] = (uint)(curIx + origin);
         }
     }
 }

@@ -311,41 +311,8 @@ internal static unsafe partial class BitStream
             }
 
             int n = (int)(node - tree);
-            var sentinel = new HuffmanTree(uint.MaxValue, -1, -1);
-            int leaf = 0;
-            int parent = n + 1;
-            EntropyEncode.Sort<EntropyEncode.ByCount>(tree, n);
-            *node++ = sentinel;
-            *node++ = sentinel;
-            for (int k = n - 1; k > 0; --k)
-            {
-                int left;
-                int right;
-                if (tree[leaf].TotalCount <= tree[parent].TotalCount)
-                {
-                    left = leaf++;
-                }
-                else
-                {
-                    left = parent++;
-                }
-
-                if (tree[leaf].TotalCount <= tree[parent].TotalCount)
-                {
-                    right = leaf++;
-                }
-                else
-                {
-                    right = parent++;
-                }
-
-                node[-1].TotalCount = tree[left].TotalCount + tree[right].TotalCount;
-                node[-1].IndexLeft = (short)left;
-                node[-1].IndexRightOrValue = (short)right;
-                *node++ = sentinel;
-            }
-
-            if (EntropyEncode.SetDepth((2 * n) - 1, tree, depth, 14))
+            EntropyEncode.Sort(tree, n);
+            if (EntropyEncode.Depths(tree, n, depth, 14))
             {
                 break;
             }

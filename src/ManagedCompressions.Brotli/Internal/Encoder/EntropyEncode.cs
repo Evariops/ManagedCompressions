@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 
 namespace ManagedCompressions.Brotli.Internal;
 
@@ -26,35 +28,14 @@ internal struct HuffmanTree
 /// </summary>
 internal static unsafe class EntropyEncode
 {
-    /// <summary>The order of a sort of Huffman tree nodes.</summary>
-    public interface IComparer
-    {
-        static abstract bool Less(in HuffmanTree a, in HuffmanTree b);
-    }
-
-    /// <summary>Least popular first, then the larger symbol first: <c>entropy_encode.c</c>'s order.</summary>
-    public struct ByCountThenValue : IComparer
-    {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool Less(in HuffmanTree a, in HuffmanTree b) =>
-            a.TotalCount != b.TotalCount ? a.TotalCount < b.TotalCount : a.IndexRightOrValue > b.IndexRightOrValue;
-    }
-
-    /// <summary>Least popular first, ties left as the sort leaves them: <c>brotli_bit_stream.c</c>'s order.</summary>
-    public struct ByCount : IComparer
-    {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static bool Less(in HuffmanTree a, in HuffmanTree b) => a.TotalCount < b.TotalCount;
-    }
-
     private static ReadOnlySpan<byte> ShellGaps => [132, 57, 23, 10, 4, 1];
 
     /// <summary>
-    /// brotli's <c>SortHuffmanTreeItems</c>: an insertion sort below 13 items, a Shell sort over its gaps
-    /// above. With <see cref="ByCount"/>, ties end where this very algorithm puts them, so it is kept as is.
+    /// brotli's <c>SortHuffmanTreeItems</c> in <c>brotli_bit_stream.c</c>'s order, by count alone: an insertion
+    /// sort below 13 items, a Shell sort over its gaps above. Ties end where this very algorithm puts them, so it
+    /// is kept as is.
     /// </summary>
-    public static void Sort<TComparer>(HuffmanTree* items, int n)
-        where TComparer : struct, IComparer
+    public static void Sort(HuffmanTree* items, int n)
     {
         if (n < 13)
         {
@@ -63,7 +44,7 @@ internal static unsafe class EntropyEncode
                 HuffmanTree tmp = items[i];
                 int k = i;
                 int j = i - 1;
-                while (TComparer.Less(tmp, items[j]))
+                while (tmp.TotalCount < items[j].TotalCount)
                 {
                     items[k] = items[j];
                     k = j;
@@ -86,7 +67,7 @@ internal static unsafe class EntropyEncode
             {
                 int j = i;
                 HuffmanTree tmp = items[i];
-                for (; j >= gap && TComparer.Less(tmp, items[j - gap]); j -= gap)
+                for (; j >= gap && tmp.TotalCount < items[j - gap].TotalCount; j -= gap)
                 {
                     items[j] = items[j - gap];
                 }
@@ -96,42 +77,53 @@ internal static unsafe class EntropyEncode
         }
     }
 
-    /// <summary>The depth of each leaf under <paramref name="p0"/>; false when one exceeds <paramref name="maxDepth"/>.</summary>
-    public static bool SetDepth(int p0, HuffmanTree* pool, byte* depth, int maxDepth)
+    /// <summary>
+    /// The depth of each of the <paramref name="n"/> leaves that <paramref name="tree"/> starts with, sorted by
+    /// count, in their Huffman tree, built after them: 2 * <paramref name="n"/> + 1 nodes in all. False when one
+    /// exceeds <paramref name="maxDepth"/>.
+    /// </summary>
+    public static bool Depths(HuffmanTree* tree, int n, byte* depth, int maxDepth)
     {
-        int* stack = stackalloc int[16];
-        int level = 0;
-        int p = p0;
-        stack[0] = -1;
-        while (true)
+        // The sorted leaves, a sentinel, the parents in increasing order, a sentinel. Which of the two queues has
+        // the smallest count is a coin toss: the choice is arithmetic, not a branch.
+        var sentinel = new HuffmanTree(uint.MaxValue, -1, -1);
+        tree[n] = sentinel;
+        tree[n + 1] = sentinel;
+        int leaf = 0;
+        int parent = n + 1;
+        int root = (2 * n) - 1;
+        for (int end = n + 1; end <= root; ++end)
         {
-            if (pool[p].IndexLeft >= 0)
-            {
-                level++;
-                if (level > maxDepth)
-                {
-                    return false;
-                }
-
-                stack[level] = pool[p].IndexRightOrValue;
-                p = pool[p].IndexLeft;
-                continue;
-            }
-
-            depth[pool[p].IndexRightOrValue] = (byte)level;
-            while (level >= 0 && stack[level] == -1)
-            {
-                level--;
-            }
-
-            if (level < 0)
-            {
-                return true;
-            }
-
-            p = stack[level];
-            stack[level] = -1;
+            int isLeaf = tree[leaf].TotalCount <= tree[parent].TotalCount ? 1 : 0;
+            int left = parent + ((leaf - parent) & -isLeaf);
+            leaf += isLeaf;
+            parent += 1 - isLeaf;
+            isLeaf = tree[leaf].TotalCount <= tree[parent].TotalCount ? 1 : 0;
+            int right = parent + ((leaf - parent) & -isLeaf);
+            leaf += isLeaf;
+            parent += 1 - isLeaf;
+            tree[end].TotalCount = tree[left].TotalCount + tree[right].TotalCount;
+            tree[left].IndexLeft = (short)end;
+            tree[right].IndexLeft = (short)end;
+            tree[end + 1] = sentinel;
         }
+
+        // A node comes before its parent: from the root down, each parent's index gives way to the level.
+        tree[root].IndexLeft = 0;
+        for (int i = root - 1; i > n; --i)
+        {
+            tree[i].IndexLeft = (short)(tree[tree[i].IndexLeft].IndexLeft + 1);
+        }
+
+        int deepest = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            int level = tree[tree[i].IndexLeft].IndexLeft + 1;
+            depth[tree[i].IndexRightOrValue] = (byte)level;
+            deepest = Math.Max(deepest, level);
+        }
+
+        return deepest <= maxDepth;
     }
 
     /// <summary>
@@ -141,17 +133,28 @@ internal static unsafe class EntropyEncode
     /// </summary>
     public static void CreateHuffmanTree(uint* data, int length, int treeLimit, HuffmanTree* tree, byte* depth)
     {
-        var sentinel = new HuffmanTree(uint.MaxValue, -1, -1);
         for (uint countLimit = 1; ; countLimit *= 2)
         {
+            // The symbols that occur, the last ones first: found eight at a time, as most do not.
             int n = 0;
-            for (int i = length; i != 0;)
+            int symbol = length;
+            for (; symbol >= Vector256<uint>.Count; symbol -= Vector256<uint>.Count)
             {
-                --i;
-                if (data[i] != 0)
+                uint present = Present(data + symbol - Vector256<uint>.Count);
+                while (present != 0)
                 {
-                    uint count = Math.Max(data[i], countLimit);
-                    tree[n++] = new HuffmanTree(count, -1, (short)i);
+                    int highest = BitOperations.Log2(present);
+                    present ^= 1u << highest;
+                    int i = symbol - Vector256<uint>.Count + highest;
+                    tree[n++] = new HuffmanTree(Math.Max(data[i], countLimit), -1, (short)i);
+                }
+            }
+
+            while (--symbol >= 0)
+            {
+                if (data[symbol] != 0)
+                {
+                    tree[n++] = new HuffmanTree(Math.Max(data[symbol], countLimit), -1, (short)symbol);
                 }
             }
 
@@ -165,48 +168,79 @@ internal static unsafe class EntropyEncode
                 break;
             }
 
-            Sort<ByCountThenValue>(tree, n);
+            SortByCount(tree, n);
 
-            // The sorted leaves, a sentinel, the parents in increasing order, a sentinel.
-            tree[n] = sentinel;
-            tree[n + 1] = sentinel;
-            int leaf = 0;
-            int parent = n + 1;
-            for (int k = n - 1; k != 0; --k)
-            {
-                int left;
-                int right;
-                if (tree[leaf].TotalCount <= tree[parent].TotalCount)
-                {
-                    left = leaf++;
-                }
-                else
-                {
-                    left = parent++;
-                }
-
-                if (tree[leaf].TotalCount <= tree[parent].TotalCount)
-                {
-                    right = leaf++;
-                }
-                else
-                {
-                    right = parent++;
-                }
-
-                int end = (2 * n) - k;
-                tree[end].TotalCount = tree[left].TotalCount + tree[right].TotalCount;
-                tree[end].IndexLeft = (short)left;
-                tree[end].IndexRightOrValue = (short)right;
-                tree[end + 1] = sentinel;
-            }
-
-            if (SetDepth((2 * n) - 1, tree, depth, treeLimit))
+            if (Depths(tree, n, depth, treeLimit))
             {
                 break;
             }
         }
     }
+
+    /// <summary>
+    /// The items, given with the largest symbols first, by increasing count, and in the order given for the
+    /// same count: <c>entropy_encode.c</c>'s order, which leaves no ties, so that any stable sort does.
+    /// </summary>
+    private static void SortByCount(HuffmanTree* items, int n)
+    {
+        if (n < 13)
+        {
+            InsertionSort(items, n);
+            return;
+        }
+
+        // A slot for each count below 64, then one for each power of two: only those are left to sort, and
+        // hold few items. The items are placed from a copy past the ones the tree is built in.
+        const int Slots = Exact + 32;
+        ushort* ends = stackalloc ushort[Slots];
+        new Span<ushort>(ends, Slots).Clear();
+        HuffmanTree* copy = items + n;
+        for (int i = 0; i < n; ++i)
+        {
+            copy[i] = items[i];
+            ends[Slot(items[i].TotalCount)]++;
+        }
+
+        int end = 0;
+        for (int i = 0; i < Slots; ++i)
+        {
+            end += ends[i];
+            ends[i] = (ushort)end;
+        }
+
+        for (int i = n - 1; i >= 0; --i)
+        {
+            items[--ends[Slot(copy[i].TotalCount)]] = copy[i];
+        }
+
+        int large = ends[Exact];
+        InsertionSort(items + large, n - large);
+    }
+
+    private const int Exact = 64;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int Slot(uint count) => count < Exact ? (int)count : Exact + BitOperations.Log2(count);
+
+    private static void InsertionSort(HuffmanTree* items, int n)
+    {
+        for (int i = 1; i < n; ++i)
+        {
+            HuffmanTree item = items[i];
+            int j = i;
+            for (; j > 0 && item.TotalCount < items[j - 1].TotalCount; --j)
+            {
+                items[j] = items[j - 1];
+            }
+
+            items[j] = item;
+        }
+    }
+
+    /// <summary>A bit for each of the eight counts at <paramref name="counts"/> that is not zero.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint Present(uint* counts) =>
+        ~Vector256.Equals(Vector256.Load(counts), Vector256<uint>.Zero).ExtractMostSignificantBits() & 0xFF;
 
     private static void Reverse(byte* v, int start, int end)
     {
@@ -313,136 +347,63 @@ internal static unsafe class EntropyEncode
 
     /// <summary>
     /// brotli's <c>BrotliOptimizeHuffmanCountsForRle</c>: counts adjusted so that the code's depths
-    /// compress better with the RLE of the code length code. <paramref name="goodForRle"/> is scratch of
-    /// <paramref name="length"/> bytes.
+    /// compress better with the RLE of the code length code. In one pass, where brotli first marks the runs
+    /// that RLE codes already cover: a run is measured when its first count is reached, before any count of
+    /// it changes, and a covered one is passed over at once.
     /// </summary>
-    public static void OptimizeHuffmanCountsForRle(int length, uint* counts, byte* goodForRle)
+    public static void OptimizeHuffmanCountsForRle(int length, uint* counts)
     {
-        int nonzeroCount = 0;
-        const int StreakLimit = 1240;
-        for (int i = 0; i < length; i++)
-        {
-            if (counts[i] != 0)
-            {
-                ++nonzeroCount;
-            }
-        }
-
-        if (nonzeroCount < 16)
+        var all = new ReadOnlySpan<uint>(counts, length);
+        int nonzeros = length - all.Count(0u);
+        if (nonzeros < 16)
         {
             return;
         }
 
-        while (length != 0 && counts[length - 1] == 0)
+        length = all.LastIndexOfAnyExcept(0u) + 1;
+        if (length - nonzeros < 6 && all[..length].ContainsAnyInRange(1u, 3u))
         {
-            --length;
+            for (int i = 1; i < length - 1; ++i)
+            {
+                if (counts[i - 1] != 0 && counts[i] == 0 && counts[i + 1] != 0)
+                {
+                    counts[i] = 1;
+                }
+            }
         }
 
-        if (length == 0)
+        if (nonzeros < 28)
         {
             return;
-        }
-
-        {
-            int nonzeros = 0;
-            uint smallestNonzero = 1u << 30;
-            for (int i = 0; i < length; ++i)
-            {
-                if (counts[i] != 0)
-                {
-                    ++nonzeros;
-                    if (smallestNonzero > counts[i])
-                    {
-                        smallestNonzero = counts[i];
-                    }
-                }
-            }
-
-            if (nonzeros < 5)
-            {
-                return;
-            }
-
-            if (smallestNonzero < 4)
-            {
-                int zeros = length - nonzeros;
-                if (zeros < 6)
-                {
-                    for (int i = 1; i < length - 1; ++i)
-                    {
-                        if (counts[i - 1] != 0 && counts[i] == 0 && counts[i + 1] != 0)
-                        {
-                            counts[i] = 1;
-                        }
-                    }
-                }
-            }
-
-            if (nonzeros < 28)
-            {
-                return;
-            }
-        }
-
-        // The counts that RLE codes already cover: runs of 5 zeros or more, of 7 other values or more.
-        new Span<byte>(goodForRle, length).Clear();
-        {
-            uint symbol = counts[0];
-            int step = 0;
-            for (int i = 0; i <= length; ++i)
-            {
-                if (i == length || counts[i] != symbol)
-                {
-                    if ((symbol == 0 && step >= 5) || (symbol != 0 && step >= 7))
-                    {
-                        for (int k = 0; k < step; ++k)
-                        {
-                            goodForRle[i - k - 1] = 1;
-                        }
-                    }
-
-                    step = 1;
-                    if (i != length)
-                    {
-                        symbol = counts[i];
-                    }
-                }
-                else
-                {
-                    ++step;
-                }
-            }
         }
 
         // The counts replaced where that makes more RLE codes, in 24.8 fixed point: brotli's arithmetic
         // with its widths: 32 bits for the products of counts, size_t for the rest, all unsigned.
+        const int StreakLimit = 1240;
         nuint stride = 0;
         nuint limit = (256u * (counts[0] + counts[1] + counts[2]) / 3) + 420;
         nuint sum = 0;
+        int runEnd = 0;
+        bool afterCovered = false;
         for (int i = 0; i <= length; ++i)
         {
-            if (i == length || goodForRle[i] != 0 || (i != 0 && goodForRle[i - 1] != 0) ||
+            bool covered = false;
+            if (i == runEnd && i < length)
+            {
+                // The runs RLE codes: of 5 zeros or more, of 7 other values or more.
+                runEnd = RunEnd(counts, i, length);
+                covered = runEnd - i >= (counts[i] == 0 ? 5 : 7);
+            }
+
+            if (i == length || covered || afterCovered ||
                 ((nuint)(256u * counts[i]) - limit + StreakLimit) >= 2 * StreakLimit)
             {
                 if (stride >= 4 || (stride >= 3 && sum == 0))
                 {
-                    // The stride ends: what it has, if it has 4 or more, collapsed to their average.
-                    nuint count = (sum + (stride / 2)) / stride;
-                    if (count == 0)
-                    {
-                        count = 1;
-                    }
-
-                    if (sum == 0)
-                    {
-                        // An all-zero stride stays zeros.
-                        count = 0;
-                    }
-
-                    for (nuint k = 0; k < stride; ++k)
-                    {
-                        counts[i - (int)k - 1] = (uint)count;
-                    }
+                    // The stride ends: what it has, if it has 4 or more, collapsed to their average. An
+                    // all-zero stride stays zeros.
+                    uint count = sum == 0 ? 0 : Math.Max((uint)((sum + (stride / 2)) / stride), 1);
+                    new Span<uint>(counts + i - (int)stride, (int)stride).Fill(count);
                 }
 
                 stride = 0;
@@ -455,10 +416,14 @@ internal static unsafe class EntropyEncode
                 {
                     limit = 256u * counts[i];
                 }
-                else
-                {
-                    limit = 0;
-                }
+            }
+
+            afterCovered = covered;
+            if (covered)
+            {
+                // Each count of the run would start a stride over, and so does the one after it.
+                i = runEnd - 1;
+                continue;
             }
 
             ++stride;
@@ -478,6 +443,42 @@ internal static unsafe class EntropyEncode
         }
     }
 
+    /// <summary>The end of the run of equal counts that starts at <paramref name="start"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int RunEnd(uint* counts, int start, int length)
+    {
+        uint value = counts[start];
+        int end = start + 1;
+        while (end < length && counts[end] == value)
+        {
+            if (++end - start == 8)
+            {
+                int more = new ReadOnlySpan<uint>(counts + end, length - end).IndexOfAnyExcept(value);
+                return more < 0 ? length : end + more;
+            }
+        }
+
+        return end;
+    }
+
+    /// <summary>The end of the run of equal depths that starts at <paramref name="start"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int RunEnd(byte* depth, int start, int length)
+    {
+        byte value = depth[start];
+        int end = start + 1;
+        while (end < length && depth[end] == value)
+        {
+            if (++end - start == 8)
+            {
+                int more = new ReadOnlySpan<byte>(depth + end, length - end).IndexOfAnyExcept(value);
+                return more < 0 ? length : end + more;
+            }
+        }
+
+        return end;
+    }
+
     private static void DecideOverRleUse(byte* depth, int length, out bool useRleForNonZero, out bool useRleForZero)
     {
         int totalRepsZero = 0;
@@ -487,12 +488,8 @@ internal static unsafe class EntropyEncode
         for (int i = 0; i < length;)
         {
             byte value = depth[i];
-            int reps = 1;
-            for (int k = i + 1; k < length && depth[k] == value; ++k)
-            {
-                ++reps;
-            }
-
+            int end = RunEnd(depth, i, length);
+            int reps = end - i;
             if (reps >= 3 && value == 0)
             {
                 totalRepsZero += reps;
@@ -505,7 +502,7 @@ internal static unsafe class EntropyEncode
                 ++countRepsNonZero;
             }
 
-            i += reps;
+            i = end;
         }
 
         useRleForNonZero = totalRepsNonZero > countRepsNonZero * 2;
@@ -523,18 +520,7 @@ internal static unsafe class EntropyEncode
         bool useRleForZero = false;
 
         // Without the trailing zeros.
-        int newLength = length;
-        for (int i = 0; i < length; ++i)
-        {
-            if (depth[length - i - 1] == 0)
-            {
-                --newLength;
-            }
-            else
-            {
-                break;
-            }
-        }
+        int newLength = new ReadOnlySpan<byte>(depth, length).LastIndexOfAnyExcept((byte)0) + 1;
 
         // RLE only pays for the longer codes.
         if (length > 50)
@@ -548,10 +534,7 @@ internal static unsafe class EntropyEncode
             int reps = 1;
             if ((value != 0 && useRleForNonZero) || (value == 0 && useRleForZero))
             {
-                for (int k = i + 1; k < newLength && depth[k] == value; ++k)
-                {
-                    ++reps;
-                }
+                reps = RunEnd(depth, i, newLength) - i;
             }
 
             if (value == 0)
@@ -614,6 +597,11 @@ internal static unsafe class EntropyEncode
         int at = 0;
         for (; at + 4 <= length; at += 4)
         {
+            if (Unsafe.ReadUnaligned<uint>(depth + at) == 0)
+            {
+                continue;
+            }
+
             ++counts[depth[at]];
             ++counts[MaxHuffmanBits + depth[at + 1]];
             ++counts[(2 * MaxHuffmanBits) + depth[at + 2]];
@@ -639,12 +627,23 @@ internal static unsafe class EntropyEncode
             nextCode[i] = (ushort)code;
         }
 
-        for (int i = 0; i < length; ++i)
+        // A symbol of no depth gets an empty code, without a branch on it.
+        for (at = 0; at + 4 <= length; at += 4)
         {
-            if (depth[i] != 0)
+            if (Unsafe.ReadUnaligned<uint>(depth + at) == 0)
+            {
+                continue;
+            }
+
+            for (int i = at; i < at + 4; ++i)
             {
                 bits[i] = ReverseBits(depth[i], nextCode[depth[i]]++);
             }
+        }
+
+        for (; at < length; ++at)
+        {
+            bits[at] = ReverseBits(depth[at], nextCode[depth[at]]++);
         }
     }
 }
