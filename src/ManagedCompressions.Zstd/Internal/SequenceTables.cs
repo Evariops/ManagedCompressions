@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zstd.Internal;
@@ -496,11 +497,42 @@ internal static class SequenceCodes
     ];
 
     /// <summary>The predefined tables, built once from the default distributions.</summary>
-    public static readonly SeqTable DefaultLiteralLengths = new(SequenceCode.LiteralLength, LiteralLengthDefaultNorm, 6);
-    public static readonly SeqTable DefaultOffsets = new(SequenceCode.Offset, OffsetDefaultNorm, 5);
-    public static readonly SeqTable DefaultMatchLengths = new(SequenceCode.MatchLength, MatchLengthDefaultNorm, 6);
+    public static readonly SeqTable DefaultLiteralLengths;
+    public static readonly SeqTable DefaultOffsets;
+    public static readonly SeqTable DefaultMatchLengths;
 
-    static SequenceCodes() => SeqTable.Join(DefaultLiteralLengths, DefaultOffsets, DefaultMatchLengths);
+    /// <summary>The room for a code's symbols, 53 at most, in the tables by symbol: whole vectors.</summary>
+    private const int AlphabetRoom = 64;
+
+    /// <summary>
+    /// For each code, what the entries of a symbol hold that no distribution changes: the base value and
+    /// the extra bits where the code's layout puts them, less the 1 that nbBits + 1 doubles by (see
+    /// <see cref="BuildTable"/>).
+    /// </summary>
+    private static readonly ulong[] Templates = new ulong[3 * AlphabetRoom];
+
+    /// <summary>For each code, twice the value a symbol stands for, its extra bits halfway.</summary>
+    private static readonly long[] Weights = new long[3 * AlphabetRoom];
+
+    static SequenceCodes()
+    {
+        foreach (SequenceCode code in (ReadOnlySpan<SequenceCode>)[SequenceCode.LiteralLength, SequenceCode.Offset, SequenceCode.MatchLength])
+        {
+            int extraShift = code == SequenceCode.Offset ? 0 : 8;
+            int nbBitsShift = code == SequenceCode.Offset ? 8 : 0;
+            for (int s = 0; s <= MaxSymbol(code); s++)
+            {
+                Symbol(code, s, out uint baseValue, out byte bits);
+                Templates[(AlphabetRoom * (int)code) + s] = ((ulong)baseValue << 16) + ((ulong)bits << extraShift) - (1UL << nbBitsShift);
+                Weights[(AlphabetRoom * (int)code) + s] = (2L * baseValue) + (1L << bits) - 1;
+            }
+        }
+
+        DefaultLiteralLengths = new(SequenceCode.LiteralLength, LiteralLengthDefaultNorm, 6);
+        DefaultOffsets = new(SequenceCode.Offset, OffsetDefaultNorm, 5);
+        DefaultMatchLengths = new(SequenceCode.MatchLength, MatchLengthDefaultNorm, 6);
+        SeqTable.Join(DefaultLiteralLengths, DefaultOffsets, DefaultMatchLengths);
+    }
 
     /// <summary>The largest symbol of a code.</summary>
     public static int MaxSymbol(SequenceCode code) => code switch
@@ -566,43 +598,25 @@ internal static class SequenceCodes
     /// </returns>
     public static nint BuildTable(SequenceCode code, Span<SeqSymbol> entries, ReadOnlySpan<short> norm, int tableLog)
     {
-        ReadOnlySpan<uint> baseValue = code switch
-        {
-            SequenceCode.LiteralLength => LiteralLengthBase,
-            SequenceCode.Offset => OffsetBase,
-            _ => MatchLengthBase,
-        };
-        ReadOnlySpan<byte> bits = code switch
-        {
-            SequenceCode.LiteralLength => LiteralLengthBits,
-            SequenceCode.Offset => OffsetBits,
-            _ => MatchLengthBits,
-        };
         Debug.Assert(norm.Length <= MaxMatchLength + 1 && entries.Length >= 2 << tableLog);
-        Debug.Assert(baseValue.Length >= norm.Length && bits.Length >= norm.Length);
+        Debug.Assert(MaxSymbol(code) >= norm.Length - 1);
 
         nint tableSize = (nint)1 << tableLog;
         nint symbolCount = norm.Length;
-        Span<ushort> symbolNext = stackalloc ushort[MaxMatchLength + 1];
-        Span<ulong> template = stackalloc ulong[MaxMatchLength + 1];
+        Span<ushort> symbolNext = stackalloc ushort[AlphabetRoom];
         Span<byte> spread = stackalloc byte[(1 << LiteralLengthMaxLog) + 8];
         Span<byte> spreadWithHoles = stackalloc byte[(1 << LiteralLengthMaxLog) + 8];
         Span<byte> symbols = stackalloc byte[1 << LiteralLengthMaxLog];
         Span<byte> lowSymbols = stackalloc byte[MaxMatchLength + 1];
         ref ushort next = ref MemoryMarshal.GetReference(symbolNext);
-        ref ulong templates = ref MemoryMarshal.GetReference(template);
+        ref ulong templates = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Templates), AlphabetRoom * (int)code);
         ref byte spreadStart = ref MemoryMarshal.GetReference(spread);
         ref byte cells = ref MemoryMarshal.GetReference(symbols);
         ref byte low = ref MemoryMarshal.GetReference(lowSymbols);
         ref short counts = ref MemoryMarshal.GetReference(norm);
-        ref uint bases = ref MemoryMarshal.GetReference(baseValue);
-        ref byte extraBits = ref MemoryMarshal.GetReference(bits);
+        ref long weights = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(Weights), AlphabetRoom * (int)code);
 
-        // ---- per symbol: its template, its first state, and its place in the laid-down order. The
-        // template holds the base value and the extra bits where the code's layout puts them, less
-        // the 1 that nbBits + 1 doubles by (see the states below).
-        int extraShift = code == SequenceCode.Offset ? 0 : 8;
-        int nbBitsShift = code == SequenceCode.Offset ? 8 : 0;
+        // ---- per symbol: its first state, and its place in the laid-down order.
         nint lowCount = 0;
         nint laid = 0;
         nint weighted = 0;
@@ -616,11 +630,8 @@ internal static class SequenceCodes
             nint count = Unsafe.Add(ref counts, s);
             nint sign = count >> 63;
             nint states = (count ^ sign) - sign;
-            nint symbolBase = (nint)Unsafe.Add(ref bases, s);
-            int symbolBits = Unsafe.Add(ref extraBits, s);
-            Unsafe.Add(ref templates, s) = ((ulong)symbolBase << 16) + ((ulong)symbolBits << extraShift) - (1UL << nbBitsShift);
             Unsafe.Add(ref next, s) = (ushort)states;
-            weighted += states * ((2 * symbolBase) + ((nint)1 << symbolBits) - 1);
+            weighted += states * (nint)Unsafe.Add(ref weights, s);
 
             // Below one unit: next in the list of the top cells, by a store whose index only moves
             // for such a symbol.
@@ -673,7 +684,7 @@ internal static class SequenceCodes
         nint stateBase = SequenceTableSet.Slot(code) - (2 * tableSize);
         nint bitsOffset = 63 - tableLog - 1;
         nint half = tableSize >> 1;
-        Span<ushort> histograms = stackalloc ushort[4 * 64];
+        Span<ushort> histograms = stackalloc ushort[4 * AlphabetRoom];
         histograms.Clear();
         // SAFETY: a cell holds a symbol of the code's alphabet, below the 64 counters of a histogram.
         ref ushort h = ref MemoryMarshal.GetReference(histograms);
@@ -685,12 +696,13 @@ internal static class SequenceCodes
             Unsafe.Add(ref h, 192 + Unsafe.Add(ref cells, u + 3))++;
         }
 
-        Span<ushort> secondNext = stackalloc ushort[MaxMatchLength + 1];
+        Span<ushort> secondNext = stackalloc ushort[AlphabetRoom];
         ref ushort next2 = ref MemoryMarshal.GetReference(secondNext);
-        for (nint s = 0; s < symbolCount; s++)
+        Debug.Assert(symbolCount <= AlphabetRoom && AlphabetRoom % Vector256<ushort>.Count == 0, "whole vectors within the counters");
+        for (nuint s = 0; s < (nuint)symbolCount; s += (nuint)Vector256<ushort>.Count)
         {
-            Unsafe.Add(ref next2, s) = (ushort)(Unsafe.Add(ref next, s) + Unsafe.Add(ref h, s) + Unsafe.Add(ref h, 64 + s)
-                + Unsafe.Add(ref h, 128 + s) + Unsafe.Add(ref h, 192 + s));
+            (Vector256.LoadUnsafe(ref next, s) + Vector256.LoadUnsafe(ref h, s) + Vector256.LoadUnsafe(ref h, 64 + s)
+                + Vector256.LoadUnsafe(ref h, 128 + s) + Vector256.LoadUnsafe(ref h, 192 + s)).StoreUnsafe(ref next2, s);
         }
 
         // SAFETY: the table takes two entries a state, 4 x half of them, which the entries hold (asserted

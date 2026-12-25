@@ -430,6 +430,70 @@ internal static unsafe class FseEncoder
     }
 
     /// <summary>
+    /// The size of the description <see cref="WriteNCount"/> would write, without writing it: without a
+    /// branch on whether a symbol is absent, a coin toss in a small block.
+    /// </summary>
+    public static nuint DescriptionSize(short* normalized, uint maxSymbolValue, uint tableLog)
+    {
+        // A symbol takes one bit more than the log2 of what remains, or as many when its count is low. The
+        // first absent symbol of a run is written as any other; the run's length then takes 2 bits, and 2
+        // more for every three symbols after the first. Of the run, all that counts is its place in those three.
+        uint bits = 4;
+        int remaining = (1 << (int)tableLog) + 1;
+        int run = 0;
+        for (nuint s = 0; s <= maxSymbolValue; s++)
+        {
+            int states = normalized[s];
+            int log = BitOperations.Log2((uint)remaining);
+            int width = log + (states + 1 < (2 << log) - 1 - remaining ? 0 : 1);
+            int absent = states == 0 ? -1 : 0;
+            int first = run == 0 ? -1 : 0;
+            int fourth = run == 3 ? -1 : 0;
+            bits += (uint)((width & (~absent | first)) + (2 & absent & (first | fourth)));
+            run = absent & ((run & ~fourth) + 1);
+            remaining -= Math.Abs(states);
+        }
+
+        nuint size = (bits + 7) >> 3;
+        AssertDescriptionSize(size, normalized, maxSymbolValue, tableLog);
+        return size;
+    }
+
+    /// <summary>
+    /// The least a description of <paramref name="present"/> symbols up to <paramref name="maxSymbolValue"/>
+    /// can take, in bits of whole bytes, whatever their counts.
+    /// </summary>
+    /// <remarks>
+    /// The first symbol takes the table's log at least; any other the log2 of what remains, which is one
+    /// more than the states left, at least one for it and one for each symbol after it: the sum of the
+    /// log2 of 2 up to the number of symbols, for which rounded down there is a closed form. The absent
+    /// ones take 2 bits for three.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint LeastDescriptionBits(uint present, uint maxSymbolValue, uint tableLog)
+    {
+        uint log = (uint)BitOperations.Log2(present);
+        uint logs = ((present + 1) * log) - (2u << (int)log) + 2;
+        uint absent = maxSymbolValue + 1 - present;
+        return (4 + tableLog + logs + (((2 * absent) + 2) / 3) + 7) & ~7u;
+    }
+
+    /// <summary>Asserts that <see cref="DescriptionSize"/> is what <see cref="WriteNCount"/> writes, and no less than <see cref="LeastDescriptionBits"/>.</summary>
+    [Conditional("DEBUG")]
+    private static void AssertDescriptionSize(nuint size, short* normalized, uint maxSymbolValue, uint tableLog)
+    {
+        byte* header = stackalloc byte[NCountBound];
+        uint present = 0;
+        for (uint s = 0; s <= maxSymbolValue; s++)
+        {
+            present += normalized[s] != 0 ? 1u : 0u;
+        }
+
+        Debug.Assert(size == WriteNCount(header, normalized, maxSymbolValue, tableLog), "the size of the description written");
+        Debug.Assert(LeastDescriptionBits(present, maxSymbolValue, tableLog) <= size << 3, "no description is smaller than the least");
+    }
+
+    /// <summary>
     /// Asserts that a distribution is one <see cref="BuildCTable"/> can spread without a check: a table of
     /// <see cref="MaxTableLog"/> bits at most, 256 symbols at most, counts that sum to the table's size.
     /// </summary>

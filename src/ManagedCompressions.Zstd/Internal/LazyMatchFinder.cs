@@ -154,12 +154,15 @@ internal static unsafe class LazyMatchFinder
         };
     }
 
-    /// <summary>The parser over rows, of the kind that the frame's table holds; an attached dictionary's have their tags beside.</summary>
+    /// <summary>
+    /// The parser over rows, of the kind that the frame's table holds; an attached dictionary's have their
+    /// tags beside whichever the frame's are.
+    /// </summary>
     private static nuint Rows<THash, TRow, TDictionary>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size, int depth)
         where THash : IMatchHash
         where TRow : IRowLog
         where TDictionary : IDictionaryMode =>
-        TDictionary.Mode != AttachedDictionary.Value && state.Tagged
+        state.Tagged
             ? ByDepth<PackedRowSearch<THash, TRow, TDictionary>>(ref state, store, rep, source, size, depth)
             : ByDepth<RowSearch<THash, TRow, TDictionary>>(ref state, store, rep, source, size, depth);
 
@@ -750,6 +753,22 @@ internal static unsafe class LazyMatchFinder
         return Count2Segments(ip + 4, repMatch + 4, iend, repMatchEnd, @base + prefixLowestIndex) + 4;
     }
 
+    /// <summary>
+    /// Whether a match in an attached dictionary may be longer than <paramref name="bestLength"/>, 3 at
+    /// least: its four bytes that end one past it are then the same. A match so close to the dictionary's
+    /// end that it goes on in the prefix is judged by its first four. The best must not reach the source's end.
+    /// </summary>
+    /// <remarks>
+    /// libzstd compares the first four of all, and so measures every match: as the frame's own rows, or its
+    /// chains, were searched before, few are any longer than what was found there.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool MayBeLonger(byte* ip, byte* match, nuint bestLength, byte* dictionaryEnd)
+    {
+        nuint last = match + bestLength + 1 <= dictionaryEnd ? bestLength - 3 : 0;
+        return Read32(match + last) == Read32(ip + last);
+    }
+
     /// <summary>libzstd's <c>ZSTD_highbit32</c> of an offset code, as the lazy parser weighs it.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int HighBit(nuint offBase) => BitOperations.Log2((uint)offBase);
@@ -933,6 +952,12 @@ internal readonly unsafe struct HashChainSearch<THash, TDictionary> : ILazySearc
     /// </summary>
     private static nuint SearchDictionary(ref MatchState state, byte* ip, byte* end, ref nuint offBase, nuint bestLength, uint attempts)
     {
+        if (ip + bestLength == end)
+        {
+            // None is longer.
+            return bestLength;
+        }
+
         MatchState* dictionary = state.Dictionary;
         uint* chainTable = dictionary->ChainTable;
         uint chainSize = 1u << dictionary->Parameters.ChainLog;
@@ -949,7 +974,7 @@ internal readonly unsafe struct HashChainSearch<THash, TDictionary> : ILazySearc
         for (; (matchIndex >= lowestIndex) & (attempts > 0); attempts--)
         {
             byte* match = dictionaryBase + matchIndex;
-            if (Read32(match) == Read32(ip))
+            if (LazyMatchFinder.MayBeLonger(ip, match, bestLength, dictionaryEnd))
             {
                 nuint length = Count2Segments(ip + 4, match + 4, end, dictionaryEnd, prefixStart) + 4;
                 if (length > bestLength)
@@ -1548,10 +1573,7 @@ internal readonly unsafe struct RowSearch<THash, TRow, TDictionary> : ILazySearc
         nuint dictionaryHash = 0;
         if (TDictionary.Mode == AttachedDictionary.Value)
         {
-            MatchState* dictionary = state.Dictionary;
-            dictionaryHash = (nuint)((Read64(ip) * state.RowHashMultiplier) >> (64 - (dictionary->RowHashLog + LazyMatchFinder.RowHashTagBits)));
-            nuint dictionaryRow = RowOf(dictionaryHash);
-            PrefetchRow(dictionary->TagTable, dictionary->HashTable, dictionaryRow, ref read, write: false);
+            dictionaryHash = DictionaryHash(ref state, ip, ref read);
         }
 
         // libzstd's ZSTD_row_update_internal: the positions before ip into their rows, then ip's
@@ -1684,10 +1706,18 @@ internal readonly unsafe struct RowSearch<THash, TRow, TDictionary> : ILazySearc
 
     /// <summary>
     /// The attached dictionary's row, with the attempts the frame's left: its own tables, of the same
-    /// row size, hashed without salt (<paramref name="hash"/>); its indices just below the prefix's.
+    /// row size, hashed without salt (<paramref name="hash"/>, <see cref="DictionaryHash"/>'s); its
+    /// indices just below the prefix's.
     /// </summary>
-    private static nuint SearchDictionary(ref MatchState state, byte* ip, byte* end, ref nuint offBase, nuint bestLength, uint attempts, nuint hash)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nuint SearchDictionary(ref MatchState state, byte* ip, byte* end, ref nuint offBase, nuint bestLength, uint attempts, nuint hash)
     {
+        if (ip + bestLength == end)
+        {
+            // None is longer.
+            return bestLength;
+        }
+
         nuint rowMask = ((nuint)1 << TRow.Log) - 1;
         MatchState* dictionary = state.Dictionary;
         nuint relativeRow = RowOf(hash);
@@ -1729,7 +1759,7 @@ internal readonly unsafe struct RowSearch<THash, TRow, TDictionary> : ILazySearc
         {
             uint matchIndex = candidates[k];
             byte* match = dictionaryBase + matchIndex;
-            if (Read32(match) != Read32(ip))
+            if (!LazyMatchFinder.MayBeLonger(ip, match, bestLength, dictionaryEnd))
             {
                 continue;
             }
@@ -1747,6 +1777,16 @@ internal readonly unsafe struct RowSearch<THash, TRow, TDictionary> : ILazySearc
         }
 
         return bestLength;
+    }
+
+    /// <summary>The hash of <paramref name="ip"/> in the attached dictionary's tables, its row there on its way.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static nuint DictionaryHash(ref MatchState state, byte* ip, ref uint read)
+    {
+        MatchState* dictionary = state.Dictionary;
+        nuint hash = (nuint)((Read64(ip) * state.RowHashMultiplier) >> (64 - (dictionary->RowHashLog + LazyMatchFinder.RowHashTagBits)));
+        PrefetchRow(dictionary->TagTable, dictionary->HashTable, RowOf(hash), ref read, write: false);
+        return hash;
     }
 
     public static void FillHashCache(ref MatchState state, uint index, byte* limit)

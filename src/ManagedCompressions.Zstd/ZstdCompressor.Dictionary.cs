@@ -143,7 +143,10 @@ public sealed unsafe partial class ZstdCompressor
         {
             uint dictionaryEnd = dictionary.State->End;
             bool hasContent = dictionary.ContentLength != 0;
-            BeginFrame(tables, source, sourceSize, longDistance, hasContent ? dictionaryEnd : WindowStartIndex, stream: stream, plainEntries: true);
+
+            // The rows of the frame and of the dictionary are searched one after the other: each may be of its kind.
+            bool plainEntries = !tables.UsesRowMatchFinder;
+            BeginFrame(tables, source, sourceSize, longDistance, hasContent ? dictionaryEnd : WindowStartIndex, stream: stream, plainEntries: plainEntries);
             if (hasContent)
             {
                 _matchState.LoadedDictEnd = _matchState.DictLimit;

@@ -133,16 +133,18 @@ public sealed partial class ZstdDecompressor
                 goto Execute;
             }
 
-            // An offset under 16 or a match over 16, by the sign of either difference: one branch.
-            if (((nint)(offset - 16) | (16 - matchLength)) < 0)
+            // An offset under 16 or a match over 32, by the sign of either difference: one branch. The second
+            // sixteen bytes are copied whether the match has them or not, which no processor predicts.
+            if (((nint)(offset - 16) | (32 - matchLength)) < 0)
             {
                 goto Execute;
             }
 
             AssertLiteralCopy(ref frameStart, ref fastLimit, ref litEnd, ref dst, ref lit, 16);
-            AssertMatchCopy(ref frameStart, ref fastLimit, ref matchStart, ref Unsafe.Subtract(ref matchStart, offset), 16);
+            AssertMatchCopy(ref frameStart, ref fastLimit, ref matchStart, ref Unsafe.Subtract(ref matchStart, offset), 32);
             Copy16(ref dst, ref lit);
             Copy16(ref matchStart, ref Unsafe.Subtract(ref matchStart, offset));
+            Copy16(ref Unsafe.Add(ref matchStart, 16), ref Unsafe.Add(ref Unsafe.Subtract(ref matchStart, offset), 16));
             dst = ref Unsafe.Add(ref matchStart, matchLength);
             lit = ref Unsafe.Add(ref lit, litLength);
             if (--s.NbSeq != 0)
@@ -263,6 +265,20 @@ public sealed partial class ZstdDecompressor
                 // or more back, else 16 at a time, else as a pattern: a copy of up to 32 bytes is one
                 // store, its loop not taken.
                 ref byte match = ref Unsafe.Subtract(ref matchStart, offset);
+
+                // With room for them at both ends, 64 bytes of each at once, whatever the lengths: how many
+                // steps of 32 they take is a branch no processor predicts.
+                if (offset >= 32
+                    && !Unsafe.IsAddressGreaterThan(ref Unsafe.Add(ref matchEnd, FirstCopy - WildCopyOverlength), ref fastLimit)
+                    && !Unsafe.IsAddressGreaterThan(ref Unsafe.Add(ref litAfter, FirstCopy - LiteralsMargin), ref litEnd))
+                {
+                    AssertLiteralCopy(ref frameStart, ref fastLimit, ref litEnd, ref dst, ref lit, Math.Max(Wide(litLength, 32), FirstCopy));
+                    WildCopyFrom64(ref dst, ref lit, litLength);
+                    AssertMatchCopy(ref frameStart, ref fastLimit, ref matchStart, ref match, Math.Max(Wide(matchLength, 32), FirstCopy));
+                    WildCopyFrom64(ref matchStart, ref match, matchLength);
+                    goto Executed;
+                }
+
                 AssertLiteralCopy(ref frameStart, ref fastLimit, ref litEnd, ref dst, ref lit, Wide(litLength, 32));
                 WildCopyWide(ref dst, ref lit, litLength);
                 if (offset >= 32)
@@ -282,6 +298,7 @@ public sealed partial class ZstdDecompressor
                 }
             }
 
+        Executed:
             dst = ref matchEnd;
             lit = ref litAfter;
             if (--s.NbSeq != 0)
@@ -333,6 +350,24 @@ public sealed partial class ZstdDecompressor
             i += 32;
         }
         while (i < length);
+    }
+
+    /// <summary>The bytes <see cref="WildCopyFrom64"/> copies whatever the length.</summary>
+    private const int FirstCopy = 64;
+
+    /// <summary>
+    /// <see cref="WildCopyWide"/>, <see cref="FirstCopy"/> bytes at least: writing, and reading, as many
+    /// from the start, or up to 31 past the end.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WildCopyFrom64(ref byte dst, ref byte src, nint length)
+    {
+        Unsafe.WriteUnaligned(ref dst, Unsafe.ReadUnaligned<Vector256<byte>>(ref src));
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, 32), Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref src, 32)));
+        if (length > FirstCopy)
+        {
+            WildCopyWide(ref Unsafe.Add(ref dst, FirstCopy), ref Unsafe.Add(ref src, FirstCopy), length - FirstCopy);
+        }
     }
 
     /// <summary>
