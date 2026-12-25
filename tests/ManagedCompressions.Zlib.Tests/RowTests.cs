@@ -102,6 +102,6 @@ public sealed class RowTests
         }
 
         string fingerprint = Convert.ToHexString(hash.GetHashAndReset());
-        Assert.True(fingerprint == "0046A281C7F55321FCC5A6D05BCB735E6C7AD70E54606BEA8256D44017E09DF4", $"Fingerprint {fingerprint}.");
+        Assert.True(fingerprint == "713AFB3724CCA051F63B590BA6A7862F67D070745E95EE8398615CBD0F313DD4", $"Fingerprint {fingerprint}.");
     }
 }

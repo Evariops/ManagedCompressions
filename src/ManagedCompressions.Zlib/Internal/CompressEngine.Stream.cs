@@ -104,7 +104,11 @@ internal sealed unsafe partial class CompressEngine
     internal int PositionShift
     {
         get => _base;
-        set => _base = value;
+        set
+        {
+            _base = value;
+            ClearQuick(int.MaxValue);
+        }
     }
 
     /// <summary>For the tests: the shift past which a slide brings the positions down.</summary>
@@ -123,7 +127,7 @@ internal sealed unsafe partial class CompressEngine
     public long StreamBytes => (_input?.Length ?? 0) + (_pending?.Length ?? 0);
 
     /// <summary>The memory the engine holds: its tables, its block's symbols and its streaming buffers.</summary>
-    public long RetainedBytes => (4L * _head.Length) + (4L * (_rows.Length + _longRows.Length)) + (9L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
+    public long RetainedBytes => (4L * _head.Length) + (2L * _quick.Length) + (4L * (_rows.Length + _longRows.Length)) + (9L * BlockSymbols) + (4L * (_three?.Length ?? 0)) + StreamBytes;
 
     /// <summary>Forgets the stream, written or not: the engine of a new one, which writes what a new engine writes.</summary>
     public void ResetStream()
@@ -143,6 +147,7 @@ internal sealed unsafe partial class CompressEngine
             _base = FirstBase;
         }
 
+        ClearQuick(int.MaxValue);
         _filled = 0;
         _position = 0;
         _blockStart = 0;
@@ -360,6 +365,11 @@ internal sealed unsafe partial class CompressEngine
         int delta = at - FirstBase;
         Lower(_head, delta);
         LowerRows(delta);
+        foreach (ref ushort position in _quick.AsSpan())
+        {
+            position -= (ushort)delta;
+        }
+
         if (_three is not null)
         {
             Lower(_three, delta);

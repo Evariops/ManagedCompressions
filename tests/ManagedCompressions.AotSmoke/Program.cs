@@ -54,9 +54,9 @@ internal static class Program
         ["zlib Deflate L0"] = "69a4ed1c47d05971",
         ["zlib Zlib L0"] = "e5a4298aaea9a238",
         ["zlib Gzip L0"] = "ea517e8b082afec1",
-        ["zlib Deflate L1"] = "05dd14e0cc22eeca",
-        ["zlib Zlib L1"] = "38c711b233faaa06",
-        ["zlib Gzip L1"] = "85b5ada00eaf61b7",
+        ["zlib Deflate L1"] = "2a103260349836db",
+        ["zlib Zlib L1"] = "c17e1c463c21d791",
+        ["zlib Gzip L1"] = "9d1248268445a332",
         ["zlib Deflate L4"] = "7c29335b34e14fec",
         ["zlib Zlib L4"] = "37401b04621230d7",
         ["zlib Gzip L4"] = "6b3e46105af93d21",
@@ -67,7 +67,7 @@ internal static class Program
         ["zlib Zlib L9"] = "d488a4e8f3a1370f",
         ["zlib Gzip L9"] = "05031d8c01ca2cdb",
         ["zlib Gzip L6 threads"] = "2bb9d15a7d984610",
-        ["zlib stream Fastest"] = "a1838a0c48b1288d",
+        ["zlib stream Fastest"] = "e580e63d70869280",
         ["zlib stream Optimal"] = "a2f9e10b2e6d6855",
     };
 

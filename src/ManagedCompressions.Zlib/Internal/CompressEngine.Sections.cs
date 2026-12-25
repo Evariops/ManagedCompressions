@@ -47,6 +47,7 @@ internal sealed unsafe partial class CompressEngine
         fixed (byte* dst = &MemoryMarshal.GetReference(destination))
         {
             var o = new BitOutput(dst, dst + destination.Length);
+            ClearQuick(source.Length);
             Record(src, history, source.Length);
             Invariant.Require(WriteBlocks(ref o, src, history, source.Length, last));
             if (last)
@@ -104,7 +105,11 @@ internal sealed unsafe partial class CompressEngine
         int baseShift = _base;
         fixed (int* three = _three)
         {
-            if (Config.Ways != 0)
+            if (Config.Quick)
+            {
+                RecordQuick(src, limit);
+            }
+            else if (Config.Ways != 0)
             {
                 RecordInBuckets(src, limit);
             }

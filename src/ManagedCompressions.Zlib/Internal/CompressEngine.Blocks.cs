@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -137,6 +138,12 @@ internal sealed unsafe partial class CompressEngine
         for (int symbol = 0; symbol < 29; symbol++)
         {
             int codeLength = literalLengths[257 + symbol];
+            if (codeLength == 0)
+            {
+                // Not in the block.
+                continue;
+            }
+
             uint code = literalCodes[257 + symbol];
             uint bitCount = (uint)(codeLength + LengthExtra[symbol]);
             int first = LengthBase[symbol] - 3;
@@ -147,10 +154,17 @@ internal sealed unsafe partial class CompressEngine
             }
         }
 
-        uint* literal = stackalloc uint[256];
-        for (int v = 0; v < 256; v++)
+        // Each literal's code, and its length in each byte from bit 32 (Three): eight at a time, as a small
+        // block takes most of its time to set up.
+        ulong* literal = stackalloc ulong[256];
+        Vector256<byte> fourTimes = Vector256.Create((byte)0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 23, 23, 23, 23);
+        for (int v = 0; v < 256; v += 8)
         {
-            literal[v] = ((uint)literalCodes[v] << 5) | literalLengths[v];
+            Vector256<uint> codes = Vector256.WidenLower(Vector128.Create(literalCodes.Slice(v, 8)).ToVector256Unsafe());
+            Vector256<byte> eight = Vector256.Create(BinaryPrimitives.ReadUInt64LittleEndian(literalLengths.Slice(v, 8))).AsByte();
+            Vector256<uint> lengths = Vector256.Shuffle(eight, fourTimes).AsUInt32();
+            (Vector256.WidenLower(codes) | (Vector256.WidenLower(lengths) << 32)).Store(literal + v);
+            (Vector256.WidenUpper(codes) | (Vector256.WidenUpper(lengths) << 32)).Store(literal + v + 4);
         }
 
         uint* distance = stackalloc uint[30];
@@ -159,79 +173,142 @@ internal sealed unsafe partial class CompressEngine
             distance[s] = ((uint)distanceCodes[s] << 5) | distanceLengths[s];
         }
 
-        // In a local, whose fields the JIT keeps in registers.
-        BitOutput o = output;
         byte* run = Pointer(_literals);
+        byte* literalsEnd = run + _literalCount;
         ulong* match = Pointer(_matches);
         ulong* matchEnd = match + _matchCount;
+
+        // In locals, which the JIT keeps in registers.
+        BitOutput o = output;
+        byte* next = o.Next;
+        ulong bits = o.Bits;
+        int count = o.Count;
         for (; match < matchEnd; match++)
         {
             ulong m = *match;
-            byte* runEnd = run + (int)(m >> 32);
-            WriteLiterals(ref o, run, runEnd, literal);
-            run = runEnd;
+            nint left = (nint)(m >> 32);
 
-            uint entry = lengthCodes[(byte)m];
-            ulong value = entry >> 5;
-            int valueBits = (int)(entry & 0x1F);
-
-            // The distance's symbol and extra bits, from the position of its highest bit.
-            uint dm = (uint)m >> 8;
-            int symbol = (int)dm;
-            int extraCount = 0;
-            if (dm >= 4)
+            // SAFETY: a literal takes 15 bits at most, a match 48, and each write stores eight bytes from the
+            // first that is not whole: with this room, all of them fit. The last matches go the way below.
+            if (o.End - next < (2 * left) + 24)
             {
-                int top = BitOperations.Log2(dm);
-                extraCount = top - 1;
-                symbol = (top << 1) + (int)((dm >> extraCount) & 1);
+                break;
             }
 
-            uint code = distance[symbol];
-            int codeLength = (int)(code & 0x1F);
-            value |= ((code >> 5) | ((ulong)(dm & ((1u << extraCount) - 1)) << codeLength)) << valueBits;
-            valueBits += codeLength + extraCount;
-            o.Write(value, valueBits);
+            // The literals before the match: three at a time, then those that remain, none to three, in one
+            // write whatever their number, which no processor predicts.
+            ulong value;
+            uint sums;
+            int length;
+            for (; left > 3; left -= 3)
+            {
+                value = Three(literal, run, out sums);
+                length = (int)(sums >> 24);
+                bits |= value << count;
+                count += length;
+                Unsafe.WriteUnaligned(next, bits);
+                next += count >> 3;
+                bits >>= count & 56;
+                count &= 7;
+                run += 3;
+            }
+
+            value = Three(literal, run, out sums);
+            length = (byte)((ulong)sums >> (int)(8 * left));
+            bits |= (value & ((1UL << length) - 1)) << count;
+            count += length;
+            Unsafe.WriteUnaligned(next, bits);
+            next += count >> 3;
+            bits >>= count & 56;
+            count &= 7;
+            run += left;
+
+            value = MatchCode(m, lengthCodes, distance, out length);
+            bits |= value << count;
+            count += length;
+            Unsafe.WriteUnaligned(next, bits);
+            next += count >> 3;
+            bits >>= count & 56;
+            count &= 7;
         }
 
-        WriteLiterals(ref o, run, Pointer(_literals) + _literalCount, literal);
+        o.Next = next;
+        o.Bits = bits;
+        o.Count = count;
+        for (; match < matchEnd; match++)
+        {
+            byte* runEnd = run + (int)(*match >> 32);
+            WriteLiterals(ref o, run, runEnd, literal);
+            run = runEnd;
+            ulong value = MatchCode(*match, lengthCodes, distance, out int length);
+            o.Write(value, length);
+        }
+
+        WriteLiterals(ref o, run, literalsEnd, literal);
 
         // The end of the block.
         Put(ref o, (uint)(literalCodes[256]), literalLengths[256]);
         output = o;
     }
 
-    /// <summary>The codes of the literals from <paramref name="run"/> to <paramref name="end"/>, three to a write: 45 bits at most.</summary>
+    /// <summary>
+    /// The codes of the next three literals, one above the other, 45 bits at most; and, in the bytes of
+    /// <paramref name="sums"/>, the bits that none, one, two and three of them take. The block's literals
+    /// have room past the last for those read in vain.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void WriteLiterals(ref BitOutput o, byte* run, byte* end, uint* codes)
+    private static ulong Three(ulong* codes, byte* run, out uint sums)
     {
-        while (end - run >= 3)
+        ulong first = codes[run[0]];
+        ulong second = codes[run[1]];
+        ulong third = codes[run[2]];
+        ulong lengths = ((first >> 32) << 8) + ((second >> 32) << 16) + ((third >> 32) << 24);
+        sums = (uint)lengths;
+        return (uint)first | ((ulong)(uint)second << (int)(first >> 56)) | ((ulong)(uint)third << (int)(lengths >> 16));
+    }
+
+    /// <summary>
+    /// The code of a match (<see cref="Gathered.Match"/>): its length's and its extra bits, its distance's and
+    /// its own; and the <paramref name="count"/> of its bits, 48 at most.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong MatchCode(ulong match, uint* lengthCodes, uint* distanceCodes, out int count)
+    {
+        uint entry = lengthCodes[(byte)match];
+        count = (int)(entry & 0x1F);
+
+        // The distance's symbol and extra bits, from the position of its highest bit.
+        uint distance = (uint)match >> 8;
+        int symbol = (int)distance;
+        int extraCount = 0;
+        if (distance >= 4)
         {
-            uint first = codes[run[0]];
-            uint second = codes[run[1]];
-            uint third = codes[run[2]];
-            int count = (int)(first & 0x1F);
-            ulong value = first >> 5;
-            value |= (ulong)(second >> 5) << count;
-            count += (int)(second & 0x1F);
-            value |= (ulong)(third >> 5) << count;
-            count += (int)(third & 0x1F);
-            o.Write(value, count);
-            run += 3;
+            int top = BitOperations.Log2(distance);
+            extraCount = top - 1;
+            symbol = (top << 1) + (int)((distance >> extraCount) & 1);
         }
 
-        if (run < end)
-        {
-            uint first = codes[run[0]];
-            int count = (int)(first & 0x1F);
-            ulong value = first >> 5;
-            if (run + 1 < end)
-            {
-                uint second = codes[run[1]];
-                value |= (ulong)(second >> 5) << count;
-                count += (int)(second & 0x1F);
-            }
+        uint code = distanceCodes[symbol];
+        int codeLength = (int)(code & 0x1F);
+        ulong value = (entry >> 5) | (((code >> 5) | ((ulong)(distance & ((1u << extraCount) - 1)) << codeLength)) << count);
+        count += codeLength + extraCount;
+        return value;
+    }
 
-            o.Write(value, count);
+    /// <summary>The codes of the literals from <paramref name="run"/> to <paramref name="end"/>, three to a write.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteLiterals(ref BitOutput o, byte* run, byte* end, ulong* codes)
+    {
+        for (; end - run >= 3; run += 3)
+        {
+            ulong value = Three(codes, run, out uint sums);
+            o.Write(value, (int)(sums >> 24));
+        }
+
+        for (; run < end; run++)
+        {
+            ulong code = codes[*run];
+            o.Write((uint)code, (int)(code >> 56));
         }
     }
 

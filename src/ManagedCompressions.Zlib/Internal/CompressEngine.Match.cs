@@ -9,10 +9,11 @@ namespace ManagedCompressions.Zlib.Internal;
 
 /// <summary>
 /// The search for matches: a hash of the next four bytes leads to the last positions that had the same
-/// hash, side by side rather than in a chain as RFC 1951 (section 4) describes: in a bucket of four at most
+/// hash, side by side rather than in a chain as RFC 1951 (section 4) describes: in a bucket of two or four
 /// (<see cref="Buckets(byte*, int, int, int)"/>) or, from level 4, in a row
 /// (<see cref="Rows{TDepth}(byte*, int, int, int)"/>). The levels differ in how many they look at and whether
-/// they wait a byte or two for a longer match.
+/// they wait a byte or two for a longer match. Level 1 has one position a hash, and a loop of its own
+/// (<see cref="Quick"/>).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -40,9 +41,10 @@ internal sealed unsafe partial class CompressEngine
     /// which it does not wait a byte for a longer match; whether it also looks for matches of three bytes,
     /// through a table of the last position of each three bytes, near enough for their distance to be worth
     /// it; and whether it searches rows of seven bytes too, and waits a second byte. Or, all else unused, the
-    /// positions of its buckets (<see cref="Buckets(byte*, int, int, int)"/>).
+    /// positions of its buckets (<see cref="Buckets(byte*, int, int, int)"/>), or that it is the quickest
+    /// (<see cref="Quick"/>).
     /// </summary>
-    private readonly record struct MatchConfig(int Candidates, int Nice, int Good, int LazyLimit, bool ThreeBytes = false, bool Deep = false, int Ways = 0)
+    private readonly record struct MatchConfig(int Candidates, int Nice, int Good, int LazyLimit, bool ThreeBytes = false, bool Deep = false, int Ways = 0, bool Quick = false)
     {
         /// <summary>Whether the level searches rows (<see cref="Rows{TDepth}(byte*, int, int, int)"/>).</summary>
         public bool Rows => Candidates != 0;
@@ -51,13 +53,13 @@ internal sealed unsafe partial class CompressEngine
     /// <remarks>
     /// Set on silesia.tar and GitHub's JSON records against zlib-ng at the same level, the zlib .NET ships
     /// (bench/results/x64/zlib-levels.md). On a sample of silesia.tar (x64, AVX-512), levels 1 to 3 write
-    /// 17, 1.1 and 0.6 % less than its, level 1 of which has fixed codes only, at 1.2, 1.5 and 1.4 times its
-    /// speed; levels 4 to 9, from 0.2 % more to 0.7 % less, at 1.5 to 2.7 times its speed.
+    /// 16, 1.1 and 0.6 % less than its, level 1 of which has fixed codes only, at 1.5 times its speed; levels
+    /// 4 to 9, from 0.2 % more to 0.7 % less, at 1.5 to 2.7 times its speed.
     /// </remarks>
     private static readonly MatchConfig[] Configs =
     [
         default,
-        default(MatchConfig) with { Ways = 1 },
+        default(MatchConfig) with { Quick = true },
         default(MatchConfig) with { Ways = 2 },
         default(MatchConfig) with { Ways = 4 },
         new(Candidates: 8, Nice: 32, Good: 8, LazyLimit: 8),

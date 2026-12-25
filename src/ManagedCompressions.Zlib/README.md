@@ -212,14 +212,21 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
 ## How it works
 
 - **The compressor.** A hash of four bytes picks the last positions that share it, side by side rather than
-  in a chain, whose every link is a load that waits on the one before: a bucket of one, two or four at levels
-  1 to 3; from level 4 on, a row of 16, one line of cache, each position with a byte more of its hash above
+  in a chain, whose every link is a load that waits on the one before: a bucket of two or four at levels 2
+  and 3; from level 4 on, a row of 16, one line of cache, each position with a byte more of its hash above
   it, so that one vector comparison leaves the few that are in the window and worth a look. Level 9 has rows
   of 32 for a hash of seven bytes too, where the longer matches are not crowded out by those of four. The
   positions in the tables are
   shifted from stream to stream by more than the window, so that what an earlier stream left is always too
-  far back to be taken and nothing is cleared between streams. The code lengths of a block come from Moffat and Katajainen's in-place calculation of a
-  minimum-redundancy code (1995), limited to 15 bits as the JPEG standard's annex K.3 limits its codes.
+  far back to be taken and nothing is cleared between streams.
+- **Level 1** has a loop of its own: one position for each hash of six bytes, the next position read and
+  hashed before the current one's bytes are compared, as whether they match is a branch no processor
+  predicts. Its table holds 16 bits a position, so that it stays in the L1 cache, and is cleared for each
+  stream, in a size for its content.
+- **A block's codes.** The code lengths of a block come from Moffat and Katajainen's in-place calculation of a
+  minimum-redundancy code (1995), limited to 15 bits as the JPEG standard's annex K.3 limits its codes. The
+  literals before a match, whose number no processor predicts either, are written without a branch on it up
+  to three.
 - **Tables.** A prefix code decodes through a table indexed by the next 10 bits of the stream (8 for
   distances), and for the longer codes, subtables indexed by the bits after them. The table of a dynamic
   block is filled only as far as its longest code needs, then copied onto itself: a block of a few

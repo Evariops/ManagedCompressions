@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zlib.Internal;
@@ -81,10 +82,10 @@ internal sealed unsafe partial class CompressEngine
 
     /// <summary>
     /// The block being gathered, pinned: its literals one after the other, and a word a match
-    /// (<see cref="Gathered.Match"/>), the literals before it among its bits. Eight bytes past the literals
-    /// take the excess of <see cref="CopyLiterals"/>'s last store.
+    /// (<see cref="Gathered.Match"/>), the literals before it among its bits. Sixteen bytes past the literals
+    /// take the excess of <see cref="CopyLiterals16"/>'s last store.
     /// </summary>
-    private readonly byte[] _literals = GC.AllocateUninitializedArray<byte>(BlockSymbols + sizeof(ulong), pinned: true);
+    private readonly byte[] _literals = GC.AllocateUninitializedArray<byte>(BlockSymbols + Vector128<byte>.Count, pinned: true);
     private readonly ulong[] _matches = GC.AllocateUninitializedArray<ulong>(BlockSymbols, pinned: true);
     private int _literalCount;
     private int _matchCount;
@@ -113,7 +114,7 @@ internal sealed unsafe partial class CompressEngine
         MemoryLevel = memoryLevel;
         Strategy = strategy;
         Config = Configs[Level];
-        int hashBits = Math.Min(MemoryLevel + 7, Config.Ways == 1 ? 15 : 16);
+        int hashBits = Math.Min(MemoryLevel + 7, 16);
         _rowBits = Math.Min(MemoryLevel + 4, 12);
         if (Config.Rows)
         {
@@ -121,11 +122,13 @@ internal sealed unsafe partial class CompressEngine
             _longRows = Config.Deep ? AllocateRows(1 << (_rowBits - 1), lines: 2) : [];
         }
 
-        _head = Config.Rows ? [] : new int[1 << hashBits];
+        _head = Config.Ways != 0 ? new int[1 << hashBits] : [];
+        _quick = Config.Quick ? new ushort[1 << Math.Min(MemoryLevel + 6, QuickMaxBits)] : [];
         _hashShift = 32 - hashBits;
         _three = Config.ThreeBytes ? new int[1 << ThreeTableBits] : null;
         _maxDistance = (1 << WindowLog) - 1;
         _base = FirstBase;
+        ClearQuick(int.MaxValue);
     }
 
     public ZlibFormat Format { get; }
@@ -161,6 +164,7 @@ internal sealed unsafe partial class CompressEngine
         fixed (byte* dst = &MemoryMarshal.GetReference(destination))
         {
             var o = new BitOutput(dst, dst + destination.Length);
+            ClearQuick(source.Length);
             written = Compress(src, source.Length, ref o) ? (int)(o.Next - dst) : -1;
         }
 
@@ -276,6 +280,7 @@ internal sealed unsafe partial class CompressEngine
     {
         ZlibStrategy.HuffmanOnly => Literals(src, position, stop, end),
         ZlibStrategy.RunLengthEncoding => Runs(src, position, stop, end),
+        _ when Config.Quick => Quick(src, position, stop, end),
         _ when Config.Ways != 0 => Buckets(src, position, stop, end),
         _ when deep => Rows<FourAndSevenBytes>(src, position, stop, end),
         _ => Rows<FourBytes>(src, position, stop, end),
