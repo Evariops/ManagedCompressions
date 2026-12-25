@@ -81,6 +81,9 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
     /// <summary>The first room for a block gathered: it doubles from there as the block's bytes arrive.</summary>
     private const int MinBlockBuffer = 64 << 10;
 
+    /// <summary>The bytes of a header of <see cref="MinHeaderSize"/> bytes, among eight.</summary>
+    private const ulong ShortestHeader = (1UL << (8 * MinHeaderSize)) - 1;
+
     /// <summary>The frame header, gathered across calls.</summary>
     private readonly byte[] _header = new byte[MaxHeaderSize];
 
@@ -92,6 +95,12 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
     private int _smallLength;
     private Lz4FrameInfo _info;
     private bool _hasInfo;
+
+    /// <summary>
+    /// The shortest header, of <see cref="MinHeaderSize"/> bytes, that <see cref="_info"/> was last read
+    /// from; zero, which no header is, when it was read from anything else.
+    /// </summary>
+    private ulong _knownHeader;
 
     // The frame being decoded.
     private bool _legacy;
@@ -300,6 +309,7 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
         _legacy = false;
         _checkSize = false;
         _shortBlocks = false;
+        _knownHeader = 0;
 
         // A legacy frame has neither: one after a frame that had them hashes nothing for them.
         _blockChecksum = false;
@@ -768,6 +778,16 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
             return false;
         }
 
+        // Frames that follow one another most often have the same header: once valid, always valid.
+        ulong header = rest.Length >= sizeof(ulong) ? BinaryPrimitives.ReadUInt64LittleEndian(rest) & ShortestHeader : 0;
+        if (header == _knownHeader && header != 0)
+        {
+            StartContent();
+            _knownHeader = header;
+            BeginFrame();
+            return true;
+        }
+
         byte flg = rest[4];
         int length = HeaderLength(flg);
         if (CheckFlags(flg) != Lz4Error.None
@@ -779,6 +799,7 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
 
         StartContent();
         _info = info;
+        _knownHeader = length == MinHeaderSize ? header : 0;
         BeginFrame();
         return true;
     }
