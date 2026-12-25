@@ -80,6 +80,7 @@ public sealed unsafe partial class ZstdCompressor
                     _matchState.NextToUpdate = _matchState.LowLimit;
                 }
 
+                SweepEntryTags((uint)block.Start + (uint)(src - _matchState.Base), (uint)block.Size);
                 if (block.Sequences.Length + block.Literals.Length == 0)
                 {
                     continue;

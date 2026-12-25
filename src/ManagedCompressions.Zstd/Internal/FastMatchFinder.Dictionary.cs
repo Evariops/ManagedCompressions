@@ -227,20 +227,31 @@ internal static unsafe partial class FastMatchFinder
     /// <summary>The block's sequences, with an extDict below the prefix, by minimum match length.</summary>
     /// <returns>The size of the literals after the last sequence.</returns>
     public static nuint CompressBlockExtDict(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size) =>
+        state.Tagged
+            ? CompressBlockExtDict<EntryTags>(ref state, store, rep, source, size)
+            : CompressBlockExtDict<NoEntryTags>(ref state, store, rep, source, size);
+
+    private static nuint CompressBlockExtDict<TTags>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size)
+        where TTags : IEntryTags =>
         state.Parameters.MinMatch switch
         {
-            5 => CompressBlockExtDict<Hash5>(ref state, store, rep, source, size),
-            6 => CompressBlockExtDict<Hash6>(ref state, store, rep, source, size),
-            7 => CompressBlockExtDict<Hash7>(ref state, store, rep, source, size),
-            _ => CompressBlockExtDict<Hash4>(ref state, store, rep, source, size),
+            5 => CompressBlockExtDict<Hash5, TTags>(ref state, store, rep, source, size),
+            6 => CompressBlockExtDict<Hash6, TTags>(ref state, store, rep, source, size),
+            7 => CompressBlockExtDict<Hash7, TTags>(ref state, store, rep, source, size),
+            _ => CompressBlockExtDict<Hash4, TTags>(ref state, store, rep, source, size),
         };
 
     /// <summary>
     /// libzstd's <c>ZSTD_compressBlock_fast_extDict_generic</c>: the search of four positions at a
     /// time, the repeat offset tried two ahead, one table over both segments.
     /// </summary>
-    private static nuint CompressBlockExtDict<THash>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size)
+    /// <remarks>
+    /// A candidate is its entry less the tag its position would have (<see cref="EntryTags"/>): its index when
+    /// the tags are the same, and otherwise one that is not between the window's start and the position.
+    /// </remarks>
+    private static nuint CompressBlockExtDict<THash, TTags>(ref MatchState state, SequenceStore store, uint* rep, byte* source, nuint size)
         where THash : IMatchHash
+        where TTags : IEntryTags
     {
         const nuint StepIncrement = 1 << (SearchStrength - 1);
         CompressionParameters parameters = state.Parameters;
@@ -321,7 +332,7 @@ internal static unsafe partial class FastMatchFinder
 
         hash0 = THash.Hash(Read64(ip0), hashLog);
         hash1 = THash.Hash(Read64(ip1), hashLog);
-        index = hashTable[hash0];
+        index = hashTable[hash0] - TTags.Short(Read32(ip0));
 
         do
         {
@@ -332,7 +343,7 @@ internal static unsafe partial class FastMatchFinder
                 byte* repMatch = InSegment(@base, dictDelta, repIndex, prefixStartIndex);
                 uint repValue = ((prefixStartIndex - repIndex >= 4) & (offset1 > 0)) ? Read32(repMatch) : Read32(ip2) ^ 1;
                 current0 = (uint)(ip0 - @base);
-                hashTable[hash0] = current0;
+                hashTable[hash0] = current0 + TTags.Short(Read32(ip0));
                 if (Read32(ip2) == repValue)
                 {
                     ip0 = ip2;
@@ -347,26 +358,26 @@ internal static unsafe partial class FastMatchFinder
                 }
             }
 
-            if (Read32(ip0) == (index >= dictStartIndex ? Read32(InSegment(@base, dictDelta, index, prefixStartIndex)) : Read32(ip0) ^ 1))
+            if (Read32(ip0) == (current0 - index <= current0 - dictStartIndex ? Read32(InSegment(@base, dictDelta, index, prefixStartIndex)) : Read32(ip0) ^ 1))
             {
                 goto Offset;
             }
 
-            index = hashTable[hash1];
+            index = hashTable[hash1] - TTags.Short(Read32(ip1));
             hash0 = hash1;
             hash1 = THash.Hash(Read64(ip2), hashLog);
             ip0 = ip1;
             ip1 = ip2;
             ip2 = ip3;
             current0 = (uint)(ip0 - @base);
-            hashTable[hash0] = current0;
+            hashTable[hash0] = current0 + TTags.Short(Read32(ip0));
 
-            if (Read32(ip0) == (index >= dictStartIndex ? Read32(InSegment(@base, dictDelta, index, prefixStartIndex)) : Read32(ip0) ^ 1))
+            if (Read32(ip0) == (current0 - index <= current0 - dictStartIndex ? Read32(InSegment(@base, dictDelta, index, prefixStartIndex)) : Read32(ip0) ^ 1))
             {
                 goto Offset;
             }
 
-            index = hashTable[hash1];
+            index = hashTable[hash1] - TTags.Short(Read32(ip1));
             hash0 = hash1;
             hash1 = THash.Hash(Read64(ip2), hashLog);
             ip0 = ip1;
@@ -416,14 +427,14 @@ internal static unsafe partial class FastMatchFinder
         anchor = ip0;
         if (ip1 < ip0)
         {
-            hashTable[hash1] = (uint)(ip1 - @base);
+            hashTable[hash1] = (uint)(ip1 - @base) + TTags.Short(Read32(ip1));
         }
 
         if (ip0 <= ilimit)
         {
             // Complementary insertion: current0 + 2 could be past the end - 8.
-            hashTable[THash.Hash(Read64(@base + current0 + 2), hashLog)] = current0 + 2;
-            hashTable[THash.Hash(Read64(ip0 - 2), hashLog)] = (uint)(ip0 - 2 - @base);
+            Insert<THash, TTags>(hashTable, hashLog, @base, @base + current0 + 2);
+            Insert<THash, TTags>(hashTable, hashLog, @base, ip0 - 2);
 
             // The second repeat offset, at once.
             while (ip0 <= ilimit)
@@ -436,7 +447,7 @@ internal static unsafe partial class FastMatchFinder
                     nuint repLength2 = Count2Segments(ip0 + 4, repMatch2 + 4, iend, repEnd2, prefixStart) + 4;
                     (offset1, offset2) = (offset2, offset1);
                     SequenceStore.StoreOnly(ref sequence, counts, 0, RepeatCode1, repLength2);
-                    hashTable[THash.Hash(Read64(ip0), hashLog)] = (uint)(ip0 - @base);
+                    Insert<THash, TTags>(hashTable, hashLog, @base, ip0);
                     ip0 += repLength2;
                     anchor = ip0;
                     continue;

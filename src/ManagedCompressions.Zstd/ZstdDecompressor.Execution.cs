@@ -33,6 +33,15 @@ public sealed partial class ZstdDecompressor
         public nint LiteralLengthState;
         public nint MatchLengthState;
         public nint OffsetState;
+
+        /// <summary>
+        /// Whether the fast loop left the three states' entries (<see cref="LiteralLengthEntry"/> and the
+        /// two after it) rather than the states, which are then stale.
+        /// </summary>
+        public bool Loaded;
+        public ulong LiteralLengthEntry;
+        public ulong MatchLengthEntry;
+        public ulong OffsetEntry;
         public nuint Rep0;
         public nuint Rep1;
         public nuint Rep2;
@@ -886,9 +895,10 @@ public sealed partial class ZstdDecompressor
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void DecodeSequence(ref SequenceState s, nint nbSeq, out nint litLength, out nint matchLength, out nuint offset)
     {
-        ulong llEntry = SeqEntry.Load(ref s.Tables, s.LiteralLengthState);
-        ulong mlEntry = SeqEntry.Load(ref s.Tables, s.MatchLengthState);
-        ulong ofEntry = SeqEntry.Load(ref s.Tables, s.OffsetState);
+        ulong llEntry = s.Loaded ? s.LiteralLengthEntry : SeqEntry.Load(ref s.Tables, s.LiteralLengthState);
+        ulong mlEntry = s.Loaded ? s.MatchLengthEntry : SeqEntry.Load(ref s.Tables, s.MatchLengthState);
+        ulong ofEntry = s.Loaded ? s.OffsetEntry : SeqEntry.Load(ref s.Tables, s.OffsetState);
+        s.Loaded = false;
         nint llBits = SeqEntry.LengthExtraBits(llEntry);
         nint mlBits = SeqEntry.LengthExtraBits(mlEntry);
         nint ofBits = SeqEntry.OffsetExtraBits(ofEntry);

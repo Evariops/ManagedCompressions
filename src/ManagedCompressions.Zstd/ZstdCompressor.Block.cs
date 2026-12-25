@@ -98,6 +98,7 @@ public sealed unsafe partial class ZstdCompressor
     /// <c>ZSTD_indexTooCloseToMax</c> decides, or when the dictionary loaded would take them past it;
     /// and the stream keeps <see cref="_nextIndex"/> at the window's end as its chunks arrive.
     /// </param>
+    /// <param name="plainEntries">Whether a dictionary's tables are to be copied or searched beside, whose entries are not tagged as <see cref="EntryTags"/>.</param>
     /// <remarks>
     /// A dictionary loaded from a high index would end past the limit: past 4 GiB for one larger than
     /// libzstd's <c>ZSTD_CHUNKSIZE_MAX</c>, which wrapped its end and read its tables' positions outside
@@ -106,7 +107,7 @@ public sealed unsafe partial class ZstdCompressor
     /// (<c>ZSTD_overflowCorrectIfNeeded</c>); a frame started low writes what a new encoder writes in both.
     /// </remarks>
     private void BeginFrame(
-        CompressionParameters parameters, byte* source, int sourceSize, bool longDistance, uint minimumStart = WindowStartIndex, ulong loadedIndices = 0, bool stream = false)
+        CompressionParameters parameters, byte* source, int sourceSize, bool longDistance, uint minimumStart = WindowStartIndex, ulong loadedIndices = 0, bool stream = false, bool plainEntries = false)
     {
         _parameters = parameters;
         _frameParameters = parameters;
@@ -119,11 +120,19 @@ public sealed unsafe partial class ZstdCompressor
         bool rows = parameters.UsesRowMatchFinder;
         int hashSize = 1 << parameters.HashLog;
         int chainSize = parameters.Strategy == Strategy.Fast || rows ? 0 : 1 << parameters.ChainLog;
-        int tagSize = rows ? hashSize : 0;
         int hashLog3 = parameters.Strategy >= Strategy.BinaryTreeOptimal && parameters.MinMatch == 3
             ? Math.Min(OptimalMatchFinder.HashLog3Max, parameters.WindowLog)
             : 0;
         int hashSize3 = hashLog3 == 0 ? 0 : 1 << hashLog3;
+        bool tagged = !plainEntries && EntryTags.Fit(parameters) && !FiltersMatches();
+        int tagSize = rows && !tagged ? hashSize : 0;
+        if (_entriesTagged && !tagged)
+        {
+            // Entries whose tags an index alone would be mistaken for: none is valid.
+            _hashTableValid = 0;
+            _chainTableValid = 0;
+        }
+
         uint* hashTable = Reserve(ref _hashTable, ref _hashTableValid, hashSize, restart);
         uint* chainTable = Reserve(ref _chainTable, ref _chainTableValid, chainSize, restart);
         byte* tagTable = Tables.Reserve(ref _tagTable, tagSize, restart);
@@ -156,9 +165,10 @@ public sealed unsafe partial class ZstdCompressor
             _overflowCorrections = 0;
         }
 
-        new Span<uint>(_hashCache, LazyMatchFinder.RowHashCacheSize).Clear();
-        _rowHashSalt = NextSalt(_rowHashSalt);
         uint start = Math.Max(_nextIndex, minimumStart);
+        BeginEntryTags(tagged, hashTable, hashSize, chainTable, chainSize, start, restart);
+        new Span<uint>(_hashCache, LazyMatchFinder.PackedRowHashCacheSize).Clear();
+        _rowHashSalt = NextSalt(_rowHashSalt);
         _matchState = new MatchState
         {
             Base = source - start,
@@ -176,6 +186,7 @@ public sealed unsafe partial class ZstdCompressor
             RowHashLog = parameters.HashLog - Math.Clamp(parameters.SearchLog, 4, 6),
             RowHashSalt = _rowHashSalt,
             Parameters = parameters,
+            Tagged = tagged,
         };
 
         _nextIndex = stream ? start : start + (uint)sourceSize + shift;
@@ -187,7 +198,7 @@ public sealed unsafe partial class ZstdCompressor
     /// The salt of a frame's row hashes after <paramref name="salt"/>, the last one's: a step of
     /// SplitMix64, whose every bit changes, those the rows and tags take with them.
     /// </summary>
-    private static ulong NextSalt(ulong salt)
+    internal static ulong NextSalt(ulong salt)
     {
         ulong z = salt + 0x9E3779B97F4A7C15;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9;
@@ -235,6 +246,8 @@ public sealed unsafe partial class ZstdCompressor
             {
                 _matchState.NextToUpdate = _matchState.LowLimit;
             }
+
+            SweepEntryTags((uint)(ip - _matchState.Base), (uint)blockSize);
 
             int blockTotal;
             if (PostSplitterEnabled)
@@ -515,7 +528,7 @@ public sealed unsafe partial class ZstdCompressor
         bool rows = parameters.UsesRowMatchFinder;
         Tables.AssertHolds(_hashTable, _matchState.HashTable, 1 << parameters.HashLog);
         Tables.AssertHolds(_chainTable, _matchState.ChainTable, parameters.Strategy == Strategy.Fast || rows ? 0 : 1 << parameters.ChainLog);
-        Tables.AssertHolds(_tagTable, _matchState.TagTable, rows ? 1 << parameters.HashLog : 0);
+        Tables.AssertHolds(_tagTable, _matchState.TagTable, rows && !_matchState.Tagged ? 1 << parameters.HashLog : 0);
         Tables.AssertHolds(_hashTable3, _matchState.HashTable3, _matchState.HashLog3 == 0 ? 0 : 1 << _matchState.HashLog3);
     }
 

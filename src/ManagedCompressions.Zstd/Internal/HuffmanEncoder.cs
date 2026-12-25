@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zstd.Internal;
@@ -147,34 +148,55 @@ internal static unsafe class HuffmanEncoder
         count < RankPositionDistinctCountCutoff ? count : (uint)BitOperations.Log2(count) + RankPositionLogBucketsBegin;
 
     /// <summary>
+    /// A bit for each symbol of 64 from <paramref name="count"/> on that has a count: what the loops over the
+    /// symbols run through, as whether the next one occurs is a coin toss.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Present(uint* count, uint symbols)
+    {
+        ulong present = 0;
+        if (Vector256.IsHardwareAccelerated && symbols >= 64)
+        {
+            for (int i = 0; i < 64; i += 8)
+            {
+                present |= (ulong)(~Vector256.Equals(Vector256.Load(count + i), Vector256<uint>.Zero).ExtractMostSignificantBits() & 0xFF) << i;
+            }
+
+            return present;
+        }
+
+        for (uint i = 0; i < Math.Min(symbols, 64); i++)
+        {
+            present |= (count[i] != 0 ? 1UL : 0UL) << (int)i;
+        }
+
+        return present;
+    }
+
+    /// <summary>
     /// libzstd's <c>HUF_sort</c>: the symbols by decreasing count, equal counts by increasing symbol
-    /// except in the buckets the quicksort orders.
+    /// except in the buckets the quicksort orders. Those without a count, which libzstd puts last, are left out.
     /// </summary>
     /// <remarks>
-    /// The running totals and the symbols without count are in registers: in the table, each total
-    /// was a load of the entry just stored, and each symbol without count an increment of the same
-    /// entry, one store forwarded to the next load after another (clang keeps libzstd's totals in a
-    /// register; the JIT does not).
+    /// The running total is in a register: in the table, each total was a load of the entry just stored
+    /// (clang keeps libzstd's totals in a register; the JIT does not).
     /// </remarks>
-    private static void Sort(Node* nodes, uint* count, uint maxSymbolValue, RankPosition* rankPosition)
+    /// <returns>The number of symbols that have a count.</returns>
+    private static int Sort(Node* nodes, uint* count, uint maxSymbolValue, RankPosition* rankPosition)
     {
         uint maxSymbolValue1 = maxSymbolValue + 1;
         Unsafe.InitBlockUnaligned(rankPosition, 0, (uint)(sizeof(RankPosition) * RankPositionTableSize));
-        uint zeros = 0;
-        for (uint n = 0; n < maxSymbolValue1; n++)
+        ulong* present = stackalloc ulong[HuffmanTable.MaxSymbols / 64];
+        for (uint first = 0; first < maxSymbolValue1; first += 64)
         {
-            uint c = count[n];
-            if (c == 0)
+            ulong symbols = Present(count + first, maxSymbolValue1 - first);
+            present[first / 64] = symbols;
+            for (; symbols != 0; symbols &= symbols - 1)
             {
-                zeros++;
-            }
-            else
-            {
-                rankPosition[BucketIndex(c)].Base++;
+                rankPosition[BucketIndex(count[first + (uint)BitOperations.TrailingZeroCount(symbols)])].Base++;
             }
         }
 
-        rankPosition[0].Base = (ushort)zeros;
         uint total = rankPosition[RankPositionTableSize - 1].Base;
         for (int n = RankPositionTableSize - 1; n > 0; n--)
         {
@@ -183,17 +205,17 @@ internal static unsafe class HuffmanEncoder
             rankPosition[n - 1].Current = (ushort)total;
         }
 
-        // The symbols without count go to bucket 0's place, rankPosition[1], in order.
-        uint zeroPosition = rankPosition[1].Current;
-        for (uint n = 0; n < maxSymbolValue1; n++)
+        for (uint first = 0; first < maxSymbolValue1; first += 64)
         {
-            uint c = count[n];
-            uint position = c == 0 ? zeroPosition++ : rankPosition[BucketIndex(c) + 1].Current++;
-            nodes[position].Count = c;
-            nodes[position].Symbol = (byte)n;
+            for (ulong symbols = present[first / 64]; symbols != 0; symbols &= symbols - 1)
+            {
+                uint n = first + (uint)BitOperations.TrailingZeroCount(symbols);
+                uint c = count[n];
+                uint position = rankPosition[BucketIndex(c) + 1].Current++;
+                nodes[position].Count = c;
+                nodes[position].Symbol = (byte)n;
+            }
         }
-
-        rankPosition[1].Current = (ushort)zeroPosition;
 
         for (int n = RankPositionDistinctCountCutoff; n < RankPositionTableSize - 1; n++)
         {
@@ -203,6 +225,8 @@ internal static unsafe class HuffmanEncoder
                 QuickSort(nodes + rankPosition[n].Base, 0, bucketSize - 1);
             }
         }
+
+        return (int)total;
     }
 
     /// <summary>libzstd's <c>HUF_insertionSort</c>, by decreasing count.</summary>
@@ -269,20 +293,13 @@ internal static unsafe class HuffmanEncoder
     }
 
     /// <summary>
-    /// libzstd's <c>HUF_buildTree</c>: the unbounded Huffman tree of the sorted symbols, its internal
-    /// nodes from <see cref="StartNode"/>, and every symbol's depth.
+    /// libzstd's <c>HUF_buildTree</c>: the unbounded Huffman tree of the sorted symbols, the last at
+    /// <paramref name="nonNullRank"/>, its internal nodes from <see cref="StartNode"/>, and every symbol's depth.
     /// </summary>
-    /// <returns>The last symbol with a count: the rarest.</returns>
-    private static int BuildTree(Node* nodes, uint maxSymbolValue)
+    private static void BuildTree(Node* nodes, int nonNullRank)
     {
         Node* nodes0 = nodes - 1;
         int nodeNb = StartNode;
-        int nonNullRank = (int)maxSymbolValue;
-        while (nodes[nonNullRank].Count == 0)
-        {
-            nonNullRank--;
-        }
-
         int lowS = nonNullRank;
         int nodeRoot = nodeNb + lowS - 1;
         int lowN = nodeNb;
@@ -299,8 +316,15 @@ internal static unsafe class HuffmanEncoder
 
         while (nodeNb <= nodeRoot)
         {
-            int n1 = nodes[lowS].Count < nodes[lowN].Count ? lowS-- : lowN++;
-            int n2 = nodes[lowS].Count < nodes[lowN].Count ? lowS-- : lowN++;
+            // The rarest of a symbol and a node, twice: a coin toss, so arithmetic rather than a branch.
+            int symbol = nodes[lowS].Count < nodes[lowN].Count ? 1 : 0;
+            int n1 = lowN + ((lowS - lowN) & -symbol);
+            lowS -= symbol;
+            lowN += 1 - symbol;
+            symbol = nodes[lowS].Count < nodes[lowN].Count ? 1 : 0;
+            int n2 = lowN + ((lowS - lowN) & -symbol);
+            lowS -= symbol;
+            lowN += 1 - symbol;
             nodes[nodeNb].Count = nodes[n1].Count + nodes[n2].Count;
             nodes[n1].Parent = nodes[n2].Parent = (ushort)nodeNb;
             nodeNb++;
@@ -316,8 +340,6 @@ internal static unsafe class HuffmanEncoder
         {
             nodes[n].NbBits = (byte)(nodes[nodes[n].Parent].NbBits + 1);
         }
-
-        return nonNullRank;
     }
 
     /// <summary>
@@ -458,11 +480,10 @@ internal static unsafe class HuffmanEncoder
 
         Node* nodes0 = stackalloc Node[2 * HuffmanTable.MaxSymbols];
         RankPosition* rankPosition = stackalloc RankPosition[RankPositionTableSize];
-        Unsafe.InitBlockUnaligned(nodes0, 0, (uint)(sizeof(Node) * 2 * HuffmanTable.MaxSymbols));
         Node* nodes = nodes0 + 1;
 
-        Sort(nodes, count, maxSymbolValue, rankPosition);
-        int nonNullRank = BuildTree(nodes, maxSymbolValue);
+        int nonNullRank = Sort(nodes, count, maxSymbolValue, rankPosition) - 1;
+        BuildTree(nodes, nonNullRank);
         maxNbBits = SetMaxHeight(nodes, (uint)nonNullRank, maxNbBits);
         if (maxNbBits > HuffmanTable.MaxTableLog)
         {
@@ -473,7 +494,7 @@ internal static unsafe class HuffmanEncoder
         ushort* nbPerRank = stackalloc ushort[HuffmanTable.MaxTableLog + 1];
         ushort* valuePerRank = stackalloc ushort[HuffmanTable.MaxTableLog + 1];
         Unsafe.InitBlockUnaligned(nbPerRank, 0, (HuffmanTable.MaxTableLog + 1) * sizeof(ushort));
-        Unsafe.InitBlockUnaligned(valuePerRank, 0, (HuffmanTable.MaxTableLog + 1) * sizeof(ushort));
+        valuePerRank[0] = 0;
         int alphabetSize = (int)maxSymbolValue + 1;
         for (int n = 0; n <= nonNullRank; n++)
         {
@@ -489,19 +510,18 @@ internal static unsafe class HuffmanEncoder
         }
 
         ulong* elements = table.Elements;
-        for (int n = 0; n < alphabetSize; n++)
+        new Span<ulong>(elements, alphabetSize).Clear();
+        for (int n = 0; n <= nonNullRank; n++)
         {
             elements[nodes[n].Symbol] = nodes[n].NbBits;
         }
 
+        // Without a branch on the symbols that have no code: shifted out in two steps, theirs is 0.
         for (int n = 0; n < alphabetSize; n++)
         {
             int nbBits = HuffmanCTable.NbBits(elements[n]);
-            ulong value = valuePerRank[nbBits]++;
-            if (nbBits > 0)
-            {
-                elements[n] |= value << (64 - nbBits);
-            }
+            ulong code = valuePerRank[nbBits]++;
+            elements[n] |= code << (63 - nbBits) << 1;
         }
 
         table.TableLog = (int)maxNbBits;

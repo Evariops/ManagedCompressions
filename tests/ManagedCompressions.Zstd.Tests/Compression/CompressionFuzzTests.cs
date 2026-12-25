@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using ManagedCompressions.Zstd.Internal;
 using ManagedCompressions.Zstd.Tests.Differential;
+using ManagedCompressions.Zstd.Tests.Streaming;
 using ManagedCompressions.Zstd.Tests.Support;
 using Xunit;
 
@@ -78,6 +79,54 @@ public sealed class CompressionFuzzTests
             }
 
             CompressionCorpus.AssertDecodes(output.AsSpan(0, written), data, name, libzstds: CompressionCorpus.IsByteExact(level, size));
+        }
+    }
+
+    /// <summary>
+    /// Contents that fit a chain table, their positions linked ahead of the search, with stretches of
+    /// noise past the 2 KiB after which libzstd inserts only the positions it searches: the links made
+    /// ahead are then undone, as they are at the end of each block. In one call, then in pieces flushed
+    /// here and there, whose window the content outgrows.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(Seeds))]
+    public void Small_contents_with_long_noise_compress_like_libzstd(int seed)
+    {
+        var random = new Random(seed);
+        var compressors = new Dictionary<int, ZstdCompressor>();
+        for (int iteration = 0; iteration < Iterations; iteration++)
+        {
+            int level = random.Next(4, 11);
+            byte[] data = Generate(random, random.Next(200, 24 << 10));
+            for (int noise = random.Next(3); noise > 0; noise--)
+            {
+                int length = Math.Min(data.Length, random.Next(1500, 6000));
+                random.NextBytes(data.AsSpan(random.Next(data.Length - length + 1), length));
+            }
+
+            string name = $"seed {seed}, iteration {iteration}: {data.Length} bytes at level {level}";
+            if (!compressors.TryGetValue(level, out ZstdCompressor? compressor))
+            {
+                compressors.Add(level, compressor = new ZstdCompressor(level));
+            }
+
+            byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(data.Length)];
+            Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out int written));
+            Corpus.AssertSameBytes(CompressionCorpus.Libzstd(data, level, checksum: false), output.AsSpan(0, written), name);
+
+            int windowLog = random.Next(10, 15);
+            var encoder = new ZstdEncoder(new ZstdCompressionOptions { Level = level, WindowLog = windowLog });
+            using var native = new NativeZstdEncoder(new NativeZstdOptions { Quality = level, WindowLog = windowLog });
+            var calls = new List<StreamCall>();
+            for (int offered = 0; offered < data.Length;)
+            {
+                int take = random.Next(1, 9000);
+                calls.Add(new StreamCall(StreamOp.Continue, take, 1 << 16));
+                calls.Add(new StreamCall(random.Next(8) == 0 ? StreamOp.End : StreamOp.Flush, 0, 1 << 16));
+                offered += take;
+            }
+
+            EncoderScript.Run(encoder, native, data, calls, $"{name}, window of 2^{windowLog}");
         }
     }
 

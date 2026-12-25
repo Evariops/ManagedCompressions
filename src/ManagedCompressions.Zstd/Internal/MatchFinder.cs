@@ -100,6 +100,15 @@ internal unsafe struct MatchState
     /// <summary>libzstd's <c>lazySkipping</c>: the lazy parser inserts only the positions it searches.</summary>
     public bool LazySkipping;
 
+    /// <summary>The last position the linked chains link, whose eight bytes end the block (<see cref="LinkedChainSearch{THash}"/>).</summary>
+    public uint LinkLimit;
+
+    /// <summary>Whether the entries of the fast strategies or of the rows carry a tag of the bytes they were stored for (<see cref="EntryTags"/>).</summary>
+    public bool Tagged;
+
+    /// <summary>The position of the last search in the linked chains: libzstd's <c>nextToUpdate</c>, theirs being ahead.</summary>
+    public uint Searched;
+
     /// <summary>
     /// Where the row-based match finder's reads ahead end up, in place of libzstd's prefetches: kept,
     /// so that the JIT keeps the loads.

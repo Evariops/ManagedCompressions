@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Zstd.Internal;
 
@@ -10,19 +11,22 @@ namespace ManagedCompressions.Zstd;
 /// <remarks>
 /// <para>
 /// <see cref="ExecuteSequencesFast"/> keeps its whole state in registers, which Arm64's 31 hold:
-/// x64 has 15, and the JIT, short of them, spills the states it has just computed and reloads them
-/// at the top of the next iteration, putting a store and a load on the chain every sequence waits
+/// x64 has 14 for the JIT, which, short of them, spills the states it has just computed and reloads
+/// them at the top of the next iteration, putting a store and a load on the chain every sequence waits
 /// on. This loop decodes and executes the same sequences, in the same order, with the same results
 /// and the same handoff to the careful path, from fewer live values:
 /// </para>
 /// <list type="bullet">
-/// <item>The bitstream is one moving reference, as in <see cref="DecodeSequencePair"/>, and its bound
-/// is proven a batch of sequences at a time: a sequence reads at most 64 bits on the common paths,
-/// so a batch of (position / 8) sequences never reloads below the start, and the sequences need no
-/// test of their own. A sequence that reloads twice ends its batch.</item>
-/// <item>What a sequence only reads or rarely writes stays in memory: the limits, the sequences left
-/// outside the batch, the second and third repeat offsets. x64 compares with a memory operand at the
-/// cost of a register compare.</item>
+/// <item>The bitstream is one number, the position of the next bit to read, rather than a reference, a
+/// count and a container: each sequence loads its container, the eight bytes that end with that bit's.
+/// From 64 unread bits, they lie within the stream.</item>
+/// <item>Between sequences live the three next entries, not their states, loaded where the last ones are
+/// used up: the careful path takes them as they are (<see cref="SequenceState.Loaded"/>).</item>
+/// <item>The states' bits end what a sequence takes. Shifted down to bit 0, they are taken one state after
+/// the other, a mask and a shift each, from a value of their own.</item>
+/// <item>What a sequence only reads or rarely writes stays in memory: the limits, the sequences left,
+/// the second and third repeat offsets. x64 compares with a memory operand at the cost of a register
+/// compare.</item>
 /// <item>Each test is a compare and a branch of its own, which x64 fuses into one operation: the
 /// conditions the Arm64 loop combines with <c>&amp;</c> become, without conditional compares,
 /// chains of <c>setcc</c>.</item>
@@ -30,90 +34,90 @@ namespace ManagedCompressions.Zstd;
 /// </remarks>
 public sealed partial class ZstdDecompressor
 {
+    /// <summary>The lowest bits, as many as the low byte of <paramref name="count"/> says: a raw entry serves as it is.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static nuint LowBits(ulong bits, ulong count) =>
+        (nuint)(Bmi2.X64.IsSupported ? Bmi2.X64.ZeroHighBits(bits, count) : bits & ((1UL << (int)count) - 1));
+
+    /// <summary>The next entry of a code, whose state's bits are the lowest of <paramref name="bits"/>, which loses them.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong NextEntry(ref SeqSymbol tables, ulong entry, ulong count, ref ulong bits)
+    {
+        nuint low = LowBits(bits, count);
+        bits >>= (int)count;
+        return SeqEntry.Load(ref tables, (nint)(entry >> 48) + (nint)(2 * low));
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ExecuteSequencesFastX64(ref SequenceState s, ref byte frameStart, ref byte fastLimit, ref byte litEnd)
     {
-        ref byte stream = ref Unsafe.Add(ref s.Bits, s.Ptr);
-        nint bc = s.Consumed;
-        ulong container = s.Container;
+        nint pos = (s.Ptr * 8) + 63 - s.Consumed;
+        ref byte stream = ref s.Bits;
         ref SeqSymbol tables = ref s.Tables;
-        nint llState = s.LiteralLengthState;
-        nint mlState = s.MatchLengthState;
-        nint ofState = s.OffsetState;
+        ulong llEntry = SeqEntry.Load(ref tables, s.LiteralLengthState);
+        ulong mlEntry = SeqEntry.Load(ref tables, s.MatchLengthState);
+        ulong ofEntry = SeqEntry.Load(ref tables, s.OffsetState);
         nuint rep0 = s.Rep0;
         ref byte dst = ref s.Dst;
         ref byte lit = ref s.Lit;
 
-        // The second and third repeat offsets stay in s, and so do the sequences before the last one
-        // (which the careful path takes) that are not in the batch: read and written there, in memory.
+        // Counted down there, but for the last sequence, which the careful path takes.
         s.NbSeq--;
-        nint batch;
-        ulong llEntry;
-        ulong mlEntry;
-        ulong ofEntry;
         nint litLength;
         nint matchLength;
         nuint offset;
 
-    Batch:
-        batch = Math.Min(s.NbSeq, Unsafe.ByteOffset(ref s.Bits, ref stream) >> 3);
-        if (batch <= 0)
-        {
-            goto Edge;
-        }
-
-        s.NbSeq -= batch;
-
     Loop:
-        llEntry = SeqEntry.Load(ref tables, llState);
-        mlEntry = SeqEntry.Load(ref tables, mlState);
-        ofEntry = SeqEntry.Load(ref tables, ofState);
-        if (((llEntry | mlEntry) & 0x1F00) != 0)
+        if (pos < 64)
         {
-            goto Extra;
+            goto General;
         }
 
-        if ((ofEntry & 0x1E) == 0)
         {
-            goto CommonRepeat;
-        }
+            // The bits the sequence takes, all its counts in one sum: those in the entries' low bytes add
+            // up there, those in their second bytes in the second. Up to 57, with the seven of the first
+            // byte that may be read already, the container holds them all, and libzstd's reload inside a
+            // sequence of 31 extra bits or more changes nothing.
+            ulong counts = llEntry + mlEntry + ofEntry;
+            nint total = (nint)(counts + (counts >> 8));
+            if ((byte)total > 57)
+            {
+                goto General;
+            }
 
-        // ---- the common sequence with a new offset: lengths without extra bits, the states first
-        {
-            nint bcBefore = bc;
-            ulong containerBefore = container;
-            nint consumed = CommonNextStates(llEntry, mlEntry, ofEntry, bc, container, ref llState, ref mlState, ref ofState);
-            stream = ref Unsafe.Subtract(ref stream, (consumed >> 3) & 0x1F);
-            bc = consumed & 7;
-            Bounds.After(ref stream, ref s.Bits);
-            container = Unsafe.ReadUnaligned<ulong>(ref stream);
-            offset = SeqEntry.OffsetBase(ofEntry) + ReadBitsFast(containerBefore, bcBefore, (nint)ofEntry);
-            s.Rep2 = s.Rep1;
-            s.Rep1 = rep0;
-            rep0 = offset;
-            goto CommonCopy;
-        }
+            ulong container = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stream, (pos >> 3) - 7));
+            nint bc = ~pos & 7;
 
-    CommonRepeat:
-        {
-            nint bcBefore = bc;
-            ulong containerBefore = container;
-            nint consumed = CommonNextStates(llEntry, mlEntry, ofEntry, bc, container, ref llState, ref mlState, ref ofState);
-            stream = ref Unsafe.Subtract(ref stream, (consumed >> 3) & 0x1F);
-            bc = consumed & 7;
-            Bounds.After(ref stream, ref s.Bits);
-            container = Unsafe.ReadUnaligned<ulong>(ref stream);
-            nuint raw = SeqEntry.OffsetBase(ofEntry) + ReadBits(containerBefore, bcBefore, SeqEntry.OffsetExtraBits(ofEntry));
-            offset = ResolveOffsetX64(raw, SeqEntry.LengthBase(llEntry) == 0, ref rep0, ref s);
-        }
+            // The states' bits, at the low end: a shift sees only the low six bits of its count.
+            ulong bits = container >> (int)-(bc + total);
+            pos -= (byte)total;
+            if (((llEntry | mlEntry) & 0x1F00) != 0)
+            {
+                goto Extra;
+            }
 
-    CommonCopy:
-        {
+            if ((ofEntry & 0x1E) == 0)
+            {
+                nuint raw = SeqEntry.OffsetBase(ofEntry) + ReadBits(container, bc, SeqEntry.OffsetExtraBits(ofEntry));
+                offset = ResolveOffsetX64(raw, SeqEntry.LengthBase(llEntry) == 0, ref rep0, ref s);
+            }
+            else
+            {
+                offset = SeqEntry.OffsetBase(ofEntry) + ReadBitsFast(container, bc, (nint)ofEntry);
+                s.Rep2 = s.Rep1;
+                s.Rep1 = rep0;
+                rep0 = offset;
+            }
+
+            // Each entry's fields, then the next entry in its place: no value more than the registers hold.
+            ofEntry = NextEntry(ref tables, ofEntry, ofEntry >> 8, ref bits);
             matchLength = (nint)SeqEntry.LengthBase(mlEntry);
+            mlEntry = NextEntry(ref tables, mlEntry, mlEntry, ref bits);
             litLength = (nint)SeqEntry.LengthBase(llEntry);
-            ref byte matchStart = ref Unsafe.Add(ref dst, litLength);
+            llEntry = NextEntry(ref tables, llEntry, llEntry, ref bits);
 
             // A literal length without extra bits is its code, 0 to 15: one 16-byte copy.
+            ref byte matchStart = ref Unsafe.Add(ref dst, litLength);
             if (Unsafe.IsAddressGreaterThan(ref Unsafe.Add(ref matchStart, matchLength), ref fastLimit))
             {
                 goto Execute;
@@ -129,7 +133,8 @@ public sealed partial class ZstdDecompressor
                 goto Execute;
             }
 
-            if ((offset < 16) | (matchLength > 16))
+            // An offset under 16 or a match over 16, by the sign of either difference: one branch.
+            if (((nint)(offset - 16) | (16 - matchLength)) < 0)
             {
                 goto Execute;
             }
@@ -140,74 +145,49 @@ public sealed partial class ZstdDecompressor
             Copy16(ref matchStart, ref Unsafe.Subtract(ref matchStart, offset));
             dst = ref Unsafe.Add(ref matchStart, matchLength);
             lit = ref Unsafe.Add(ref lit, litLength);
-            if (--batch != 0)
+            if (--s.NbSeq != 0)
             {
                 goto Loop;
             }
 
-            goto Batch;
-        }
+            goto Stop;
 
-    // ---- lengths with extra bits
-    Extra:
-        {
-            nint ofBits = SeqEntry.OffsetExtraBits(ofEntry);
-            nint mlBits = SeqEntry.LengthExtraBits(mlEntry);
-            nint llBits = SeqEntry.LengthExtraBits(llEntry);
-            if (ofBits + mlBits + llBits >= 57 - (SequenceCodes.LiteralLengthMaxLog + SequenceCodes.MatchLengthMaxLog + SequenceCodes.OffsetMaxLog))
+        // ---- lengths with extra bits
+        Extra:
             {
-                // A reload inside the sequence, then another after it: up to 16 bytes back, which
-                // the batch did not count. It ends with this sequence.
-                s.NbSeq += batch - 1;
-                batch = 1;
-                goto General;
-            }
+                nint mlAt = bc + (nint)ofEntry;
+                nuint raw = SeqEntry.OffsetBase(ofEntry) + ReadBits(container, bc, (nint)ofEntry);
+                matchLength = (nint)SeqEntry.LengthBase(mlEntry) + (nint)ReadBits(container, mlAt, (nint)(mlEntry >> 8));
+                litLength = (nint)SeqEntry.LengthBase(llEntry) + (nint)ReadBits(container, mlAt + (nint)(mlEntry >> 8), (nint)(llEntry >> 8));
+                if ((ofEntry & 0x1E) != 0)
+                {
+                    offset = raw;
+                    s.Rep2 = s.Rep1;
+                    s.Rep1 = rep0;
+                    rep0 = raw;
+                }
+                else
+                {
+                    offset = ResolveOffsetX64(raw, SeqEntry.LengthBase(llEntry) == 0, ref rep0, ref s);
+                }
 
-            // Every position from the entries, the states first, as the common path; one reload.
-            nint bcBefore = bc;
-            ulong containerBefore = container;
-            nint consumed = ExtraNextStates(llEntry, mlEntry, ofEntry, bc, container, ref llState, ref mlState, ref ofState, out nint mlAt);
-            stream = ref Unsafe.Subtract(ref stream, (consumed >> 3) & 0x1F);
-            bc = consumed & 7;
-            Bounds.After(ref stream, ref s.Bits);
-            container = Unsafe.ReadUnaligned<ulong>(ref stream);
-            nuint raw = SeqEntry.OffsetBase(ofEntry) + ReadBits(containerBefore, bcBefore, (nint)ofEntry);
-            matchLength = (nint)SeqEntry.LengthBase(mlEntry) + (nint)ReadBits(containerBefore, mlAt, (nint)(mlEntry >> 8));
-            litLength = (nint)SeqEntry.LengthBase(llEntry) + (nint)ReadBits(containerBefore, mlAt + (nint)(mlEntry >> 8), (nint)(llEntry >> 8));
-            if ((ofEntry & 0x1E) != 0)
-            {
-                offset = raw;
-                s.Rep2 = s.Rep1;
-                s.Rep1 = rep0;
-                rep0 = raw;
+                ofEntry = NextEntry(ref tables, ofEntry, ofEntry >> 8, ref bits);
+                mlEntry = NextEntry(ref tables, mlEntry, mlEntry, ref bits);
+                llEntry = NextEntry(ref tables, llEntry, llEntry, ref bits);
                 goto Execute;
             }
-
-            offset = ResolveOffsetX64(raw, SeqEntry.LengthBase(llEntry) == 0, ref rep0, ref s);
-            goto Execute;
         }
 
-    // ---- the stream within eight bytes of its start: one sequence at a time, with clamped reloads
-    Edge:
-        if (s.NbSeq <= 0)
-        {
-            batch = 0;
-            goto Stop;
-        }
-
-        s.NbSeq--;
-        batch = 1;
-        llEntry = SeqEntry.Load(ref tables, llState);
-        mlEntry = SeqEntry.Load(ref tables, mlState);
-        ofEntry = SeqEntry.Load(ref tables, ofState);
-
-    // ---- libzstd's ZSTD_decodeSequence in full
+    // ---- libzstd's ZSTD_decodeSequence in full, its reloads clamped: the stream within eight bytes of
+    // its start, or a sequence of more bits than one container holds
     General:
         {
+            nint ptr = Math.Max((pos >> 3) - 7, 0);
+            nint bc = (ptr * 8) + 63 - pos;
+            ulong container = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stream, ptr));
             nint ofBits = SeqEntry.OffsetExtraBits(ofEntry);
             nint mlBits = SeqEntry.LengthExtraBits(mlEntry);
             nint llBits = SeqEntry.LengthExtraBits(llEntry);
-            nint ptr = Unsafe.ByteOffset(ref s.Bits, ref stream);
             nuint raw = SeqEntry.OffsetBase(ofEntry) + ReadBits(container, bc, ofBits);
             bc += ofBits;
             if (ofBits > 1)
@@ -226,14 +206,19 @@ public sealed partial class ZstdDecompressor
             bc += mlBits;
             if (ofBits + mlBits + llBits >= 57 - (SequenceCodes.LiteralLengthMaxLog + SequenceCodes.MatchLengthMaxLog + SequenceCodes.OffsetMaxLog))
             {
-                ReloadClamped(ref s.Bits, ref ptr, ref bc, ref container);
+                ReloadClamped(ref stream, ref ptr, ref bc, ref container);
             }
 
             litLength = (nint)SeqEntry.LengthBase(llEntry) + (nint)ReadBits(container, bc, llBits);
             bc += llBits;
+            nint llState = 0;
+            nint mlState = 0;
+            nint ofState = 0;
             NextStates(llEntry, mlEntry, ofEntry, container, ref bc, ref llState, ref mlState, ref ofState);
-            ReloadClamped(ref s.Bits, ref ptr, ref bc, ref container);
-            stream = ref Unsafe.Add(ref s.Bits, ptr);
+            llEntry = SeqEntry.Load(ref tables, llState);
+            mlEntry = SeqEntry.Load(ref tables, mlState);
+            ofEntry = SeqEntry.Load(ref tables, ofState);
+            pos = (ptr * 8) + 63 - bc;
         }
 
     // ---- any sequence, decoded: libzstd's ZSTD_execSequence
@@ -299,12 +284,12 @@ public sealed partial class ZstdDecompressor
 
             dst = ref matchEnd;
             lit = ref litAfter;
-            if (--batch != 0)
+            if (--s.NbSeq != 0)
             {
                 goto Loop;
             }
 
-            goto Batch;
+            goto Stop;
         }
 
     Pending:
@@ -314,16 +299,17 @@ public sealed partial class ZstdDecompressor
         s.Offset = offset;
 
     Stop:
-        s.Ptr = Unsafe.ByteOffset(ref s.Bits, ref stream);
-        s.Consumed = bc;
-        s.Container = container;
-        s.LiteralLengthState = llState;
-        s.MatchLengthState = mlState;
-        s.OffsetState = ofState;
+        s.Ptr = Math.Max((pos >> 3) - 7, 0);
+        s.Consumed = (s.Ptr * 8) + 63 - pos;
+        s.Container = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref stream, s.Ptr));
+        s.Loaded = true;
+        s.LiteralLengthEntry = llEntry;
+        s.MatchLengthEntry = mlEntry;
+        s.OffsetEntry = ofEntry;
         s.Rep0 = rep0;
         s.Dst = ref dst;
         s.Lit = ref lit;
-        s.NbSeq += batch + 1;
+        s.NbSeq++;
     }
 
     /// <summary>
