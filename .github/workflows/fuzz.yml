@@ -158,6 +158,11 @@ jobs:
       # most a decoding target's source holds, for the paths that take more input than 64 KiB: LZ4
       # blocks stored whole, files of many LZMA2 chunks, the zlib stream encoder's buffer sliding with
       # a block gathered.
+      #
+      # libFuzzer runs every input it starts from before it makes one, on the same clock: from the
+      # thousands of 100 KiB and more the nightly runs keep for stream-decompress, a pull request spent
+      # its job reading them and fuzzed nothing. It starts from the inputs of up to 32 KiB; the replay
+      # above ran the others. What it finds joins the corpus.
       - name: Fuzz
         env:
           TARGET: ${{ matrix.target }}
@@ -166,10 +171,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p findings
+          start="corpus/$TARGET"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            start="$RUNNER_TEMP/start"
+            mkdir "$start"
+            find "corpus/$TARGET" -type f -size -32769c -exec cp -t "$start" {} +
+            trap 'cp -r "$start/." "corpus/$TARGET/"' EXIT
+          fi
           tools/native-ref/out/libfuzzer-dotnet \
             --target_path="$RUNNER_TEMP/fuzz/ManagedCompressions.Fuzz" --target_arg="$TARGET" \
             -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=4096 -max_len="$MAX_LEN" \
-            -print_final_stats=1 -artifact_prefix=findings/ "corpus/$TARGET"
+            -print_final_stats=1 -artifact_prefix=findings/ "$start"
 
       # The corpus grows from run to run: pull requests start from the nightly one.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

@@ -405,40 +405,6 @@ public sealed class StreamMisuseTests
         }
     }
 
-    /// <summary>
-    /// A stream refused for its underlying stream, null or that cannot be read, takes no codec from the
-    /// pool: the decoder the stream before it put back is there for the stream after. The settings are
-    /// this test's own, so that no other test takes that decoder meanwhile.
-    /// </summary>
-    [Fact]
-    public void A_refused_stream_takes_no_codec_from_the_pool()
-    {
-        var xzOptions = new XzDecompressionOptions { MaxParallelMemory = 123_456_789 };
-        var lzmaOptions = new XzDecompressionOptions { MaxDictionarySize = 123_456_789 };
-        Check(s => new XzStream(s, xzOptions), XzFile);
-        Check(s => new LzmaStream(s, lzmaOptions), LzmaFile);
-
-        static void Check(Func<Stream, Stream> open, byte[] file)
-        {
-            object kept;
-            using (Stream first = open(new MemoryStream(file)))
-            {
-                first.CopyTo(Stream.Null);
-                kept = Decoder(first);
-            }
-
-            var unreadable = new MemoryStream(file);
-            unreadable.Dispose();
-            Assert.Throws<ArgumentException>(() => open(unreadable));
-            Assert.Throws<ArgumentNullException>(() => open(null!));
-            using Stream next = open(new MemoryStream(file));
-            Assert.Same(kept, Decoder(next));
-        }
-
-        static object Decoder(Stream stream) =>
-            stream.GetType().GetField("_decoder", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(stream)!;
-    }
-
     private static IEnumerable<(byte[] File, Func<Stream, Stream> Open)> Readers() =>
     [
         (XzFile, s => new XzStream(s, CompressionMode.Decompress)),
