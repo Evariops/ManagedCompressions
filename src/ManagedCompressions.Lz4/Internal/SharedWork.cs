@@ -46,6 +46,12 @@ internal abstract class SharedWork : IThreadPoolWorkItem
     /// <summary>For the tests: no thread is asked for, and the calling thread does all of the work, group by group.</summary>
     internal bool Alone { get; set; }
 
+    /// <summary>
+    /// For the tests: the calling thread does the first group alone, and waits for the threads of the pool
+    /// to do the others, however late they come.
+    /// </summary>
+    internal bool FirstGroupOnly { get; set; }
+
     /// <summary>For the tests: the groups helpers have finished, since the work was made.</summary>
     internal int DoneByHelpers => Volatile.Read(ref _doneByHelpers);
 
@@ -62,9 +68,12 @@ internal abstract class SharedWork : IThreadPoolWorkItem
         Array.Clear(_states, 0, groups);
         _groups = groups;
         _helpers = helpers;
-        _next = 0;
+        _next = FirstGroupOnly ? 1 : 0;
         _arrived = 0;
-        Volatile.Write(ref _closed, 0);
+
+        // A full fence: a thread still counted as asked for below, which is then yet to start, finds the
+        // work open.
+        Interlocked.Exchange(ref _closed, 0);
         if (Alone)
         {
             return;
@@ -81,7 +90,7 @@ internal abstract class SharedWork : IThreadPoolWorkItem
     /// <summary>The next group done on this thread; false when none is left.</summary>
     protected bool RunNext()
     {
-        int group = Interlocked.Increment(ref _next) - 1;
+        int group = FirstGroupOnly ? (IsDone(0) ? _groups : 0) : Interlocked.Increment(ref _next) - 1;
         if (group >= _groups)
         {
             return false;
