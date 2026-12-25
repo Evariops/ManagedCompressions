@@ -1,35 +1,26 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 
 namespace ManagedCompressions.Brotli.Internal;
 
 /// <summary>
-/// brotli's <c>ZopfliNode</c>: the best way found to reach a position, its cost replaced by the distance
-/// shortcut once evaluated, and by the next command's length once the path is chosen.
+/// brotli's <c>ZopfliNode</c>: the best way found to reach a position, and the next command's length once the
+/// path is chosen. Its cost is apart, among those of the next positions, which are compared several at once.
 /// </summary>
-[StructLayout(LayoutKind.Explicit)]
 internal struct ZopfliNode
 {
     /// <summary>The copy length in the low 25 bits, and 9 plus the length less the length code in the high 7.</summary>
-    [FieldOffset(0)]
     public uint Length;
 
-    [FieldOffset(4)]
     public uint Distance;
 
     /// <summary>The insert length in the low 27 bits, and the short distance code plus 1 in the high 5.</summary>
-    [FieldOffset(8)]
     public uint DcodeInsertLength;
 
-    [FieldOffset(12)]
-    public float Cost;
-
-    [FieldOffset(12)]
     public uint Next;
-
-    [FieldOffset(12)]
-    public uint Shortcut;
 
     public readonly uint CopyLength => Length & 0x1FFFFFF;
 
@@ -59,6 +50,12 @@ internal sealed unsafe class Zopfli
     private const int LongCopyQuickStep = 16384;
     private const int MaxZopfliLenQuality10 = 150;
     private const int MaxZopfliLenQuality11 = 325;
+
+    /// <summary>The lengths whose costs are compared at once.</summary>
+    private const int LengthsAtOnce = 8;
+
+    /// <summary>The lengths whose costs are tabulated: those tried one by one up to the match's.</summary>
+    private const int PricedLengths = MaxZopfliLenQuality11 + 1 + LengthsAtOnce;
 
     /// <summary>The lengths <see cref="CopyLengthCodes"/> holds: from 2118 on, the copy code is 23.</summary>
     private const int CopyLengthCodesSize = 2118;
@@ -104,17 +101,21 @@ internal sealed unsafe class Zopfli
     private readonly PinnedBuffer<ZopfliNode> _nodes = new();
     private readonly PinnedBuffer<BackwardMatch> _matches = new();
     private readonly PinnedBuffer<uint> _numMatches = new();
+    private readonly PinnedBuffer<ushort> _symbols = new();
     private readonly PinnedBuffer<float> _literalCosts = new();
     private readonly PinnedBuffer<float> _costDist = new();
     private readonly PinnedBuffer<float> _costCmd = new();
     private readonly PinnedBuffer<nuint> _literalHistograms = new();
     private readonly PinnedBuffer<uint> _arena = new();
-    private readonly PinnedBuffer<PosData> _queue = new();
+    private readonly PinnedBuffer<Start> _starts = new();
+    private readonly PinnedBuffer<float> _costs = new();
+    private readonly PinnedBuffer<Vector128<int>> _lastDistances = new();
+    private readonly PinnedBuffer<float> _lengthCosts = new();
 
     /// <summary>The bytes the parser's buffers hold.</summary>
     public long RetainedBytes =>
-        _nodes.Bytes + _matches.Bytes + _numMatches.Bytes + _literalCosts.Bytes + _costDist.Bytes + _costCmd.Bytes
-        + _literalHistograms.Bytes + _arena.Bytes + _queue.Bytes;
+        _nodes.Bytes + _matches.Bytes + _numMatches.Bytes + _symbols.Bytes + _literalCosts.Bytes + _costDist.Bytes + _costCmd.Bytes
+        + _literalHistograms.Bytes + _arena.Bytes + _starts.Bytes + _costs.Bytes + _lastDistances.Bytes + _lengthCosts.Bytes;
 
     private int _quality;
     private int _lgwin;
@@ -128,44 +129,56 @@ internal sealed unsafe class Zopfli
     private float _minCostCmd;
     private nuint _numBytes;
 
-    /// <summary>brotli's <c>PosData</c>.</summary>
-    private struct PosData
+    /// <summary>The cost of each position's best way.</summary>
+    private float* _costsP;
+
+    /// <summary>The last four distances on the best way to each position a command may start from.</summary>
+    private Vector128<int>* _lastDistancesP;
+
+    /// <summary>The extra bits of the copy lengths, then for each insert code the costs of its commands by copy length.</summary>
+    private float* _lengthCostsP;
+
+    /// <summary>A position a command may start from, and brotli's <c>costdiff</c>: its cost less its literals'.</summary>
+    private struct Start
     {
-        public nuint Pos;
-        public int DistanceCache0;
-        public int DistanceCache1;
-        public int DistanceCache2;
-        public int DistanceCache3;
+        public uint Pos;
         public float Costdiff;
-        public float Cost;
     }
 
-    /// <summary>brotli's <c>StartPosQueue</c>: the 8 start positions of the smallest cost differences.</summary>
-    private struct StartPosQueue
+    /// <summary>
+    /// brotli's <c>StartPosQueue</c>: the start positions of the smallest cost differences, the last found
+    /// first among equals. brotli keeps 8 and reads the first 1 or 5; those are all there is here.
+    /// </summary>
+    private struct Starts
     {
-        public PosData* Q;
-        public nuint Idx;
+        public Start* First;
+        public nuint Count;
+        public nuint Capacity;
 
-        public readonly nuint Size => Math.Min(Idx, 8);
-
-        public void Push(PosData* posdata)
+        public void Push(uint pos, float costdiff)
         {
-            nuint offset = ~Idx++ & 7;
-            nuint len = Size;
-            PosData* q = Q;
-            q[offset] = *posdata;
-            for (nuint i = 1; i < len; ++i)
+            Start* q = First;
+            nuint i = Count;
+            if (i == Capacity)
             {
-                if (q[offset & 7].Costdiff > q[(offset + 1) & 7].Costdiff)
+                if (q[--i].Costdiff < costdiff)
                 {
-                    (q[offset & 7], q[(offset + 1) & 7]) = (q[(offset + 1) & 7], q[offset & 7]);
+                    return;
                 }
-
-                ++offset;
             }
-        }
+            else
+            {
+                Count = i + 1;
+            }
 
-        public readonly PosData* At(nuint k) => Q + ((k - Idx) & 7);
+            for (; i > 0 && !(q[i - 1].Costdiff < costdiff); --i)
+            {
+                q[i] = q[i - 1];
+            }
+
+            q[i].Pos = pos;
+            q[i].Costdiff = costdiff;
+        }
     }
 
     public void Setup(int quality, int lgwin)
@@ -174,7 +187,8 @@ internal sealed unsafe class Zopfli
         _lgwin = lgwin;
     }
 
-    private nuint MaxZopfliLen => _quality <= 10 ? (nuint)MaxZopfliLenQuality10 : MaxZopfliLenQuality11;
+    /// <summary>The length above which a match is taken for its longest copy only, and covers the positions after it.</summary>
+    public static nuint MaxZopfliLen(int quality) => quality <= 10 ? (nuint)MaxZopfliLenQuality10 : MaxZopfliLenQuality11;
 
     private nuint MaxZopfliCandidates => _quality <= 10 ? 1u : 5u;
 
@@ -186,10 +200,40 @@ internal sealed unsafe class Zopfli
         stub.Length = 1;
         stub.Distance = 0;
         stub.DcodeInsertLength = 0;
-        stub.Cost = Infinity;
-        for (nuint i = 0; i < length; ++i)
+        new Span<ZopfliNode>(array, checked((int)length)).Fill(stub);
+    }
+
+    /// <summary>The nodes and their costs, before any way is found.</summary>
+    private ZopfliNode* NewNodes(nuint numBytes)
+    {
+        ZopfliNode* nodes = _nodes.Ensure(numBytes + 1);
+        InitZopfliNodes(nodes, numBytes + 1);
+        _lastDistancesP = _lastDistances.Ensure(numBytes + 1);
+        _costsP = _costs.Ensure(numBytes + 1 + LengthsAtOnce);
+
+        // SAFETY: the costs past the last position stay infinite: no comparison of several goes past them.
+        new Span<float>(_costsP, checked((int)numBytes + 1 + LengthsAtOnce)).Fill(Infinity);
+        return nodes;
+    }
+
+    /// <summary>The costs of the commands by insert code and copy length, from those of the commands' symbols.</summary>
+    private void SetLengthCosts()
+    {
+        float* costs = _lengthCosts.Ensure(25 * PricedLengths);
+        float* costCmd = _costCmdP;
+        _lengthCostsP = costs;
+        for (nuint len = 0; len < PricedLengths; len++)
         {
-            array[i] = stub;
+            costs[len] = (float)Commands.GetCopyExtra(CopyLengthCodes[len]);
+        }
+
+        for (nuint insCode = 0; insCode < 24; insCode++)
+        {
+            costs += PricedLengths;
+            for (nuint len = 0; len < PricedLengths; len++)
+            {
+                costs[len] = costCmd[CommandCodes[(insCode * 24) + CopyLengthCodes[len]]];
+            }
         }
     }
 
@@ -331,23 +375,24 @@ internal sealed unsafe class Zopfli
     private float GetLiteralCosts(nuint from, nuint to) => _literalCostsP[to] - _literalCostsP[from];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void UpdateZopfliNode(ZopfliNode* nodes, nuint pos, nuint startPos, nuint len, nuint lenCode, nuint dist, nuint shortCode, float cost)
+    private static void UpdateZopfliNode(ZopfliNode* nodes, nuint pos, nuint startPos, nuint len, nuint lenCode, nuint dist, nuint shortCode)
     {
         ZopfliNode* next = nodes + pos + len;
         next->Length = (uint)(len | ((len + 9u - lenCode) << 25));
         next->Distance = (uint)dist;
         next->DcodeInsertLength = (uint)((shortCode << 27) | (pos - startPos));
-        next->Cost = cost;
     }
 
     /// <summary>brotli's <c>ComputeMinimumCopyLength</c>: the shortest copy that can improve a later position.</summary>
-    private static nuint ComputeMinimumCopyLength(float startCost, ZopfliNode* nodes, nuint numBytes, nuint pos)
+    private static nuint ComputeMinimumCopyLength(float startCost, float* costs, nuint pos)
     {
         float minCost = startCost;
         nuint len = 2;
         nuint nextLenBucket = 4;
         nuint nextLenOffset = 10;
-        while (pos + len <= numBytes && nodes[pos + len].Cost <= minCost)
+
+        // The costs past the last position are infinite.
+        while (costs[pos + len] <= minCost)
         {
             ++len;
             if (len == nextLenOffset)
@@ -362,198 +407,278 @@ internal sealed unsafe class Zopfli
         return len;
     }
 
-    /// <summary>brotli's <c>ComputeDistanceShortcut</c>: the last position whose command updated the distances.</summary>
-    private static uint ComputeDistanceShortcut(nuint blockStart, nuint pos, nuint maxBackwardLimit, nuint gap, ZopfliNode* nodes)
+    /// <summary>
+    /// brotli's <c>EvaluateNode</c>: a position into the starts when it is cheap enough, with the last four
+    /// distances there: those where its command starts, after the command's own if that is a new one.
+    /// brotli walks back through the commands for them at each position; here every start keeps its own.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void EvaluateNode(nuint blockStart, nuint pos, nuint maxBackwardLimit, ref Starts starts, ZopfliNode* nodes)
     {
-        nuint clen = nodes[pos].CopyLength;
-        nuint ilen = nodes[pos].DcodeInsertLength & 0x7FFFFFF;
-        nuint dist = nodes[pos].Distance;
-        if (pos == 0)
+        float cost = _costsP[pos];
+        float literals = GetLiteralCosts(0, pos);
+        if (!(cost <= literals))
         {
-            return 0;
+            return;
         }
 
-        if (dist + clen <= blockStart + pos + gap && dist <= maxBackwardLimit + gap && nodes[pos].DistanceCode > 0)
+        if (pos != 0)
         {
-            return (uint)pos;
-        }
-
-        return nodes[pos - clen - ilen].Shortcut;
-    }
-
-    /// <summary>brotli's <c>ComputeDistanceCache</c>: the last four distances at a position, on its best path.</summary>
-    private static void ComputeDistanceCache(nuint pos, int* startingDistCache, ZopfliNode* nodes, int* distCache)
-    {
-        int idx = 0;
-        nuint p = nodes[pos].Shortcut;
-        while (idx < 4 && p > 0)
-        {
-            nuint ilen = nodes[p].DcodeInsertLength & 0x7FFFFFF;
-            nuint clen = nodes[p].CopyLength;
-            nuint dist = nodes[p].Distance;
-            distCache[idx++] = (int)dist;
-            p = nodes[p - clen - ilen].Shortcut;
-        }
-
-        for (; idx < 4; ++idx)
-        {
-            distCache[idx] = *startingDistCache++;
-        }
-    }
-
-    /// <summary>brotli's <c>EvaluateNode</c>: the shortcut of a reached position, and the position into the queue when it is cheap enough.</summary>
-    private void EvaluateNode(nuint blockStart, nuint pos, nuint maxBackwardLimit, nuint gap, int* startingDistCache, ref StartPosQueue queue, ZopfliNode* nodes)
-    {
-        float nodeCost = nodes[pos].Cost;
-        nodes[pos].Shortcut = ComputeDistanceShortcut(blockStart, pos, maxBackwardLimit, gap, nodes);
-        if (nodeCost <= GetLiteralCosts(0, pos))
-        {
-            PosData posdata;
-            posdata.Pos = pos;
-            posdata.Cost = nodeCost;
-            posdata.Costdiff = nodeCost - GetLiteralCosts(0, pos);
-            ComputeDistanceCache(pos, startingDistCache, nodes, &posdata.DistanceCache0);
-            queue.Push(&posdata);
-        }
-    }
-
-    /// <summary>brotli's <c>UpdateNodes</c>: the positions a command from the queue's start positions reaches; the longest copy.</summary>
-    private nuint UpdateNodes(nuint numBytes, nuint blockStart, nuint pos, byte* ringBuffer, nuint ringBufferMask, nuint maxBackwardLimit, int* startingDistCache, nuint numMatches, BackwardMatch* matches, ref StartPosQueue queue, ZopfliNode* nodes)
-    {
-        nuint curIx = blockStart + pos;
-        nuint curIxMasked = curIx & ringBufferMask;
-        nuint maxDistance = Math.Min(curIx, maxBackwardLimit);
-        nuint dictionaryStart = Math.Min(curIx, maxBackwardLimit);
-        nuint maxLen = numBytes - pos;
-        nuint maxZopfliLen = MaxZopfliLen;
-        nuint maxIters = MaxZopfliCandidates;
-        nuint result = 0;
-        const nuint gap = 0;
-        ReadOnlySpan<byte> distanceCacheIndex = DistanceCacheIndex;
-        ReadOnlySpan<sbyte> distanceCacheOffset = DistanceCacheOffset;
-
-        // The model in locals: the JIT reloads fields after every store through a pointer.
-        float* costCmd = _costCmdP;
-        float* costDist = _costDistP;
-        float* literalCosts = _literalCostsP;
-        nuint numDirectCodes = _dist.NumDirectCodes;
-        int postfixBits = (int)_dist.PostfixBits;
-        byte* copyCodes = CopyLengthCodes;
-        ushort* commandCodes = CommandCodes;
-        EvaluateNode(blockStart, pos, maxBackwardLimit, gap, startingDistCache, ref queue, nodes);
-        nuint minLen;
-        {
-            PosData* posdata = queue.At(0);
-            float minCost = posdata->Cost + _minCostCmd + (literalCosts[pos] - literalCosts[posdata->Pos]);
-            minLen = ComputeMinimumCopyLength(minCost, nodes, numBytes, pos);
-        }
-
-        // The start positions, by increasing cost difference.
-        for (nuint k = 0; k < maxIters && k < queue.Size; ++k)
-        {
-            PosData* posdata = queue.At(k);
-            nuint start = posdata->Pos;
-            uint insCode = Commands.GetInsertLengthCode(pos - start);
-            float startCostdiff = posdata->Costdiff;
-            float baseCost = startCostdiff + (float)Commands.GetInsertExtra(insCode) + (literalCosts[pos] - literalCosts[0]);
-
-            // The last distances, from this start position's cache.
-            nuint bestLen = minLen - 1;
-            int* cache = &posdata->DistanceCache0;
-            for (int j = 0; j < Prefix.NumDistanceShortCodes && bestLen < maxLen; ++j)
+            nuint clen = nodes[pos].CopyLength;
+            nuint ilen = nodes[pos].DcodeInsertLength & 0x7FFFFFF;
+            nuint dist = nodes[pos].Distance;
+            Vector128<int> last = _lastDistancesP[pos - clen - ilen];
+            if (dist + clen <= blockStart + pos && dist <= maxBackwardLimit && nodes[pos].DistanceCode > 0)
             {
-                nuint idx = distanceCacheIndex[j];
-                nuint backward = (nuint)(nint)(cache[idx] + distanceCacheOffset[j]);
-                nuint prevIx = curIx - backward;
-                nuint len = 0;
-                byte continuation = ringBuffer[curIxMasked + bestLen];
-                if (curIxMasked + bestLen > ringBufferMask)
-                {
-                    break;
-                }
-
-                if (backward > dictionaryStart + gap)
-                {
-                    // A dictionary word: not here.
-                    continue;
-                }
-
-                if (backward <= maxDistance)
-                {
-                    if (prevIx >= curIx)
-                    {
-                        continue;
-                    }
-
-                    prevIx &= ringBufferMask;
-                    if (prevIx + bestLen > ringBufferMask || continuation != ringBuffer[prevIx + bestLen])
-                    {
-                        continue;
-                    }
-
-                    len = FindMatchLength.WithLimit(ringBuffer + prevIx, ringBuffer + curIxMasked, maxLen);
-                }
-                else
-                {
-                    // Past the window and before the dictionary: there is no compound dictionary.
-                    continue;
-                }
-
-                {
-                    float distCost = baseCost + costDist[j];
-                    for (nuint l = bestLen + 1; l <= len; ++l)
-                    {
-                        uint copyCode = l < CopyLengthCodesSize ? copyCodes[l] : 23u;
-                        ushort cmdCode = Commands.CombineLengthCodes(insCode, copyCode, j == 0);
-                        float cost = (cmdCode < 128 ? baseCost : distCost) + (float)Commands.GetCopyExtra(copyCode) + costCmd[cmdCode];
-                        if (cost < nodes[pos + l].Cost)
-                        {
-                            UpdateZopfliNode(nodes, pos, start, l, l, backward, (nuint)j + 1, cost);
-                            result = Math.Max(result, l);
-                        }
-
-                        bestLen = l;
-                    }
-                }
+                last = Vector128.Shuffle(last, Vector128.Create(0, 0, 1, 2)).WithElement(0, (int)dist);
             }
 
+            _lastDistancesP[pos] = last;
+        }
+
+        starts.Push((uint)pos, cost - literals);
+    }
+
+    /// <summary>
+    /// Which of the short distance codes, a bit each, may give a copy longer than <paramref name="bestLen"/>:
+    /// those whose last two bytes of such a copy are the position's. The sixteen distances are four and the
+    /// neighbours of two of them, whose bytes are read together and compared at once. A code's bit may be set
+    /// for nothing: the caller checks the distance and the bytes.
+    /// </summary>
+    private static uint LastDistancesThatGoOn(byte* ringBuffer, nuint ringBufferMask, nuint curIx, nuint maxDistance, nuint bestLen, nuint maxLen, int* cache)
+    {
+        const uint All = (1u << Prefix.NumDistanceShortCodes) - 1;
+        nuint distance0 = (nuint)(nint)cache[0];
+        nuint distance1 = (nuint)(nint)cache[1];
+        nuint at0 = (curIx - distance0) & ringBufferMask;
+        nuint at1 = (curIx - distance1) & ringBufferMask;
+
+        // SAFETY: the distances reach back to data; the eight bytes read around each place, from three before
+        // the copy's last but one, lie in the ring buffer, and end before the position's data does.
+        if (!Vector128.IsHardwareAccelerated || distance0 > maxDistance || distance1 > maxDistance || at0 < 3 || at1 < 3
+            || Math.Max(at0, at1) + bestLen + 4 > ringBufferMask || bestLen + 4 > maxLen)
+        {
+            return All;
+        }
+
+        byte* last = ringBuffer + bestLen - 1;
+        ushort next = Unsafe.ReadUnaligned<ushort>(last + (curIx & ringBufferMask));
+        nuint distance2 = (nuint)(nint)cache[2];
+        nuint distance3 = (nuint)(nint)cache[3];
+        nuint at2 = (curIx - distance2) & ringBufferMask;
+        nuint at3 = (curIx - distance3) & ringBufferMask;
+        uint others = 0;
+        if (distance2 <= maxDistance && at2 + bestLen <= ringBufferMask)
+        {
+            others = Unsafe.ReadUnaligned<ushort>(last + at2) == next ? 1u << 2 : 0;
+        }
+
+        if (distance3 <= maxDistance && at3 + bestLen <= ringBufferMask)
+        {
+            others |= Unsafe.ReadUnaligned<ushort>(last + at3) == next ? 1u << 3 : 0;
+        }
+
+        // The bytes of a distance one more are those one before: from the third more to the third less.
+        Vector128<byte> around = Vector128.Create(Unsafe.ReadUnaligned<ulong>(last + at0 - 3), Unsafe.ReadUnaligned<ulong>(last + at1 - 3)).AsByte();
+        Vector128<byte> first = Vector128.Shuffle(around, Vector128.Create((byte)3, 11, 255, 255, 4, 2, 5, 1, 6, 0, 12, 10, 13, 9, 14, 8));
+        Vector128<byte> second = Vector128.Shuffle(around, Vector128.Create((byte)4, 12, 255, 255, 5, 3, 6, 2, 7, 1, 13, 11, 14, 10, 15, 9));
+        Vector128<byte> both = Vector128.Equals(first, Vector128.Create((byte)next)) & Vector128.Equals(second, Vector128.Create((byte)(next >> 8)));
+        return (both.ExtractMostSignificantBits() & ~(3u << 2)) | others;
+    }
+
+    /// <summary>The distance symbols of matches, with the number of their extra bits: once for the starts and the passes that try them.</summary>
+    private void EncodeDistances(BackwardMatch* matches, nuint numMatches, ushort* symbols)
+    {
+        nuint numDirectCodes = _dist.NumDirectCodes;
+        int postfixBits = (int)_dist.PostfixBits;
+        for (nuint i = 0; i < numMatches; i++)
+        {
+            Commands.PrefixEncodeCopyDistance((nuint)matches[i].Distance + Prefix.NumDistanceShortCodes - 1, numDirectCodes, postfixBits, out symbols[i], out _);
+        }
+    }
+
+    /// <summary>brotli's <c>UpdateNodes</c>: the positions a command from the best start positions reaches; the longest copy.</summary>
+    private nuint UpdateNodes(nuint numBytes, nuint blockStart, nuint pos, byte* ringBuffer, nuint ringBufferMask, nuint maxBackwardLimit, nuint numMatches, BackwardMatch* matches, ushort* symbols, ref Starts starts, ZopfliNode* nodes)
+    {
+        EvaluateNode(blockStart, pos, maxBackwardLimit, ref starts, nodes);
+        nuint curIx = blockStart + pos;
+        nuint maxDistance = Math.Min(curIx, maxBackwardLimit);
+        nuint maxLen = numBytes - pos;
+        float* costs = _costsP;
+        float* literalCosts = _literalCostsP;
+        Start* start = starts.First;
+        nuint result = 0;
+        nuint minLen = ComputeMinimumCopyLength(costs[start->Pos] + _minCostCmd + (literalCosts[pos] - literalCosts[start->Pos]), costs, pos);
+
+        // The start positions, by increasing cost difference.
+        nuint count = starts.Count;
+        for (nuint k = 0; k < count; ++k, ++start)
+        {
+            nuint startPos = start->Pos;
+            uint insCode = Commands.GetInsertLengthCode(pos - startPos);
+            float baseCost = start->Costdiff + (float)Commands.GetInsertExtra(insCode) + literalCosts[pos];
+            result = TryLastDistances(ringBuffer, ringBufferMask, curIx, maxDistance, minLen - 1, maxLen, (int*)(_lastDistancesP + startPos), pos, startPos, insCode, baseCost, nodes, result);
+
             // From the third start position on, only the last distances.
-            if (k >= 2)
+            if (k < 2)
+            {
+                result = TryMatches(matches, symbols, numMatches, maxDistance, minLen, pos, startPos, insCode, baseCost, nodes, result);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>The copies from the last distances of a start position, each longer than the last.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private nuint TryLastDistances(byte* ringBuffer, nuint ringBufferMask, nuint curIx, nuint maxDistance, nuint bestLen, nuint maxLen, int* cache, nuint pos, nuint startPos, uint insCode, float baseCost, ZopfliNode* nodes, nuint result)
+    {
+        nuint curIxMasked = curIx & ringBufferMask;
+        uint untried = (1u << Prefix.NumDistanceShortCodes) - 1;
+        for (nuint lenTried = 0; ;)
+        {
+            if (lenTried != bestLen)
+            {
+                if (bestLen >= maxLen || curIxMasked + bestLen > ringBufferMask)
+                {
+                    return result;
+                }
+
+                untried &= LastDistancesThatGoOn(ringBuffer, ringBufferMask, curIx, maxDistance, bestLen, maxLen, cache);
+                lenTried = bestLen;
+            }
+
+            if (untried == 0)
+            {
+                return result;
+            }
+
+            int j = BitOperations.TrailingZeroCount(untried);
+            untried &= untried - 1;
+            nuint backward = (nuint)(nint)(cache[DistanceCacheIndex[j]] + DistanceCacheOffset[j]);
+            nuint prevIx = curIx - backward;
+
+            // Past the window there may be a dictionary word: not here.
+            if (backward > maxDistance || prevIx >= curIx)
             {
                 continue;
             }
 
+            prevIx &= ringBufferMask;
+            if (prevIx + bestLen > ringBufferMask || ringBuffer[curIxMasked + bestLen] != ringBuffer[prevIx + bestLen])
             {
-                nuint len = minLen;
-                for (nuint j = 0; j < numMatches; ++j)
+                continue;
+            }
+
+            nuint len = FindMatchLength.WithLimit(ringBuffer + prevIx, ringBuffer + curIxMasked, maxLen);
+            if (len > bestLen)
+            {
+                result = TryLastDistance(bestLen + 1, len, backward, j, pos, startPos, insCode, baseCost, nodes, result);
+                bestLen = len;
+            }
+        }
+    }
+
+    /// <summary>The copies of several lengths from one of the last distances.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private nuint TryLastDistance(nuint firstLen, nuint lastLen, nuint backward, int j, nuint pos, nuint startPos, uint insCode, float baseCost, ZopfliNode* nodes, nuint result)
+    {
+        float* costs = _costsP + pos;
+        float* costCmd = _costCmdP;
+        float distCost = baseCost + _costDistP[j];
+        for (nuint l = firstLen; l <= lastLen; ++l)
+        {
+            uint copyCode = l < CopyLengthCodesSize ? CopyLengthCodes[l] : 23u;
+            ushort cmdCode = Commands.CombineLengthCodes(insCode, copyCode, j == 0);
+            float cost = (cmdCode < 128 ? baseCost : distCost) + (float)Commands.GetCopyExtra(copyCode) + costCmd[cmdCode];
+            if (cost < costs[l])
+            {
+                costs[l] = cost;
+                UpdateZopfliNode(nodes, pos, startPos, l, l, backward, (nuint)j + 1);
+                result = Math.Max(result, l);
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>The copies from the matches found, from a start position: every length up to a match's, from the nearest match that has it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private nuint TryMatches(BackwardMatch* matches, ushort* symbols, nuint numMatches, nuint maxDistance, nuint len, nuint pos, nuint startPos, uint insCode, float baseCost, ZopfliNode* nodes, nuint result)
+    {
+        nuint maxZopfliLen = MaxZopfliLen(_quality);
+        float* costs = _costsP + pos;
+        float* costDist = _costDistP;
+        float* extraCosts = _lengthCostsP;
+        float* cmdCosts = extraCosts + ((insCode + 1) * PricedLengths);
+        BackwardMatch* end = matches + numMatches;
+        for (; matches != end; ++matches, ++symbols)
+        {
+            nuint maxMatchLen = matches->Length;
+            if (len > maxMatchLen)
+            {
+                continue;
+            }
+
+            nuint dist = matches->Distance;
+            uint symbol = *symbols;
+            float distCost = baseCost + (float)(int)(symbol >> 10) + costDist[symbol & 0x3FF];
+
+            // Only the longest for a dictionary word or a long match.
+            if (dist > maxDistance || maxMatchLen > maxZopfliLen)
+            {
+                len = maxMatchLen + 1;
+                nuint lenCode = dist > maxDistance ? matches->LengthCode : maxMatchLen;
+                uint copyCode = lenCode < CopyLengthCodesSize ? CopyLengthCodes[lenCode] : 23u;
+                float cost = distCost + (float)Commands.GetCopyExtra(copyCode) + _costCmdP[CommandCodes[(insCode * 24) + copyCode]];
+                if (cost < costs[maxMatchLen])
                 {
-                    BackwardMatch match = matches[j];
-                    nuint dist = match.Distance;
-                    bool isDictionaryMatch = dist > dictionaryStart + gap;
-                    nuint distCode = dist + Prefix.NumDistanceShortCodes - 1;
-                    Commands.PrefixEncodeCopyDistance(distCode, numDirectCodes, postfixBits, out ushort distSymbol, out _);
-                    uint distNumExtra = (uint)distSymbol >> 10;
-                    float distCost = baseCost + (float)distNumExtra + costDist[distSymbol & 0x3FF];
+                    costs[maxMatchLen] = cost;
+                    UpdateZopfliNode(nodes, pos, startPos, maxMatchLen, lenCode, dist, 0);
+                    result = Math.Max(result, maxMatchLen);
+                }
 
-                    // Every length up to the match's; only the longest for a dictionary word or a long match.
-                    nuint maxMatchLen = match.Length;
-                    if (len < maxMatchLen && (isDictionaryMatch || maxMatchLen > maxZopfliLen))
+                continue;
+            }
+
+            if (Vector256.IsHardwareAccelerated)
+            {
+                Vector256<float> distCosts = Vector256.Create(distCost);
+                do
+                {
+                    // SAFETY: the tables and the costs hold that many more than the longest length.
+                    Vector256<float> cost = distCosts + Vector256.Load(extraCosts + len) + Vector256.Load(cmdCosts + len);
+                    uint better = Vector256.LessThan(cost, Vector256.Load(costs + len)).ExtractMostSignificantBits();
+                    nuint left = maxMatchLen - len;
+                    if (left < LengthsAtOnce - 1)
                     {
-                        len = maxMatchLen;
+                        better &= (2u << (int)left) - 1;
                     }
 
-                    for (; len <= maxMatchLen; ++len)
+                    for (; better != 0; better &= better - 1)
                     {
-                        nuint lenCode = isDictionaryMatch ? match.LengthCode : len;
-                        uint copyCode = lenCode < CopyLengthCodesSize ? copyCodes[lenCode] : 23u;
-                        ushort cmdCode = commandCodes[(insCode * 24) + copyCode];
-                        float cost = distCost + (float)Commands.GetCopyExtra(copyCode) + costCmd[cmdCode];
-                        if (cost < nodes[pos + len].Cost)
-                        {
-                            UpdateZopfliNode(nodes, pos, start, len, lenCode, dist, 0, cost);
-                            result = Math.Max(result, len);
-                        }
+                        int i = BitOperations.TrailingZeroCount(better);
+                        nuint l = len + (nuint)(uint)i;
+                        costs[l] = cost.GetElement(i);
+                        UpdateZopfliNode(nodes, pos, startPos, l, l, dist, 0);
+                        result = Math.Max(result, l);
                     }
+
+                    len += LengthsAtOnce;
+                }
+                while (len <= maxMatchLen);
+                len = maxMatchLen + 1;
+                continue;
+            }
+
+            for (; len <= maxMatchLen; ++len)
+            {
+                float cost = distCost + extraCosts[len] + cmdCosts[len];
+                if (cost < costs[len])
+                {
+                    costs[len] = cost;
+                    UpdateZopfliNode(nodes, pos, startPos, len, len, dist, 0);
+                    result = Math.Max(result, len);
                 }
             }
         }
@@ -627,20 +752,21 @@ internal sealed unsafe class Zopfli
     }
 
     /// <summary>brotli's <c>ZopfliIterate</c>: a pass over matches found before.</summary>
-    private nuint ZopfliIterate(nuint numBytes, nuint position, byte* ringBuffer, nuint ringBufferMask, int* distCache, uint* numMatches, BackwardMatch* matches, ZopfliNode* nodes)
+    private nuint ZopfliIterate(nuint numBytes, nuint position, byte* ringBuffer, nuint ringBufferMask, int* distCache, uint* numMatches, BackwardMatch* matches, ushort* symbols, ZopfliNode* nodes)
     {
         nuint maxBackwardLimit = MaxBackwardLimit;
-        nuint maxZopfliLen = MaxZopfliLen;
-        StartPosQueue queue;
-        queue.Q = _queue.Ensure(8);
-        queue.Idx = 0;
+        nuint maxZopfliLen = MaxZopfliLen(_quality);
+        Starts starts = default;
+        starts.Capacity = MaxZopfliCandidates;
+        starts.First = _starts.Ensure(starts.Capacity);
         nuint curMatchPos = 0;
-        const nuint gap = 0;
         nodes[0].Length = 0;
-        nodes[0].Cost = 0;
+        _costsP[0] = 0;
+        _lastDistancesP[0] = Vector128.Load(distCache);
+        SetLengthCosts();
         for (nuint i = 0; i + 3 < numBytes; i++)
         {
-            nuint skip = UpdateNodes(numBytes, position, i, ringBuffer, ringBufferMask, maxBackwardLimit, distCache, numMatches[i], matches + curMatchPos, ref queue, nodes);
+            nuint skip = UpdateNodes(numBytes, position, i, ringBuffer, ringBufferMask, maxBackwardLimit, numMatches[i], matches + curMatchPos, symbols + curMatchPos, ref starts, nodes);
             if (skip < LongCopyQuickStep)
             {
                 skip = 0;
@@ -663,7 +789,7 @@ internal sealed unsafe class Zopfli
                         break;
                     }
 
-                    EvaluateNode(position, i, maxBackwardLimit, gap, distCache, ref queue, nodes);
+                    EvaluateNode(position, i, maxBackwardLimit, ref starts, nodes);
                     curMatchPos += numMatches[i];
                     skip--;
                 }
@@ -677,17 +803,20 @@ internal sealed unsafe class Zopfli
     private nuint ComputeShortestPath(nuint numBytes, nuint position, byte* ringBuffer, nuint ringBufferMask, int* distCache, ref HashToBinaryTree hasher, ZopfliNode* nodes)
     {
         nuint maxBackwardLimit = MaxBackwardLimit;
-        nuint maxZopfliLen = MaxZopfliLen;
-        StartPosQueue queue;
-        queue.Q = _queue.Ensure(8);
-        queue.Idx = 0;
+        nuint maxZopfliLen = MaxZopfliLen(_quality);
+        Starts starts = default;
+        starts.Capacity = MaxZopfliCandidates;
+        starts.First = _starts.Ensure(starts.Capacity);
         BackwardMatch* matches = _matches.Ensure(2 * (HashToBinaryTree.MaxNumMatches + 64));
+        ushort* symbols = _symbols.Ensure(2 * (HashToBinaryTree.MaxNumMatches + 64));
         nuint storeEnd = numBytes >= HashToBinaryTree.StoreLookahead ? position + numBytes - HashToBinaryTree.StoreLookahead + 1 : position;
         const nuint gap = 0;
         nodes[0].Length = 0;
-        nodes[0].Cost = 0;
+        _costsP[0] = 0;
+        _lastDistancesP[0] = Vector128.Load(distCache);
         InitCostModel(numBytes);
         SetCostModelFromLiteralCosts(position, ringBuffer, ringBufferMask);
+        SetLengthCosts();
         for (nuint i = 0; i + HashToBinaryTree.HashTypeLength - 1 < numBytes; i++)
         {
             nuint pos = position + i;
@@ -700,7 +829,8 @@ internal sealed unsafe class Zopfli
                 numFound = 1;
             }
 
-            nuint skip = UpdateNodes(numBytes, position, i, ringBuffer, ringBufferMask, maxBackwardLimit, distCache, numFound, matches, ref queue, nodes);
+            EncodeDistances(matches, numFound, symbols);
+            nuint skip = UpdateNodes(numBytes, position, i, ringBuffer, ringBufferMask, maxBackwardLimit, numFound, matches, symbols, ref starts, nodes);
             if (skip < LongCopyQuickStep)
             {
                 skip = 0;
@@ -724,7 +854,7 @@ internal sealed unsafe class Zopfli
                         break;
                     }
 
-                    EvaluateNode(position, i, maxBackwardLimit, gap, distCache, ref queue, nodes);
+                    EvaluateNode(position, i, maxBackwardLimit, ref starts, nodes);
                     skip--;
                 }
             }
@@ -737,8 +867,7 @@ internal sealed unsafe class Zopfli
     public void CreateBackwardReferences(nuint numBytes, nuint position, byte* ringBuffer, nuint ringBufferMask, in DistanceParams dist, ref HashToBinaryTree hasher, int* distCache, ref nuint lastInsertLen, Command* commands, ref nuint numCommands, ref nuint numLiterals)
     {
         _dist = dist;
-        ZopfliNode* nodes = _nodes.Ensure(numBytes + 1);
-        InitZopfliNodes(nodes, numBytes + 1);
+        ZopfliNode* nodes = NewNodes(numBytes);
         numCommands += ComputeShortestPath(numBytes, position, ringBuffer, ringBufferMask, distCache, ref hasher, nodes);
         CreateCommands(numBytes, position, nodes, distCache, ref lastInsertLen, commands, ref numLiterals);
     }
@@ -804,11 +933,12 @@ internal sealed unsafe class Zopfli
         nuint origLastInsertLen = lastInsertLen;
         new Span<int>(distCache, 4).CopyTo(new Span<int>(origDistCache, 4));
         nuint origNumCommands = numCommands;
-        ZopfliNode* nodes = _nodes.Ensure(numBytes + 1);
         InitCostModel(numBytes);
+        ushort* symbols = _symbols.Ensure(curMatchPos);
+        EncodeDistances(matches, curMatchPos, symbols);
         for (int i = 0; i < 2; i++)
         {
-            InitZopfliNodes(nodes, numBytes + 1);
+            ZopfliNode* nodes = NewNodes(numBytes);
             if (i == 0)
             {
                 SetCostModelFromLiteralCosts(position, ringBuffer, ringBufferMask);
@@ -822,7 +952,7 @@ internal sealed unsafe class Zopfli
             numLiterals = origNumLiterals;
             lastInsertLen = origLastInsertLen;
             new Span<int>(origDistCache, 4).CopyTo(new Span<int>(distCache, 4));
-            numCommands += ZopfliIterate(numBytes, position, ringBuffer, ringBufferMask, distCache, numMatches, matches, nodes);
+            numCommands += ZopfliIterate(numBytes, position, ringBuffer, ringBufferMask, distCache, numMatches, matches, symbols, nodes);
             CreateCommands(numBytes, position, nodes, distCache, ref lastInsertLen, commands, ref numLiterals);
         }
     }

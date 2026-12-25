@@ -1,7 +1,9 @@
 using System;
 using System.Diagnostics;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Brotli.Internal;
@@ -95,22 +97,140 @@ internal static unsafe partial class StaticDictionaryLut
     }
 
     /// <summary>
+    /// The fifth and the sixth bytes the data must have for a word of the table to be of use, 0 for any byte,
+    /// and the ends of the lists of words, a bit each: made from the tables at the first use.
+    /// </summary>
+    /// <remarks>
+    /// A list holds the words that begin with the same four bytes, more or less. At a position with a match of
+    /// four bytes or more already, a word whose fifth byte is not the data's gives nothing longer, unless its
+    /// last letters may be cut off or it ends there; nor does one whose sixth byte is not, past five bytes.
+    /// Nearly all of the words fail that, sixteen at a time, without being read.
+    /// </remarks>
+    private static class WordTags
+    {
+        private static readonly ushort[] BytesArray = MakeBytes();
+        private static readonly byte[] EndsArray = MakeEnds();
+
+        // SAFETY: arrays of the pinned heap, that the fields above keep.
+        public static readonly ushort* Bytes = (ushort*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(BytesArray));
+        public static readonly byte* Ends = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(EndsArray));
+
+        private static ushort[] MakeBytes()
+        {
+            ushort[] tags = GC.AllocateArray<ushort>(Words.Length + WordList.AtOnce, pinned: true);
+            for (int i = 1; i < Words.Length; i++)
+            {
+                // As is, all letters but the last are enough; with letters upper case, every one counts.
+                uint w = Words[i];
+                uint transform = Transform(w);
+                nuint length = w & 0x1F;
+                nuint needed = transform == 0 ? length - 1 : length;
+                byte* word = Word(length, w >> 16);
+                int fifth = needed > 4 ? Expected(word[4], transform) : 0;
+                int sixth = needed > 5 ? Expected(word[5], transform) : 0;
+                tags[i] = (ushort)(fifth | (sixth << 8));
+            }
+
+            return tags;
+        }
+
+        private static byte[] MakeEnds()
+        {
+            byte[] ends = GC.AllocateArray<byte>((Words.Length / 8) + 1 + sizeof(uint), pinned: true);
+            for (int i = 1; i < Words.Length; i++)
+            {
+                ends[i >> 3] |= (byte)((Words[i] >> 7 & 1) << (i & 7));
+            }
+
+            return ends;
+        }
+
+        private static byte Expected(byte letter, uint transform) =>
+            transform is not (0 or UppercaseFirst) && letter is >= (byte)'a' and <= (byte)'z' ? (byte)(letter ^ 32) : letter;
+    }
+
+    /// <summary>The words of a list that may be of use, by their tags.</summary>
+    private ref struct WordList
+    {
+        public const int AtOnce = 16;
+
+        private readonly Vector256<byte> _data;
+        private readonly Vector256<byte> _any;
+        private nuint _offset;
+        private uint _left;
+        private bool _last;
+
+        /// <summary>
+        /// The list at <paramref name="offset"/>, empty at 0, for the words <paramref name="data"/> starts with;
+        /// whether their fifth byte must be the data's, and their sixth.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public WordList(nuint offset, byte* data, bool fifth, bool sixth)
+        {
+            _offset = offset;
+            _left = 0;
+            _last = offset == 0;
+            _data = default;
+            _any = default;
+            if (!_last)
+            {
+                _data = Vector256.Create(Unsafe.ReadUnaligned<ushort>(data + 4)).AsByte();
+                _any = Vector256.Create((ushort)((fifth ? 0 : 0xFF) | (sixth ? 0 : 0xFF00))).AsByte();
+                Load();
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool MoveNext(out uint word)
+        {
+            while (_left == 0)
+            {
+                if (_last)
+                {
+                    word = 0;
+                    return false;
+                }
+
+                _offset += AtOnce;
+                Load();
+            }
+
+            word = Words[(int)_offset + BitOperations.TrailingZeroCount(_left)];
+            _left &= _left - 1;
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void Load()
+        {
+            // SAFETY: a list ends within the table, whose tags and ends have that many more than its words.
+            uint ends = (Unsafe.ReadUnaligned<uint>(WordTags.Ends + (_offset >> 3)) >> (int)(_offset & 7)) & 0xFFFF;
+            _last = ends != 0;
+            _left = (ends ^ (ends - 1)) & 0xFFFF;
+            if (Vector128.IsHardwareAccelerated)
+            {
+                Vector256<byte> tags = Vector256.Load(WordTags.Bytes + _offset).AsByte();
+                Vector256<byte> same = Vector256.Equals(tags, _data) | Vector256.Equals(tags, Vector256<byte>.Zero) | _any;
+                _left &= Vector256.Equals(same.AsUInt16(), Vector256<ushort>.AllBitsSet).ExtractMostSignificantBits();
+            }
+        }
+    }
+
+    /// <summary>
     /// The matches of <paramref name="minLength"/> to <paramref name="maxLength"/> bytes into
     /// <paramref name="matches"/>, indexed by length: the smallest of distance &lt;&lt; 5 plus the word's length.
+    /// There may be shorter ones too, but not all of them.
     /// </summary>
     public static bool FindAllStaticDictionaryMatches(byte* data, nuint minLength, nuint maxLength, uint* matches)
     {
         bool hasFoundMatch = false;
         {
-            nuint offset = Buckets[(int)Hash(data)];
-            bool end = offset == 0;
-            while (!end)
+            WordList list = new(Buckets[(int)Hash(data)], data, minLength > 4, minLength > 5);
+            while (list.MoveNext(out uint w))
             {
-                uint w = Words[(int)offset++];
                 nuint l = w & 0x1F;
                 nuint n = (nuint)1 << SizeBits(l);
                 nuint id = w >> 16;
-                end = (w & 0x80) != 0;
                 if (Transform(w) == 0)
                 {
                     nuint matchlen =
@@ -482,15 +602,12 @@ internal static unsafe partial class StaticDictionaryLut
         if (maxLength >= 5 && (data[0] == ' ' || data[0] == '.'))
         {
             bool isSpace = (data[0] == ' ');
-            nuint offset = Buckets[(int)Hash(&data[1])];
-            bool end = offset == 0;
-            while (!end)
+            WordList list = new(Buckets[(int)Hash(&data[1])], data + 1, true, true);
+            while (list.MoveNext(out uint w))
             {
-                uint w = Words[(int)offset++];
                 nuint l = w & 0x1F;
                 nuint n = (nuint)1 << SizeBits(l);
                 nuint id = w >> 16;
-                end = (w & 0x80) != 0;
                 if (Transform(w) == 0)
                 {
                     byte* s;
@@ -614,15 +731,12 @@ internal static unsafe partial class StaticDictionaryLut
                  (data[0] == 'e' || data[0] == 's' || data[0] == ',')) ||
                 (data[0] == 0xC2 && data[1] == 0xA0))
             {
-                nuint offset = Buckets[(int)Hash(&data[2])];
-                bool end = offset == 0;
-                while (!end)
+                WordList list = new(Buckets[(int)Hash(&data[2])], data + 2, true, true);
+                while (list.MoveNext(out uint w))
                 {
-                    uint w = Words[(int)offset++];
                     nuint l = w & 0x1F;
                     nuint n = (nuint)1 << SizeBits(l);
                     nuint id = w >> 16;
-                    end = (w & 0x80) != 0;
                     if (Transform(w) == 0 &&
                         IsMatch(l, id, Transform(w), &data[2], maxLength - 2))
                     {
@@ -649,15 +763,12 @@ internal static unsafe partial class StaticDictionaryLut
                 (data[0] == '.' && data[1] == 'c' && data[2] == 'o' &&
                  data[3] == 'm' && data[4] == '/'))
             {
-                nuint offset = Buckets[(int)Hash(&data[5])];
-                bool end = offset == 0;
-                while (!end)
+                WordList list = new(Buckets[(int)Hash(&data[5])], data + 5, true, true);
+                while (list.MoveNext(out uint w))
                 {
-                    uint w = Words[(int)offset++];
                     nuint l = w & 0x1F;
                     nuint n = (nuint)1 << SizeBits(l);
                     nuint id = w >> 16;
-                    end = (w & 0x80) != 0;
                     if (Transform(w) == 0 &&
                         IsMatch(l, id, Transform(w), &data[5], maxLength - 5))
                     {
