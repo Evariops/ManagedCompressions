@@ -32,18 +32,13 @@ internal sealed unsafe partial class CompressEngine
     /// </summary>
     private bool WriteBlock(ref BitOutput o, byte* data, int length, bool final)
     {
-        // The frequencies: the four counts of each byte added, the end of the block once, the lengths.
         Span<int> literalFrequencies = stackalloc int[286];
-        ReadOnlySpan<int> counts = _literalCounts;
-        for (int b = 0; b < 256; b += Vector128<int>.Count)
-        {
-            Vector128<int> sum = Vector128.Create(counts[b..]) + Vector128.Create(counts[(256 + b)..]) + Vector128.Create(counts[(512 + b)..]) + Vector128.Create(counts[(768 + b)..]);
-            sum.CopyTo(literalFrequencies[b..]);
-        }
-
+        Span<int> distanceFrequencies = stackalloc int[30];
+        CountLiterals(_literals.AsSpan(0, _literalCount), literalFrequencies);
+        literalFrequencies[256..].Clear();
+        distanceFrequencies.Clear();
         literalFrequencies[256] = 1;
-        _lengthCounts.CopyTo(literalFrequencies[257..]);
-        ReadOnlySpan<int> distanceFrequencies = _distanceCounts;
+        CountMatches(literalFrequencies[257..], distanceFrequencies);
 
         long extraBits = ExtraBits(literalFrequencies, distanceFrequencies);
         long fixedBits = 3 + extraBits + FixedCost(literalFrequencies, distanceFrequencies);
@@ -135,7 +130,7 @@ internal sealed unsafe partial class CompressEngine
     /// The block's symbols, then its end, with the codes given: a literal's code, or a length's code and
     /// extra bits then its distance's, each written at once below the bits already there.
     /// </summary>
-    private void WriteSymbols(ref BitOutput o, ReadOnlySpan<byte> literalLengths, ReadOnlySpan<ushort> literalCodes, ReadOnlySpan<byte> distanceLengths, ReadOnlySpan<ushort> distanceCodes)
+    private void WriteSymbols(ref BitOutput output, ReadOnlySpan<byte> literalLengths, ReadOnlySpan<ushort> literalCodes, ReadOnlySpan<byte> distanceLengths, ReadOnlySpan<ushort> distanceCodes)
     {
         // Each length minus 3: its code, its extra bits above, and their count, for the block.
         uint* lengthCodes = stackalloc uint[256];
@@ -164,80 +159,129 @@ internal sealed unsafe partial class CompressEngine
             distance[s] = ((uint)distanceCodes[s] << 5) | distanceLengths[s];
         }
 
-        uint* buffer = Pointer(_symbolBuffer);
-        int symbols = _symbols;
-        ulong bits = o.Bits;
-        int count = o.Count;
-        byte* next = o.Next;
-        byte* end = o.End;
-        for (int i = 0; i < symbols; i++)
+        // In a local, whose fields the JIT keeps in registers.
+        BitOutput o = output;
+        byte* run = Pointer(_literals);
+        ulong* match = Pointer(_matches);
+        ulong* matchEnd = match + _matchCount;
+        for (; match < matchEnd; match++)
         {
-            uint s = buffer[i];
-            uint d = s >> 8;
-            uint v = s & 0xFF;
-            if (d == 0)
-            {
-                uint entry = literal[v];
-                bits |= (ulong)(entry >> 5) << count;
-                count += (int)(entry & 0x1F);
-            }
-            else
-            {
-                uint entry = lengthCodes[v];
-                bits |= (ulong)(entry >> 5) << count;
-                count += (int)(entry & 0x1F);
+            ulong m = *match;
+            byte* runEnd = run + (int)(m >> 32);
+            WriteLiterals(ref o, run, runEnd, literal);
+            run = runEnd;
 
-                // The distance's symbol and extra bits, from the position of its highest bit.
-                uint dm = d - 1;
-                int symbol;
-                int extraCount;
-                if (dm < 4)
-                {
-                    symbol = (int)dm;
-                    extraCount = 0;
-                }
-                else
-                {
-                    int top = BitOperations.Log2(dm);
-                    extraCount = top - 1;
-                    symbol = (top << 1) + (int)((dm >> extraCount) & 1);
-                }
+            uint entry = lengthCodes[(byte)m];
+            ulong value = entry >> 5;
+            int valueBits = (int)(entry & 0x1F);
 
-                uint code = distance[symbol];
-                int codeLength = (int)(code & 0x1F);
-                ulong value = (code >> 5) | ((ulong)(dm & ((1u << extraCount) - 1)) << codeLength);
-                bits |= value << count;
-                count += codeLength + extraCount;
+            // The distance's symbol and extra bits, from the position of its highest bit.
+            uint dm = (uint)m >> 8;
+            int symbol = (int)dm;
+            int extraCount = 0;
+            if (dm >= 4)
+            {
+                int top = BitOperations.Log2(dm);
+                extraCount = top - 1;
+                symbol = (top << 1) + (int)((dm >> extraCount) & 1);
             }
 
-            // Eight bytes stored at a time while 16 bytes of room remain: a symbol takes 48 bits at most.
-            // Near the end, a byte at a time, each checked: the room is the block's exact cost, which
-            // WriteBlock checked against the bits it counted.
-            if (end - next >= 16)
-            {
-                Unsafe.WriteUnaligned(next, bits);
-                next += count >> 3;
-                bits >>= count & 56;
-                count &= 7;
-            }
-            else
-            {
-                while (count >= 8)
-                {
-                    Invariant.Require(next < end);
-                    *next++ = (byte)bits;
-                    bits >>= 8;
-                    count -= 8;
-                }
-            }
+            uint code = distance[symbol];
+            int codeLength = (int)(code & 0x1F);
+            value |= ((code >> 5) | ((ulong)(dm & ((1u << extraCount) - 1)) << codeLength)) << valueBits;
+            valueBits += codeLength + extraCount;
+            o.Write(value, valueBits);
         }
 
-        o.Bits = bits;
-        o.Count = count;
-        o.Next = next;
+        WriteLiterals(ref o, run, Pointer(_literals) + _literalCount, literal);
 
         // The end of the block.
         Put(ref o, (uint)(literalCodes[256]), literalLengths[256]);
+        output = o;
+    }
+
+    /// <summary>The codes of the literals from <paramref name="run"/> to <paramref name="end"/>, three to a write: 45 bits at most.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteLiterals(ref BitOutput o, byte* run, byte* end, uint* codes)
+    {
+        while (end - run >= 3)
+        {
+            uint first = codes[run[0]];
+            uint second = codes[run[1]];
+            uint third = codes[run[2]];
+            int count = (int)(first & 0x1F);
+            ulong value = first >> 5;
+            value |= (ulong)(second >> 5) << count;
+            count += (int)(second & 0x1F);
+            value |= (ulong)(third >> 5) << count;
+            count += (int)(third & 0x1F);
+            o.Write(value, count);
+            run += 3;
+        }
+
+        if (run < end)
+        {
+            uint first = codes[run[0]];
+            int count = (int)(first & 0x1F);
+            ulong value = first >> 5;
+            if (run + 1 < end)
+            {
+                uint second = codes[run[1]];
+                value |= (ulong)(second >> 5) << count;
+                count += (int)(second & 0x1F);
+            }
+
+            o.Write(value, count);
+        }
+    }
+
+    /// <summary>
+    /// How often each byte occurs in <paramref name="literals"/>, in four tables, a literal's by its place
+    /// modulo 4, so that a byte repeated does not wait on its own count.
+    /// </summary>
+    private static void CountLiterals(ReadOnlySpan<byte> literals, Span<int> frequencies)
+    {
+        uint* counts = stackalloc uint[4 * 256];
+        new Span<uint>(counts, 4 * 256).Clear();
+        fixed (byte* start = literals)
+        {
+            byte* p = start;
+            byte* end = start + literals.Length;
+            for (; end - p >= 8; p += 8)
+            {
+                ulong eight = Unsafe.ReadUnaligned<ulong>(p);
+                counts[(byte)eight]++;
+                counts[256 + (byte)(eight >> 8)]++;
+                counts[512 + (byte)(eight >> 16)]++;
+                counts[768 + (byte)(eight >> 24)]++;
+                counts[(byte)(eight >> 32)]++;
+                counts[256 + (byte)(eight >> 40)]++;
+                counts[512 + (byte)(eight >> 48)]++;
+                counts[768 + (eight >> 56)]++;
+            }
+
+            for (; p < end; p++)
+            {
+                counts[*p]++;
+            }
+        }
+
+        for (int b = 0; b < 256; b += Vector128<int>.Count)
+        {
+            Vector128<uint> sum = Vector128.Load(counts + b) + Vector128.Load(counts + 256 + b) + Vector128.Load(counts + 512 + b) + Vector128.Load(counts + 768 + b);
+            sum.AsInt32().CopyTo(frequencies[b..]);
+        }
+    }
+
+    /// <summary>How often each length symbol and each distance symbol occurs in the block's matches.</summary>
+    private void CountMatches(Span<int> lengths, Span<int> distances)
+    {
+        ReadOnlySpan<byte> symbols = LengthSymbols;
+        foreach (ulong match in _matches.AsSpan(0, _matchCount))
+        {
+            lengths[symbols[(byte)match]]++;
+            distances[DistanceSymbolOf((int)((uint)match >> 8))]++;
+        }
     }
 
     /// <summary>Writes <paramref name="count"/> bits, below 32, then the whole bytes they complete, each checked against the end.</summary>

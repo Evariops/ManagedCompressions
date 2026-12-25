@@ -1,3 +1,5 @@
+using System;
+using System.IO;
 using System.IO.Compression;
 using System.Threading.Tasks;
 using Xunit;
@@ -23,4 +25,55 @@ public sealed class UnderlyingFailureTests
     public Task An_output_that_lost_a_write_is_never_ended(CompressionLevel level, ZlibFormat format) =>
         ManagedCompressions.Tests.UnderlyingFailures.CheckLostWritesAsync(
             s => new ZlibCompressionStream(s, level, format, leaveOpen: true), s => new ZlibCompressionStream(s, CompressionMode.Decompress, format), $"ZlibCompressionStream, {level}, {format}");
+
+    /// <summary>
+    /// Once a write is lost, the output gets nothing more, from a write, a flush or the disposal: in raw
+    /// DEFLATE, what follows a gap can read as a last block, by chance, and the content end there.
+    /// </summary>
+    [Theory]
+    [InlineData(CompressionLevel.Fastest)]
+    [InlineData(CompressionLevel.Optimal)]
+    public void Nothing_follows_a_lost_write(CompressionLevel level)
+    {
+        byte[] content = new byte[40_000];
+        new Random(3).NextBytes(content);
+        var underlying = new OneFailure();
+        var stream = new ZlibCompressionStream(underlying, level, ZlibFormat.Deflate, leaveOpen: true);
+        stream.Write(content);
+        stream.Flush();
+        long before = underlying.Length;
+        underlying.Fails = true;
+        Assert.Throws<IOException>(() =>
+        {
+            stream.Write(content);
+            stream.Flush();
+        });
+        underlying.Fails = false;
+        for (int i = 0; i < 5; i++)
+        {
+            stream.Write(content);
+            stream.Flush();
+        }
+
+        stream.Dispose();
+        Assert.True(before > 0);
+        Assert.Equal(before, underlying.Length);
+    }
+
+    /// <summary>A stream whose writes throw while <see cref="Fails"/>, having taken nothing.</summary>
+    private sealed class OneFailure : MemoryStream
+    {
+        public bool Fails { get; set; }
+
+        // A class derived from MemoryStream gets the writes of spans here too.
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            if (Fails)
+            {
+                throw new IOException("The disk is full (test).");
+            }
+
+            base.Write(buffer, offset, count);
+        }
+    }
 }

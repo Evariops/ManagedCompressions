@@ -15,7 +15,7 @@ namespace ManagedCompressions.Zlib.Internal;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The hash table and the chains hold positions shifted by <see cref="_base"/>, which each stream moves
+/// The tables hold positions shifted by <see cref="_base"/>, which each stream moves
 /// past the positions of the stream before by more than the window: an entry left from an earlier stream
 /// is then always too far back to be taken, and the tables are never cleared between streams, only when
 /// the positions would overflow. A stream compressed after others is therefore the stream a new engine
@@ -38,8 +38,8 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>DEFLATE's longest match.</summary>
     private const int MaxMatch = 258;
 
+    /// <summary>The buckets, for the levels that search them; empty at the others.</summary>
     private readonly int[] _head;
-    private readonly ushort[] _chain;
 
     /// <summary>The positions a row holds (<see cref="MatchConfig.Rows"/>).</summary>
     private const int RowEntries = 16;
@@ -48,13 +48,23 @@ internal sealed unsafe partial class CompressEngine
     private const int RowTagBits = 8;
 
     /// <summary>
-    /// The rows, for the levels that search them, which have no hash table and no chains; empty at the
-    /// others: <see cref="RowEntries"/> positions and as many tags each, and the place of the latest.
+    /// The rows, for the levels that search them, which have no buckets; empty at the others: <see cref="RowEntries"/> entries each, a position and its tag in one word, the latest first.
+    /// Pinned, from the first line of cache on: a row is one line.
     /// </summary>
-    private readonly int[] _rowPositions = [];
-    private readonly byte[] _rowTags = [];
-    private readonly byte[] _rowHeads = [];
+    private readonly uint[] _rows = [];
+
+    /// <summary>The rows of seven bytes, half as many of twice as many entries, for level 9; empty at the others.</summary>
+    private readonly uint[] _longRows = [];
+
+    /// <summary>
+    /// The size of a source in one call up to which level 9 does without the rows of seven bytes: the
+    /// positions of so few bytes rarely fill a row of four, and it is as fast again by half.
+    /// </summary>
+    private const int LongRowsFrom = 1 << 13;
     private readonly int _rowBits;
+
+    /// <summary>The position the rows were last swept at (<see cref="SweepRows"/>).</summary>
+    private int _rowsSwept;
 
     /// <summary>The last position of each three bytes, for the levels that look for matches of three; null at the others.</summary>
     private readonly int[]? _three;
@@ -62,29 +72,27 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>The bits of the hash of three bytes.</summary>
     private const int ThreeTableBits = 14;
     private readonly int _hashShift;
-    private readonly int _windowMask;
 
-    /// <summary>The farthest distance taken: one less than the window, so that a chain slot is never overwritten by a position the search can still reach.</summary>
+    /// <summary>The farthest distance taken: one less than the window.</summary>
     private readonly int _maxDistance;
 
     /// <summary>What a position in the current input is shifted by in the tables.</summary>
     private int _base;
 
     /// <summary>
-    /// The symbols of the block being gathered, pinned: a literal's byte, below 256, or a match's distance
-    /// above its length minus 3.
+    /// The block being gathered, pinned: its literals one after the other, and a word a match
+    /// (<see cref="Gathered.Match"/>), the literals before it among its bits. Eight bytes past the literals
+    /// take the excess of <see cref="CopyLiterals"/>'s last store.
     /// </summary>
-    private readonly uint[] _symbolBuffer = GC.AllocateUninitializedArray<uint>(BlockSymbols, pinned: true);
-    private int _symbols;
+    private readonly byte[] _literals = GC.AllocateUninitializedArray<byte>(BlockSymbols + sizeof(ulong), pinned: true);
+    private readonly ulong[] _matches = GC.AllocateUninitializedArray<ulong>(BlockSymbols, pinned: true);
+    private int _literalCount;
+    private int _matchCount;
 
-    /// <summary>
-    /// How often each byte occurs as a literal in the block, counted in four tables, a symbol's by its
-    /// place modulo 4, so that a byte repeated does not wait on its own count; and the length and distance
-    /// symbols.
-    /// </summary>
-    private readonly int[] _literalCounts = new int[4 * 256];
-    private readonly int[] _lengthCounts = new int[29];
-    private readonly int[] _distanceCounts = new int[30];
+    /// <summary>The literals after the last match.</summary>
+    private int _run;
+
+    private int Symbols => _literalCount + _matchCount;
 
     public CompressEngine(ZlibCompressionOptions options, ZlibFormat format)
         : this(options.Level, options.WindowLog, options.EffectiveMemoryLevel, options.Strategy, format)
@@ -105,20 +113,17 @@ internal sealed unsafe partial class CompressEngine
         MemoryLevel = memoryLevel;
         Strategy = strategy;
         Config = Configs[Level];
-        int hashBits = Math.Min(MemoryLevel + 7, 16);
+        int hashBits = Math.Min(MemoryLevel + 7, Config.Ways == 1 ? 15 : 16);
         _rowBits = Math.Min(MemoryLevel + 4, 12);
         if (Config.Rows)
         {
-            _rowPositions = new int[RowEntries << _rowBits];
-            _rowTags = new byte[RowEntries << _rowBits];
-            _rowHeads = new byte[1 << _rowBits];
+            _rows = AllocateRows(1 << _rowBits, lines: 1);
+            _longRows = Config.Deep ? AllocateRows(1 << (_rowBits - 1), lines: 2) : [];
         }
 
         _head = Config.Rows ? [] : new int[1 << hashBits];
         _hashShift = 32 - hashBits;
         _three = Config.ThreeBytes ? new int[1 << ThreeTableBits] : null;
-        _chain = Config.Rows ? [] : new ushort[1 << WindowLog];
-        _windowMask = (1 << WindowLog) - 1;
         _maxDistance = (1 << WindowLog) - 1;
         _base = FirstBase;
     }
@@ -176,7 +181,9 @@ internal sealed unsafe partial class CompressEngine
         }
 
         Array.Clear(_head);
-        Array.Clear(_rowPositions);
+        Array.Clear(_rows);
+        Array.Clear(_longRows);
+        _rowsSwept = 0;
         if (_three is not null)
         {
             Array.Clear(_three);
@@ -242,7 +249,7 @@ internal sealed unsafe partial class CompressEngine
                 }
 
                 stop = (int)Math.Min(length, (long)PositionLimit - _base);
-                position = Gather(src, position, stop, length);
+                position = Gather(src, position, stop, length, Config.Deep && length > LongRowsFrom);
             }
             while (position >= stop && stop < length);
 
@@ -262,14 +269,16 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>
     /// The symbols of the block from <paramref name="position"/>, as the strategy and the level find them:
     /// where they stopped. At level 0, none: the bytes up to <paramref name="stop"/> are the block, which
-    /// <see cref="EmitBlock"/> stores, as zlib's level 0 does.
+    /// <see cref="EmitBlock"/> stores, as zlib's level 0 does. With <paramref name="deep"/>, the rows of
+    /// seven bytes serve.
     /// </summary>
-    private int Gather(byte* src, int position, int stop, int end) => Level == 0 ? stop : Strategy switch
+    private int Gather(byte* src, int position, int stop, int end, bool deep) => Level == 0 ? stop : Strategy switch
     {
         ZlibStrategy.HuffmanOnly => Literals(src, position, stop, end),
         ZlibStrategy.RunLengthEncoding => Runs(src, position, stop, end),
-        _ when Config.Rows => LazyRows(src, position, stop, end),
-        _ => Config.Lazy ? LazyMatches(src, position, stop, end) : GreedyMatches(src, position, stop, end),
+        _ when Config.Ways != 0 => Buckets(src, position, stop, end),
+        _ when deep => Rows<FourAndSevenBytes>(src, position, stop, end),
+        _ => Rows<FourBytes>(src, position, stop, end),
     };
 
     /// <summary>The zlib header (CMF, FLG) or the gzip header; nothing for raw DEFLATE.</summary>
@@ -315,10 +324,9 @@ internal sealed unsafe partial class CompressEngine
 
     private void ClearBlock()
     {
-        _symbols = 0;
-        _literalCounts.AsSpan().Clear();
-        _lengthCounts.AsSpan().Clear();
-        _distanceCounts.AsSpan().Clear();
+        _literalCount = 0;
+        _matchCount = 0;
+        _run = 0;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -336,6 +344,34 @@ internal sealed unsafe partial class CompressEngine
         public readonly byte* End = end;
         public ulong Bits;
         public int Count;
+
+        /// <summary>
+        /// Writes <paramref name="count"/> bits, 56 at most, after those begun, below 8: eight bytes stored
+        /// while they fit; near the end, a byte at a time, each checked: the room is the block's exact cost,
+        /// which <see cref="WriteBlock"/> checked against the bits it counted.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void Write(ulong value, int count)
+        {
+            Bits |= value << Count;
+            Count += count;
+            if (End - Next >= sizeof(ulong))
+            {
+                Unsafe.WriteUnaligned(Next, Bits);
+                Next += Count >> 3;
+                Bits >>= Count & 56;
+                Count &= 7;
+                return;
+            }
+
+            while (Count >= 8)
+            {
+                Invariant.Require(Next < End);
+                *Next++ = (byte)Bits;
+                Bits >>= 8;
+                Count -= 8;
+            }
+        }
 
         /// <summary>Whole bytes, after the bits written: at a byte boundary.</summary>
         public bool TryWriteBytes(ReadOnlySpan<byte> bytes)

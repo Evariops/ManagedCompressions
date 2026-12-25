@@ -20,7 +20,7 @@ public sealed class PositionShiftTests
     public static TheoryData<int, int, int> Shifts()
     {
         TheoryData<int, int, int> cases = [];
-        foreach (int level in new[] { 2, 4, 6, 9 })
+        foreach (int level in new[] { 1, 2, 3, 4, 6, 9 })
         {
             foreach (int windowLog in new[] { 15, 10 })
             {

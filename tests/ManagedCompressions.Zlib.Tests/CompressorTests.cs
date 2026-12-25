@@ -137,6 +137,39 @@ public sealed class CompressorTests
         }
     }
 
+    /// <summary>
+    /// <see cref="ZlibStrategy.Filtered"/> takes no match below six bytes, at any level: of a content whose
+    /// longest repetition has five, it writes what <see cref="ZlibStrategy.HuffmanOnly"/> writes.
+    /// </summary>
+    [Fact]
+    public void Filtered_takes_no_short_match()
+    {
+        // Noise below 128, and here and there 3 to 5 bytes of the content before, between two bytes from 128
+        // that no repetition near can run on through.
+        var random = new Random(1);
+        byte[] data = new byte[40_000];
+        for (int i = 0; i < data.Length; i++)
+        {
+            data[i] = (byte)random.Next(128);
+        }
+
+        byte edge = 0;
+        for (int at = 1000; at < data.Length - 8; at += 20)
+        {
+            int length = 3 + random.Next(3);
+            data.AsSpan(at - 2 - random.Next(900) - length, length).CopyTo(data.AsSpan(at));
+            data[at - 1] = (byte)(128 | edge++);
+            data[at + length] = (byte)(128 | edge++);
+        }
+
+        for (int level = 1; level <= 9; level++)
+        {
+            byte[] literals = Compress(new ZlibCompressor(new ZlibCompressionOptions { Level = level, Strategy = ZlibStrategy.HuffmanOnly }, ZlibFormat.Deflate), data, $"l{level}");
+            byte[] filtered = Compress(new ZlibCompressor(new ZlibCompressionOptions { Level = level, Strategy = ZlibStrategy.Filtered }, ZlibFormat.Deflate), data, $"l{level}");
+            Assert.True(filtered.AsSpan().SequenceEqual(literals), $"l{level}: {filtered.Length} bytes, {literals.Length} without a match");
+        }
+    }
+
     [Fact]
     public void The_parameters_are_checked()
     {

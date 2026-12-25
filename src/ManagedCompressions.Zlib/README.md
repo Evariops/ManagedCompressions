@@ -60,7 +60,7 @@ written)` is the same call, false when the stream does not fit.
 | `level` | 0 (stored) to 9 (densest) | 6, zlib's and .NET's |
 | `windowLog` | 8 (256 bytes) to 15 (32 KiB): a zlib header records it, and no match reaches farther | 15 |
 | `strategy` | `Default`, `Filtered` (matches of 5 bytes or fewer written as literals), `HuffmanOnly`, `RunLengthEncoding` (matches at a distance of 1 only), `Fixed` (the fixed codes for every block not stored) | `Default` |
-| `ZlibCompressionOptions.MemoryLevel` | 1 to 9: a hash table of 2^(level+7) entries, or 2^(level+8) at the compression levels 4 to 8, 64 Ki at most | 8 |
+| `ZlibCompressionOptions.MemoryLevel` | 1 to 9: a hash table of 2^(level+7) entries, or 2^(level+8) from the compression level 4 on, 64 Ki at most, twice at level 9 | 8 |
 
 The streams are the compressor's own, not zlib-ng's bytes. What it guarantees is that zlib, zlib-ng and
 .NET read them back: the tests decode every stream they write with zlib-ng, with .NET's `DeflateStream`,
@@ -70,8 +70,8 @@ that no match reaches past the window. A gzip header holds no name and no time, 
 same content and parameters, whatever it compressed before.
 
 Levels 1 to 3 take the longest match they find at once, level 1 from a single candidate; levels 4 to 9
-wait a byte for a longer one, as RFC 1951 describes, looking at more of the earlier places as the level
-grows; from level 6 on, they also take matches of three bytes, from a table of the last place of each
+wait a byte for a longer one, as RFC 1951 describes, and level 9 a second byte, looking at more of the
+earlier places as the level grows; from level 6 on, they also take matches of three bytes, from a table of the last place of each
 three bytes, when they are near enough for their distance to cost less than three literals. Each block of 16,384 symbols is written in the shortest of DEFLATE's three forms, to the bit.
 
 A compressor is not thread-safe: use one per thread.
@@ -89,7 +89,7 @@ the machine, but not the bytes `Compress` writes; it is as small within 0.2 % on
 1 % larger on some contents of a few sections. A destination of `GetMaxCompressedLength` bytes always
 holds it; one too small throws `ArgumentException`.
 Up to 256 KiB of content, and at level 0, it does what `Compress` does, on the calling thread. Each thread
-takes the memory of a compressor, 460 KiB at most, which the compressor keeps for its next call.
+takes the memory of a compressor, 470 KiB, 720 KiB at level 9, which the compressor keeps for its next call.
 
 ### Decompression
 
@@ -171,7 +171,7 @@ status = encoder.Compress(lastPiece, destination, out consumed, out written, isF
 the matches after reach back across it. The encoder gathers its input and searches it once its buffer
 is full, at a flush or at the end, so that the stream does not depend on how the pieces cut the
 content: pieces of a byte give the stream of a single piece. After `Reset`, the next stream is a new
-encoder's. An encoder holds 580 KiB with the default level, window and memory level.
+encoder's. An encoder holds 600 KiB with the default level, window and memory level, 850 KiB at level 9.
 
 ### Streams
 
@@ -211,10 +211,12 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
 
 ## How it works
 
-- **The compressor.** At levels 4 to 8, a hash of four bytes picks a row of the last 16 positions that
-  share it, each with a byte more of its hash: one vector comparison of these bytes leaves the few positions
-  worth a look. At the other levels, hash chains over four bytes, each link the distance to the position
-  before, in two bytes, which level 9 follows further than a row reaches. The positions in the tables are
+- **The compressor.** A hash of four bytes picks the last positions that share it, side by side rather than
+  in a chain, whose every link is a load that waits on the one before: a bucket of one, two or four at levels
+  1 to 3; from level 4 on, a row of 16, one line of cache, each position with a byte more of its hash above
+  it, so that one vector comparison leaves the few that are in the window and worth a look. Level 9 has rows
+  of 32 for a hash of seven bytes too, where the longer matches are not crowded out by those of four. The
+  positions in the tables are
   shifted from stream to stream by more than the window, so that what an earlier stream left is always too
   far back to be taken and nothing is cleared between streams. The code lengths of a block come from Moffat and Katajainen's in-place calculation of a
   minimum-redundancy code (1995), limited to 15 bits as the JPEG standard's annex K.3 limits its codes.
