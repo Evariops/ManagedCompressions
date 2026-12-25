@@ -164,8 +164,8 @@ internal sealed unsafe partial class Lz4HighEncoder
             InitInternal(source);
         }
 
-        // The numbering past 2 GiB: the last 64 KiB loaded again as a dictionary.
-        if ((ulong)(_end - _prefixStart) + _prefixIndex > (2UL << 30))
+        // The numbering past 2 GiB with this block: the last 64 KiB loaded again as a dictionary.
+        if ((ulong)(_end - _prefixStart) + _prefixIndex + (uint)length > (2UL << 30))
         {
             int dictSize = (int)Math.Min(_end - _prefixStart, 64 * 1024);
             LoadDict(_end - dictSize, dictSize);
