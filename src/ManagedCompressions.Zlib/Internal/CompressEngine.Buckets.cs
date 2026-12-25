@@ -6,7 +6,7 @@ using ManagedCompressions.Internal;
 namespace ManagedCompressions.Zlib.Internal;
 
 /// <summary>
-/// The search of levels 1 to 3: a table whose buckets hold the last one, two or four positions of a hash
+/// The search of levels 2 and 3: a table whose buckets hold the last two or four positions of a hash
 /// side by side, read at once and pushed down by the position searched. A chain loads each position to
 /// find the next, most from another cache line; a bucket is one load and one store, whatever it holds.
 /// </summary>
@@ -25,71 +25,38 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>The bytes without a match, as a power of two, that add one to the step from a position to the next.</summary>
     private const int BucketStepLog = 6;
 
+    /// <summary>
+    /// The positions a match covers that go into the table: its last ones, which the next matches are the
+    /// likeliest to be found from.
+    /// </summary>
+    private const int BucketInserted = 16;
+
     /// <summary>What a level's buckets are, as a type argument of the search.</summary>
     private interface IBucket
     {
         /// <summary>The positions of a bucket, as a power of two.</summary>
         static abstract int Log { get; }
 
-        /// <summary>
-        /// The positions a match covers that go into the table: its last ones, which the next matches are
-        /// the likeliest to be found from.
-        /// </summary>
-        static abstract int Inserted { get; }
-
         /// <summary>Whether a match waits for the next position's, taken if it is longer (RFC 1951, section 4).</summary>
         static abstract bool Lazy { get; }
-
-        /// <summary>The hash of the bytes at a position, eight of them given: the top 32 - <paramref name="shift"/> bits of 32.</summary>
-        static abstract uint Hash(ulong bytes, int shift);
-    }
-
-    /// <summary>
-    /// Level 1: one position, of the next six bytes. Matches of four and five bytes, which save the fewest
-    /// bits and take as long as others, are found only by chance, and there are fewer to write.
-    /// </summary>
-    private readonly struct OnePosition : IBucket
-    {
-        public static int Log => 0;
-
-        public static int Inserted => 4;
-
-        public static bool Lazy => false;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static uint Hash(ulong bytes, int shift) => (uint)(((bytes << 16) * 0x9E3779B185EBCA87UL) >> 32) >> shift;
     }
 
     private readonly struct TwoPositions : IBucket
     {
         public static int Log => 1;
 
-        public static int Inserted => 16;
-
         public static bool Lazy => false;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static uint Hash(ulong bytes, int shift) => ((uint)bytes * 2654435761u) >> shift;
     }
 
     private readonly struct FourPositions : IBucket
     {
         public static int Log => 2;
 
-        public static int Inserted => 16;
-
         public static bool Lazy => true;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static uint Hash(ulong bytes, int shift) => ((uint)bytes * 2654435761u) >> shift;
     }
 
-    private int Buckets(byte* src, int position, int stop, int end) => Config.Ways switch
-    {
-        1 => Buckets<OnePosition>(src, position, stop, end),
-        2 => Buckets<TwoPositions>(src, position, stop, end),
-        _ => Buckets<FourPositions>(src, position, stop, end),
-    };
+    private int Buckets(byte* src, int position, int stop, int end) =>
+        Config.Ways == 2 ? Buckets<TwoPositions>(src, position, stop, end) : Buckets<FourPositions>(src, position, stop, end);
 
     /// <summary>
     /// The matches from <paramref name="position"/>, each the longest of its bucket. Returns where it
@@ -160,9 +127,9 @@ internal sealed unsafe partial class CompressEngine
                     break;
                 }
 
-                for (byte* covered = next > ip - TBucket.Inserted ? next : ip - TBucket.Inserted; covered < ip; covered++)
+                for (byte* covered = next > ip - BucketInserted ? next : ip - BucketInserted; covered < ip; covered++)
                 {
-                    int* bucket = BucketAt<TBucket>(table, shift, Unsafe.ReadUnaligned<ulong>(covered));
+                    int* bucket = BucketAt<TBucket>(table, shift, Unsafe.ReadUnaligned<uint>(covered));
                     Push<TBucket>(bucket, (uint)(covered - window.Start));
                 }
 
@@ -179,17 +146,13 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>Records the positions of <paramref name="src"/> up to <paramref name="limit"/>.</summary>
     private void RecordInBuckets(byte* src, int limit)
     {
-        switch (Config.Ways)
+        if (Config.Ways == 2)
         {
-            case 1:
-                RecordInBuckets<OnePosition>(src, limit);
-                break;
-            case 2:
-                RecordInBuckets<TwoPositions>(src, limit);
-                break;
-            default:
-                RecordInBuckets<FourPositions>(src, limit);
-                break;
+            RecordInBuckets<TwoPositions>(src, limit);
+        }
+        else
+        {
+            RecordInBuckets<FourPositions>(src, limit);
         }
     }
 
@@ -201,7 +164,7 @@ internal sealed unsafe partial class CompressEngine
             int shift = _hashShift + TBucket.Log;
             for (int p = 0; p < limit; p++)
             {
-                Push<TBucket>(BucketAt<TBucket>(table, shift, Unsafe.ReadUnaligned<ulong>(src + p)), (uint)(p + _base));
+                Push<TBucket>(BucketAt<TBucket>(table, shift, Unsafe.ReadUnaligned<uint>(src + p)), (uint)(p + _base));
             }
         }
     }
@@ -219,19 +182,15 @@ internal sealed unsafe partial class CompressEngine
     private static byte* Earliest(byte* a, byte* b) => (byte*)Math.Min((nuint)a, (nuint)b);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int* BucketAt<TBucket>(int* table, int shift, ulong bytes)
-        where TBucket : IBucket => table + ((nuint)TBucket.Hash(bytes, shift) << TBucket.Log);
+    private static int* BucketAt<TBucket>(int* table, int shift, uint bytes)
+        where TBucket : IBucket => table + ((nuint)((bytes * 2654435761u) >> shift) << TBucket.Log);
 
     /// <summary>Puts a position first in its bucket, whose oldest goes.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Push<TBucket>(int* bucket, uint position)
         where TBucket : IBucket
     {
-        if (TBucket.Log == 0)
-        {
-            *bucket = (int)position;
-        }
-        else if (TBucket.Log == 1)
+        if (TBucket.Log == 1)
         {
             Unsafe.WriteUnaligned(bucket, (Unsafe.ReadUnaligned<ulong>(bucket) << 32) | position);
         }
@@ -259,18 +218,9 @@ internal sealed unsafe partial class CompressEngine
     private static int SearchBucket<TBucket>(int* table, int shift, byte* ip, in BucketWindow window, int length, ref byte* match)
         where TBucket : IBucket
     {
-        // The search stops eight bytes before the input's end.
-        ulong eight = Unsafe.ReadUnaligned<ulong>(ip);
-        uint bytes = (uint)eight;
+        uint bytes = Unsafe.ReadUnaligned<uint>(ip);
         uint current = (uint)(ip - window.Start);
-        int* bucket = BucketAt<TBucket>(table, shift, eight);
-        if (TBucket.Log == 0)
-        {
-            uint candidate = Vector128.Max(Vector128.CreateScalarUnsafe((uint)*bucket), Vector128.CreateScalarUnsafe(window.Lowest)).ToScalar();
-            *bucket = (int)current;
-            return Candidate(candidate, bytes, ip, current, in window, length, tail: false, ref match);
-        }
-
+        int* bucket = BucketAt<TBucket>(table, shift, bytes);
         // The length no older position is looked at for: long enough, or the most there is room for.
         int enough = (int)Math.Min(BucketNice, window.End - ip);
         if (TBucket.Log == 1)
