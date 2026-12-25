@@ -134,7 +134,7 @@ public sealed class LzmaRawTests
     }
 
     /// <summary>The pieces, each followed by the action, then the rest with the end, into destinations of random sizes.</summary>
-    private static byte[] Encode(LzmaRawEncoder encoder, byte[] data, int[] steps, int between, Random random)
+    internal static byte[] Encode(LzmaRawEncoder encoder, byte[] data, int[] steps, int between, Random random)
     {
         var output = new MemoryStream();
         byte[] buffer = new byte[1 << 17];

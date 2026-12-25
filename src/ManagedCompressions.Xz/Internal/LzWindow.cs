@@ -162,7 +162,8 @@ internal sealed unsafe partial class LzWindow
         // past them by the cyclic size: every old one is then as far as an empty one, a zero, is from
         // the first position, the cyclic size, and is passed over as it is. Normalizing (MovePos) only
         // ever zeroes positions that far. The tables are cleared once the positions near half their range.
-        long next = (long)ReadPos + Offset + CyclicSize;
+        // A stream left in its middle has hashed positions past its read position: those searched ahead.
+        long next = (long)ReadPos + (_aheadEnd - _aheadNext) + Offset + CyclicSize;
         if (_hash.Length < HashCount)
         {
             _hash = GC.AllocateArray<uint>((int)HashCount, pinned: true);
@@ -187,10 +188,14 @@ internal sealed unsafe partial class LzWindow
         _fourLanes = false;
         CyclicPos = 0;
         Action = ActionRun;
+        _aheadNext = 0;
+        _aheadEnd = 0;
+        _aheadSize = AheadMax;
     }
 
     /// <summary>The memory the buffers hold.</summary>
-    public long RetainedBytes => _buffer.Length + (4L * _hash.Length) + (4L * _son.Length) + (4L * _heads.Length);
+    public long RetainedBytes => _buffer.Length + (4L * _hash.Length) + (4L * _son.Length) + (4L * _heads.Length)
+        + (sizeof(ulong) * (long)_aheadMatches.Length);
 
     /// <summary>
     /// Between streams, lets go of the window and the trees when they hold more than
@@ -646,6 +651,19 @@ internal sealed unsafe partial class LzWindow
         }
     }
 
+    /// <summary>
+    /// Asserts that a position <paramref name="delta"/> before <paramref name="pos"/>, when less than the cycle
+    /// back, is one of this stream's, in the window: a former stream's lies farther (<see cref="Init"/>).
+    /// </summary>
+    [System.Diagnostics.Conditional("DEBUG")]
+    private void InWindow(uint pos, uint delta)
+    {
+        if (delta < CyclicSize)
+        {
+            Bounds.Index((nint)((long)pos - delta - Offset), (nint)WritePos);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Hash4(byte* cur, out uint hash2, out uint hash3, out uint hashValue)
     {
@@ -782,7 +800,7 @@ internal sealed unsafe partial class LzWindow
                 count = 1;
                 if (lenBest == lenLimit)
                 {
-                    BtSkipFunc(lenLimit, pos, cur, curMatch, son);
+                    BtFind(lenLimit, pos, cur, curMatch, son, null, lenLimit);
                     MovePos();
                     return 1;
                 }
@@ -796,6 +814,11 @@ internal sealed unsafe partial class LzWindow
 
     private uint Bt4Find(Span<LzmaMatch> matches)
     {
+        if (IsAhead())
+        {
+            return TakeAhead(matches);
+        }
+
         if (!Header(true, 4, out uint lenLimit))
         {
             return 0;
@@ -817,6 +840,8 @@ internal sealed unsafe partial class LzWindow
             hash[Fix3HashSize + hash3] = pos;
             hash[Fix4HashSize + hashValue] = pos;
             PrefetchNext(cur, pos, hash, son, tree: true);
+            InWindow(pos, delta2);
+            InWindow(pos, delta3);
             uint lenBest = 1;
             uint count = 0;
             if (delta2 < CyclicSize && *(cur - delta2) == *cur)
@@ -840,7 +865,7 @@ internal sealed unsafe partial class LzWindow
                 m[count - 1].Len = lenBest;
                 if (lenBest == lenLimit)
                 {
-                    BtSkipFunc(lenLimit, pos, cur, curMatch, son);
+                    BtFind(lenLimit, pos, cur, curMatch, son, null, lenLimit);
                     MovePos();
                     return count;
                 }
@@ -865,6 +890,12 @@ internal sealed unsafe partial class LzWindow
         {
             do
             {
+                if (hashBytes == 4 && IsAhead())
+                {
+                    amount -= SkipAheadOf(amount) - 1;
+                    continue;
+                }
+
                 if (!Header(true, hashBytes, out uint lenLimit))
                 {
                     continue;
@@ -901,7 +932,7 @@ internal sealed unsafe partial class LzWindow
                     PrefetchNext(cur, pos, hash, son, tree: true);
                 }
 
-                BtSkipFunc(lenLimit, pos, cur, curMatch, son);
+                BtFind(lenLimit, pos, cur, curMatch, son, null, lenLimit);
                 MovePos();
             }
             while (--amount != 0);
@@ -909,197 +940,71 @@ internal sealed unsafe partial class LzWindow
     }
 
     /// <summary>
-    /// Whether the binary tree has outgrown the caches, as a type argument of its walks: then each node is
-    /// prefetched ahead of the walk. In a tree the L2 cache holds, the prefetches would only cost their
-    /// instructions.
+    /// The binary tree's matches longer than <paramref name="lenBest"/>, the tree rebuilt around the position:
+    /// <c>bt_find_func</c>; and <c>bt_skip_func</c> when that is the limit, which leaves none to keep.
     /// </summary>
-    private interface ITreeReach
+    private LzmaMatch* BtFind(uint lenLimit, uint pos, byte* cur, uint candidate, uint* son, LzmaMatch* matches, uint lenBest)
     {
-        static abstract bool Prefetch { get; }
-    }
-
-    private readonly struct CachedTree : ITreeReach
-    {
-        public static bool Prefetch => false;
-    }
-
-    private readonly struct FarTree : ITreeReach
-    {
-        public static bool Prefetch => true;
-    }
-
-    /// <summary>The positions from which a tree is a <see cref="FarTree"/>: 4 MiB of tree, at eight bytes each.</summary>
-    private const uint FarTreePositions = 1 << 19;
-
-    /// <summary>Whether the tree has as many positions; never on Arm64, where .NET has no prefetch.</summary>
-    private bool IsFarTree => Sse.IsSupported && Math.Min(_filled, CyclicSize) >= FarTreePositions;
-
-    /// <summary>
-    /// Brings on its way the node of the position <paramref name="delta"/> back. Any distance will do, one
-    /// past the window's too: a prefetch reads nothing and never faults. Not the position's bytes too:
-    /// the walk reads those of one child in two, and the other's lines cost what the first's save.
-    /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void PrefetchNode(uint* son, uint delta, uint cyclicPos, uint cyclicSize)
-    {
-        if (Sse.IsSupported)
-        {
-            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
-            Sse.Prefetch0(son + (link << 1));
-        }
-    }
-
-    /// <summary>The binary tree's matches, the tree rebuilt around the position: <c>bt_find_func</c>.</summary>
-    private LzmaMatch* BtFind(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son, LzmaMatch* matches, uint lenBest) => IsFarTree
-        ? BtFind<FarTree>(lenLimit, pos, cur, curMatch, son, matches, lenBest)
-        : BtFind<CachedTree>(lenLimit, pos, cur, curMatch, son, matches, lenBest);
-
-    private LzmaMatch* BtFind<TReach>(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son, LzmaMatch* matches, uint lenBest)
-        where TReach : ITreeReach
-    {
-        uint depth = Depth;
-        uint cyclicPos = CyclicPos;
         uint cyclicSize = CyclicSize;
-        Bounds.Range((nint)(cyclicPos << 1), 2, _son.Length);
-        uint* ptr0 = son + (cyclicPos << 1) + 1;
-        uint* ptr1 = son + (cyclicPos << 1);
-        uint len0 = 0;
-        uint len1 = 0;
-        while (true)
+        uint origin = pos - CyclicPos;
+        byte* window = cur - pos;
+        Bounds.Range((nint)(CyclicPos << 1), 2, _son.Length);
+        uint* before = son + ((nuint)CyclicPos << 1);
+        uint* after = before + 1;
+        uint beforeLen = 0;
+        uint afterLen = 0;
+        for (uint depth = Depth; depth != 0 && pos - candidate < cyclicSize; depth--)
         {
-            uint delta = pos - curMatch;
-            if (depth-- == 0 || delta >= cyclicSize)
+            // SAFETY: a candidate less than the cycle back is a position the window filled, whose node the
+            // table has, grown with the positions (Grow); before and after point into such nodes. The window
+            // keeps CompareExtra bytes after the input: a read of eight below the limit ends within them.
+            uint* node = NodeOf(son, candidate, origin, cyclicSize);
+            Bounds.Range((nint)(node - son), 2, _son.Length);
+            InWindow(pos, pos - candidate);
+            byte* pb = window + candidate;
+            uint len = Math.Min(afterLen, beforeLen);
+            ulong differ = Unsafe.ReadUnaligned<ulong>(pb + len) ^ Unsafe.ReadUnaligned<ulong>(cur + len);
+            len = differ != 0
+                ? len + ((uint)BitOperations.TrailingZeroCount(differ) >> 3)
+                : CompareLength(pb, cur, len + sizeof(ulong), lenLimit);
+            if (len > lenBest)
             {
-                *ptr0 = 0;
-                *ptr1 = 0;
-                return matches;
-            }
-
-            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
-
-            // SAFETY: a candidate less than the cycle back is a position the window filled, whose pair
-            // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
-            Bounds.Range((nint)(link << 1), 2, _son.Length);
-            uint* pair = son + (link << 1);
-            if (TReach.Prefetch)
-            {
-                // Both children: which one the walk takes, the bytes compared below tell.
-                PrefetchNode(son, pos - pair[0], cyclicPos, cyclicSize);
-                PrefetchNode(son, pos - pair[1], cyclicPos, cyclicSize);
-            }
-
-            byte* pb = cur - delta;
-            uint len = Math.Min(len0, len1);
-            if (pb[len] == cur[len])
-            {
-                len = CompareLength(pb, cur, len + 1, lenLimit);
-                if (lenBest < len)
+                len = Math.Min(len, lenLimit);
+                if (len > lenBest)
                 {
                     lenBest = len;
                     matches->Len = len;
-                    matches->Dist = delta - 1;
+                    matches->Dist = pos - candidate - 1;
                     ++matches;
-                    if (len == lenLimit)
-                    {
-                        *ptr1 = pair[0];
-                        *ptr0 = pair[1];
-                        return matches;
-                    }
                 }
+            }
+
+            if (len >= lenLimit)
+            {
+                *before = node[0];
+                *after = node[1];
+                return matches;
             }
 
             if (pb[len] < cur[len])
             {
-                *ptr1 = curMatch;
-                ptr1 = pair + 1;
-                curMatch = *ptr1;
-                len1 = len;
+                *before = candidate;
+                before = node + 1;
+                candidate = *before;
+                beforeLen = len;
             }
             else
             {
-                *ptr0 = curMatch;
-                ptr0 = pair;
-                curMatch = *ptr0;
-                len0 = len;
+                *after = candidate;
+                after = node;
+                candidate = *after;
+                afterLen = len;
             }
         }
-    }
 
-    /// <summary>The binary tree rebuilt around the position, no match kept: <c>bt_skip_func</c>.</summary>
-    private void BtSkipFunc(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son)
-    {
-        if (IsFarTree)
-        {
-            BtSkipFunc<FarTree>(lenLimit, pos, cur, curMatch, son);
-        }
-        else
-        {
-            BtSkipFunc<CachedTree>(lenLimit, pos, cur, curMatch, son);
-        }
-    }
-
-    private void BtSkipFunc<TReach>(uint lenLimit, uint pos, byte* cur, uint curMatch, uint* son)
-        where TReach : ITreeReach
-    {
-        uint depth = Depth;
-        uint cyclicPos = CyclicPos;
-        uint cyclicSize = CyclicSize;
-        Bounds.Range((nint)(cyclicPos << 1), 2, _son.Length);
-        uint* ptr0 = son + (cyclicPos << 1) + 1;
-        uint* ptr1 = son + (cyclicPos << 1);
-        uint len0 = 0;
-        uint len1 = 0;
-        while (true)
-        {
-            uint delta = pos - curMatch;
-            if (depth-- == 0 || delta >= cyclicSize)
-            {
-                *ptr0 = 0;
-                *ptr1 = 0;
-                return;
-            }
-
-            uint link = cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0);
-
-            // SAFETY: a candidate less than the cycle back is a position the window filled, whose pair
-            // the table has, grown with the positions (Grow); ptr0 and ptr1 point into such pairs.
-            Bounds.Range((nint)(link << 1), 2, _son.Length);
-            uint* pair = son + (link << 1);
-            if (TReach.Prefetch)
-            {
-                // Both children: which one the walk takes, the bytes compared below tell.
-                PrefetchNode(son, pos - pair[0], cyclicPos, cyclicSize);
-                PrefetchNode(son, pos - pair[1], cyclicPos, cyclicSize);
-            }
-
-            byte* pb = cur - delta;
-            uint len = Math.Min(len0, len1);
-            if (pb[len] == cur[len])
-            {
-                len = CompareLength(pb, cur, len + 1, lenLimit);
-                if (len == lenLimit)
-                {
-                    *ptr1 = pair[0];
-                    *ptr0 = pair[1];
-                    return;
-                }
-            }
-
-            if (pb[len] < cur[len])
-            {
-                *ptr1 = curMatch;
-                ptr1 = pair + 1;
-                curMatch = *ptr1;
-                len1 = len;
-            }
-            else
-            {
-                *ptr0 = curMatch;
-                ptr0 = pair;
-                curMatch = *ptr0;
-                len0 = len;
-            }
-        }
+        *before = 0;
+        *after = 0;
+        return matches;
     }
 
     private static uint[] BuildHashTable()

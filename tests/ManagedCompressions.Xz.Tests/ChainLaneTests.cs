@@ -88,7 +88,7 @@ public sealed class ChainLaneTests
         }
     }
 
-    private static OptionsLzma Options(int preset, int dictionaryLog, int depth, int niceLength)
+    internal static OptionsLzma Options(int preset, int dictionaryLog, int depth, int niceLength)
     {
         OptionsLzma native = Preset((uint)preset);
         native.DictSize = 1u << dictionaryLog;
@@ -98,7 +98,7 @@ public sealed class ChainLaneTests
     }
 
     /// <summary>The input in two calls, the first of <paramref name="first"/> bytes; in one when it is 0.</summary>
-    private static byte[] Encode(Lzma2Encoder encoder, LzmaEncoderOptions options, byte[] data, int first)
+    internal static byte[] Encode(Lzma2Encoder encoder, LzmaEncoderOptions options, byte[] data, int first)
     {
         Assert.True(encoder.Start(options, uint.MaxValue));
         byte[] output = new byte[data.Length + (data.Length / 8) + 4096];
@@ -119,7 +119,7 @@ public sealed class ChainLaneTests
     /// Symbols drawn from a few, in stretches copied from anywhere before: the fewer the symbols, the longer the
     /// chains, the matches of every length among them.
     /// </summary>
-    private static byte[] Chains(Random random, int length, int symbols)
+    internal static byte[] Chains(Random random, int length, int symbols)
     {
         byte[] data = new byte[length];
         for (int position = 0; position < length;)
