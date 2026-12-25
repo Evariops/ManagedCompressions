@@ -15,9 +15,10 @@ namespace ManagedCompressions.Lz4.Internal;
 /// </summary>
 /// <remarks>
 /// Like a context lz4frame reuses, it keeps from frame to frame its compressor's state (a table kept
-/// for blocks under 1 KiB, whose entries of earlier frames every block rejects) and the capacity of its
-/// input buffer, which the place of the history depends on and which only the frame's preferences set:
-/// a frame's bytes are a new context's. <see cref="Fresh"/> lets the state go all the same.
+/// for blocks under 1 KiB, whose entries of earlier frames every block rejects) and its input buffer,
+/// whose length decides when the history moves back to its start, never how much of it a block sees, the
+/// 64 KiB a match reaches: a frame's bytes are a new context's. <see cref="Fresh"/> lets the state go all
+/// the same.
 /// </remarks>
 internal sealed unsafe class Lz4FrameWriter
 {
@@ -52,12 +53,12 @@ internal sealed unsafe class Lz4FrameWriter
     /// <summary>This frame's block goes through <see cref="Lz4FastStream.CompressFromCleared"/>.</summary>
     private bool _fromCleared;
 
-    /// <summary>The input buffer, pinned: the history the streams point into lives there between calls.</summary>
+    /// <summary>
+    /// The input buffer, pinned: the history the streams point into lives there between calls. Made and
+    /// grown when history or input first needs the room (<see cref="EnsureTmpBuff"/>).
+    /// </summary>
     private byte[] _tmpBuff = [];
     private byte* _tmp;
-
-    /// <summary>lz4's <c>tmpBuffCapacity</c>, which grows as lz4's does, whatever the array's length.</summary>
-    private int _tmpBuffCapacity;
     private int _tmpIn;
     private int _tmpInSize;
 
@@ -78,18 +79,16 @@ internal sealed unsafe class Lz4FrameWriter
     private int _cdictLevel = int.MinValue;
 
     /// <summary>
-    /// Linked blocks: the dictionary whose last 64 KiB start the input buffer, at that address, until
+    /// Linked blocks: the dictionary whose last 64 KiB start the input buffer, until
     /// history moves over them (<see cref="LocalSaveDict"/>).
     /// </summary>
     private byte[]? _tmpDictionary;
-    private byte* _tmpDictionaryAt;
 
     /// <summary>
     /// Linked blocks: the compressor's state once it has loaded the dictionary at the buffer's start,
     /// which the next frames of the dictionary copy rather than load it again.
     /// </summary>
     private byte[]? _loadedDictionary;
-    private byte* _loadedAt;
     private Lz4FastStream? _loadedFast;
     private Lz4HighEncoder? _loadedHigh;
     private int _loadedHighLevel = -1;
@@ -171,20 +170,6 @@ internal sealed unsafe class Lz4FrameWriter
             }
         }
 
-        // The input buffer: history, then inputs under a block (LZ4F_st_update).
-        int required = autoFlush
-            ? (_linked ? Kb128 : 0)
-            : _maxBlockSize + (_linked ? Kb128 : 0);
-        if (_tmpBuffCapacity < required)
-        {
-            _tmpBuffCapacity = required;
-            if (_tmpBuff.Length < required)
-            {
-                _tmpBuff = GC.AllocateUninitializedArray<byte>(required, pinned: true);
-                _tmp = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(_tmpBuff));
-            }
-        }
-
         _tmpIn = 0;
         _tmpInSize = 0;
         int dictSize = 0;
@@ -233,11 +218,11 @@ internal sealed unsafe class Lz4FrameWriter
             // Linked blocks: the dictionary copied into the buffer, as saved history; still there from the
             // frame before when nothing has moved history over it since.
             ReadOnlySpan<byte> tail = dictionary.AsSpan(Math.Max(0, dictionary.Length - Kb64));
-            if (!ReferenceEquals(_tmpDictionary, dictionary) || _tmpDictionaryAt != _tmp)
+            EnsureTmpBuff(Kb128);
+            if (!ReferenceEquals(_tmpDictionary, dictionary))
             {
                 tail.CopyTo(_tmpBuff);
                 _tmpDictionary = dictionary;
-                _tmpDictionaryAt = _tmp;
             }
 
             dictSize = tail.Length;
@@ -265,7 +250,7 @@ internal sealed unsafe class Lz4FrameWriter
         if (dictSize > 0)
         {
             // The state the dictionary loads into depends on nothing else: loaded once, copied after.
-            bool loaded = ReferenceEquals(_loadedDictionary, dictionary) && _loadedAt == _tmp
+            bool loaded = ReferenceEquals(_loadedDictionary, dictionary)
                 && (level < 2 ? _loadedFast is not null : _loadedHigh is not null && _loadedHighLevel == level && _loadedHighFavor == favorDecSpeed);
             if (level < 2)
             {
@@ -297,7 +282,6 @@ internal sealed unsafe class Lz4FrameWriter
             }
 
             _loadedDictionary = dictionary;
-            _loadedAt = _tmp;
         }
 
         // The header.
@@ -356,6 +340,7 @@ internal sealed unsafe class Lz4FrameWriter
     public int Update(byte* dst, byte* src, int srcSize, bool stableSrc, bool hashContent = true)
     {
         int blockSize = _maxBlockSize;
+        int histSpace = _linked ? Kb128 : 0;
         byte* srcPtr = src;
         byte* srcEnd = src + srcSize;
         byte* dstPtr = dst;
@@ -367,13 +352,25 @@ internal sealed unsafe class Lz4FrameWriter
             int sizeToCopy = blockSize - _tmpInSize;
             if (sizeToCopy > srcSize)
             {
+                if (_tmpIn + _tmpInSize + srcSize > _tmpBuff.Length)
+                {
+                    EnsureTmpBuff(blockSize + histSpace);
+                }
+
+                AssertRoom(_tmpInSize + srcSize);
                 Buffer.MemoryCopy(src, _tmp + _tmpIn + _tmpInSize, srcSize, srcSize);
                 srcPtr = srcEnd;
                 _tmpInSize += srcSize;
             }
             else
             {
+                if (_tmpIn + blockSize > _tmpBuff.Length)
+                {
+                    EnsureTmpBuff(blockSize + histSpace);
+                }
+
                 last = Last.FromTmp;
+                AssertRoom(blockSize);
                 Buffer.MemoryCopy(src, _tmp + _tmpIn + _tmpInSize, sizeToCopy, sizeToCopy);
                 srcPtr += sizeToCopy;
                 dstPtr += MakeBlock(dstPtr, _tmp + _tmpIn, blockSize);
@@ -391,17 +388,20 @@ internal sealed unsafe class Lz4FrameWriter
             int remaining = (int)(srcEnd - srcPtr);
             int toCompress = _autoFlush ? remaining : remaining - (remaining % blockSize);
 
-            // autoFlush, linked blocks, an unstable input under 64 KiB: compressed from the buffer, right
-            // after the history, which stays whole, rather than from the source, where it would become
-            // the next blocks' only history.
-            bool viaTmp = _autoFlush && _linked && !stableSrc && toCompress > 0 && toCompress < Kb64;
+            // Linked blocks, an unstable input of 64 KiB at most: compressed from the buffer, right after the
+            // history, as a prefix rather than an external dictionary, for the copy LocalSaveDict would
+            // make anyway; and with autoFlush the history stays whole, where a shorter source would become
+            // the next blocks' only one.
+            bool viaTmp = _linked && !stableSrc && toCompress > 0 && toCompress <= Kb64;
             if (viaTmp)
             {
-                if (_tmpIn + toCompress > _tmpBuffCapacity)
+                EnsureTmpBuff(Kb128);
+                if (_tmpIn + toCompress > _tmpBuff.Length)
                 {
                     LocalSaveDict();
                 }
 
+                AssertRoom(toCompress);
                 Buffer.MemoryCopy(srcPtr, _tmp + _tmpIn, toCompress, toCompress);
                 last = Last.FromTmp;
                 dstPtr += MakeBlock(dstPtr, _tmp + _tmpIn, toCompress);
@@ -434,16 +434,26 @@ internal sealed unsafe class Lz4FrameWriter
             }
         }
 
-        // Room for the next block.
-        if (!_autoFlush && _tmpIn + blockSize > _tmpBuffCapacity)
-        {
-            LocalSaveDict();
-        }
-
-        // The rest, under a block, buffered.
+        // The rest, under a block, buffered: in the content's size alone when it is declared, under a
+        // block, and starts here.
         if (srcPtr < srcEnd)
         {
             int sizeToCopy = (int)(srcEnd - srcPtr);
+            bool singleSmallFrame = _contentSize != 0 && _contentSize < (ulong)blockSize
+                && _totalIn == 0 && _tmpIn == 0 && (ulong)sizeToCopy <= _contentSize;
+            int capacity = singleSmallFrame ? (int)_contentSize : blockSize;
+            int needed = capacity + (singleSmallFrame ? 0 : histSpace);
+            if (_tmpBuff.Length < needed)
+            {
+                EnsureTmpBuff(needed);
+            }
+            else if (_tmpIn + capacity > _tmpBuff.Length)
+            {
+                Debug.Assert(_linked, "independent blocks all start the buffer");
+                LocalSaveDict();
+            }
+
+            AssertRoom(sizeToCopy);
             Buffer.MemoryCopy(srcPtr, _tmp + _tmpIn, sizeToCopy, sizeToCopy);
             _tmpInSize = sizeToCopy;
         }
@@ -496,11 +506,6 @@ internal sealed unsafe class Lz4FrameWriter
         }
 
         _tmpInSize = 0;
-        if (_tmpIn + _maxBlockSize > _tmpBuffCapacity)
-        {
-            LocalSaveDict();
-        }
-
         GC.KeepAlive(this);
         return written;
     }
@@ -538,12 +543,51 @@ internal sealed unsafe class Lz4FrameWriter
     /// <summary><c>LZ4F_localSaveDict</c>: up to 64 KiB of history moved to the buffer's start, the input after it.</summary>
     private void LocalSaveDict()
     {
-        int dictSize = _level < 2 ? _fast!.SaveDict(_tmp, Kb64) : _high!.SaveDict(_tmp, Kb64);
-        _tmpIn = dictSize;
-
-        // The history moved over the dictionary at the buffer's start.
-        _tmpDictionary = null;
+        EnsureTmpBuff(Kb128);
+        _tmpIn = SaveDict(_tmp);
     }
+
+    /// <summary>Up to 64 KiB of history moved to <paramref name="buffer"/>, the input buffer's start: its size.</summary>
+    private int SaveDict(byte* buffer)
+    {
+        // The history moves over the dictionary there.
+        _tmpDictionary = null;
+        return _level < 2 ? _fast!.SaveDict(buffer, Kb64) : _high!.SaveDict(buffer, Kb64);
+    }
+
+    /// <summary>
+    /// <c>LZ4F_ensureTmpBuff</c>: an input buffer of <paramref name="needed"/> bytes at least, the history
+    /// at its start and the input gathered after it. It grows with what the frame gives it, to a block and
+    /// 128 KiB at most: a frame of few bytes that declares its size holds few bytes, whatever its blocks'.
+    /// </summary>
+    private void EnsureTmpBuff(int needed)
+    {
+        if (needed <= _tmpBuff.Length)
+        {
+            return;
+        }
+
+        int length = (int)Math.Max(needed, Math.Min(2L * _tmpBuff.Length, _maxBlockSize + (_linked ? Kb128 : 0)));
+        byte[] buffer = GC.AllocateUninitializedArray<byte>(length, pinned: true);
+        byte* start = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(buffer));
+        int tmpIn = _tmpIn > 0 ? SaveDict(start) : 0;
+        if (_tmpInSize > 0)
+        {
+            Buffer.MemoryCopy(_tmp + _tmpIn, start + tmpIn, length - tmpIn, _tmpInSize);
+        }
+
+        // The dictionary was in the old buffer, and the state loaded from it points there.
+        _loadedDictionary = null;
+        _tmpDictionary = null;
+        _tmpBuff = buffer;
+        _tmp = start;
+        _tmpIn = tmpIn;
+    }
+
+    /// <summary>Asserts that <paramref name="count"/> bytes from the input's place on lie in the buffer.</summary>
+    [Conditional("DEBUG")]
+    private void AssertRoom(int count) =>
+        Debug.Assert(_tmpIn >= 0 && count >= 0 && _tmpIn + count <= _tmpBuff.Length, "the input lies in its buffer");
 
     /// <summary>
     /// <c>LZ4F_makeBlock</c>: the block compressed into <paramref name="srcSize"/> - 1 bytes at most,
@@ -669,7 +713,6 @@ internal sealed unsafe class Lz4FrameWriter
         // The fast state's table decides the bytes of small independent blocks: cleared. The high
         // compression state's positions are left out of reach by each frame: kept, tables and all.
         _holdsFast = false;
-        _tmpBuffCapacity = 0;
         _freshSmall = smallBlock;
     }
 }
