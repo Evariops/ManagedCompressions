@@ -15,12 +15,14 @@ namespace ManagedCompressions.Lz4.Internal;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The fast loop decodes a sequence at a time while the source has 32 bytes left and the output 64.
+/// The fast loop decodes a sequence at a time while the source has 18 bytes left and the output 46.
 /// A sequence of fewer than 15 literals and a match of at most 18 bytes, nearly every one, takes
-/// one test of the token, one copy of sixteen literals, and two of sixteen bytes for the match, or a
-/// vector shuffled to the period when the match is closer than sixteen bytes. A longer run reads its
-/// length and copies thirty-two bytes a step; one that would come too close to either end leaves
-/// the fast loop where its sequence starts, and the careful loop, which copies exactly, takes it.
+/// one test of the token, one copy of sixteen literals, and three words for the match, or a vector
+/// shuffled to the period when the match is closer than eight bytes. A longer run reads its length
+/// and copies sixty-four bytes at once, whatever its length: most are of 64 bytes or less, and how many
+/// steps of 32 they would take is a branch no processor predicts. One that would come too close to
+/// either end leaves the fast loop where its sequence starts, and the careful loop, which copies
+/// exactly, takes it.
 /// </para>
 /// <para>
 /// The fast loop runs twice: over the output's first 64 KiB, where an offset may reach before the
@@ -41,11 +43,20 @@ internal static unsafe class Lz4Decoder
 {
     private const int MinMatch = 4;
 
-    /// <summary>The source the fast loop keeps past a sequence's token: sixteen literals read at once, an offset, and more.</summary>
-    private const int InputMargin = 32;
+    /// <summary>
+    /// The source the fast loop keeps from a sequence's token on: the sixteen literals read at once end at
+    /// the 17th byte, the offset past 14 at the 17th too, and a match's first length byte is the 18th.
+    /// </summary>
+    private const int InputMargin = 18;
 
-    /// <summary>The output the fast loop keeps past a sequence's start: 14 literals, a match of 18, and 32 written past them.</summary>
-    private const int OutputMargin = 64;
+    /// <summary>The output the fast loop keeps past a sequence's start: 14 literals, and the 32 bytes a short match may write.</summary>
+    private const int OutputMargin = 46;
+
+    /// <summary>What a long run's copy, 32 bytes a step, keeps past it at both ends.</summary>
+    private const int CopyMargin = 32;
+
+    /// <summary>The bytes of a long run copied at once, whatever its length.</summary>
+    private const int FirstCopy = 64;
 
     /// <summary>Past this much output, no offset reaches before the start.</summary>
     private const int MaxOffset = 65535;
@@ -110,8 +121,10 @@ internal static unsafe class Lz4Decoder
 
     /// <summary>
     /// The block's sequences; with <typeparamref name="THash"/>, its XXH32 stripes into
-    /// <paramref name="stripes"/>, which is otherwise a null reference, never read.
+    /// <paramref name="stripes"/>, which is otherwise a null reference, never read. Not inlined: the fast
+    /// loop needs every register, and lost some to the frame decoder around it.
     /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static nint Decode<THistory, THash>(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, byte* ext, nint extLength, ref Stripes stripes)
         where THistory : struct, IHistory
         where THash : struct, IHash
@@ -316,16 +329,19 @@ internal static unsafe class Lz4Decoder
 
             // The pattern's stores end 32 bytes past op at most: a second one, from op + step (12 to 16),
             // only when the match is longer than the step, and a match here is 18 bytes at most. Both
-            // ways in leave that room: the short literals 50 bytes before the output's end, and the
-            // long ones 32.
+            // ways in leave that room: the short literals and the long ones, 32 bytes before the output's
+            // end at the least.
             Debug.Assert(match >= destination && length <= 18 && op + 32 <= oend, "the short pattern lies in the output, its stores within it");
             RepeatPattern(op, match, op + length, offset);
             op += length;
             continue;
 
         LongLiterals:
-            ip = sequence + 1;
-            if (!ReadLength(ref ip, iend - 15, ref literals))
+            // The first byte of the length, within the source's margin, is nearly always the only one.
+            Debug.Assert(sequence + 1 < iend, "the literals' length starts in the source");
+            ip = sequence + 2;
+            literals = sequence[1];
+            if (literals == byte.MaxValue && !ReadLength(ref ip, iend - 15, ref literals))
             {
                 // A length that runs too close to the end, or past any block's: the careful loop takes
                 // the sequence again and judges it, so that a block is read or refused wherever it lies.
@@ -334,20 +350,37 @@ internal static unsafe class Lz4Decoder
             }
 
             // Room for the wild copy past the literals, then the offset, at both ends.
-            if (literals + InputMargin > (nuint)(iend - ip) || literals + InputMargin > (nuint)(oend - op))
+            literals += 15;
+            if (literals + CopyMargin > (nuint)(iend - ip) || literals + CopyMargin > (nuint)(oend - op))
             {
                 ip = sequence;
                 break;
             }
 
-            Debug.Assert(ip + literals + 32 <= iend && op + literals + 32 <= oend, "the long literals' wide copy stays in both buffers");
-            WildCopy32(op, ip, op + literals);
+            Debug.Assert(ip + literals + CopyMargin <= iend && op + literals + CopyMargin <= oend, "the long literals' wide copy stays in both buffers");
+            if (literals + FirstCopy <= (nuint)(iend - ip) && literals + FirstCopy <= (nuint)(oend - op))
+            {
+                Vector256.Store(Vector256.Load(ip), op);
+                Vector256.Store(Vector256.Load(ip + 32), op + 32);
+                if (literals > FirstCopy)
+                {
+                    WildCopy32(op + FirstCopy, ip + FirstCopy, op + literals);
+                }
+            }
+            else
+            {
+                WildCopy32(op, ip, op + literals);
+            }
+
             ip += literals + 2;
             op += literals;
             goto Offset;
 
         LongMatch:
-            if (!ReadLength(ref ip, iend - 4, ref length))
+            // As for the literals: the first byte is within the source, past their margin or their copy's.
+            Debug.Assert(ip < iend, "the match's length starts in the source");
+            length = *ip++;
+            if (length == byte.MaxValue && !ReadLength(ref ip, iend - 4, ref length))
             {
                 // As for the literals: the careful loop takes the sequence again, literals included.
                 ip = sequence;
@@ -355,8 +388,8 @@ internal static unsafe class Lz4Decoder
                 break;
             }
 
-            length += MinMatch;
-            if (length + 32 > (nuint)(oend - op))
+            length += 15 + MinMatch;
+            if (length + CopyMargin > (nuint)(oend - op))
             {
                 // Up to the end: the careful loop takes the sequence again, literals included.
                 ip = sequence;
@@ -376,10 +409,25 @@ internal static unsafe class Lz4Decoder
                 return false;
             }
 
-            Debug.Assert(match >= destination && op + length + 32 <= oend, "the long match lies in the output, its wide copy within it");
+            Debug.Assert(match >= destination && op + length + CopyMargin <= oend, "the long match lies in the output, its wide copy within it");
             if (offset >= 16)
             {
-                WildCopy32(op, match, op + length);
+                if (length + FirstCopy <= (nuint)(oend - op))
+                {
+                    // Sixteen bytes at a time, each read after the ones before it are written.
+                    Copy16(op, match);
+                    Copy16(op + 16, match + 16);
+                    Copy16(op + 32, match + 32);
+                    Copy16(op + 48, match + 48);
+                    if (length > FirstCopy)
+                    {
+                        WildCopy32(op + FirstCopy, match + FirstCopy, op + length);
+                    }
+                }
+                else
+                {
+                    WildCopy32(op, match, op + length);
+                }
             }
             else
             {

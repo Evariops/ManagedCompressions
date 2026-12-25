@@ -465,7 +465,10 @@ internal sealed unsafe partial class Lz4HighEncoder
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static uint HashPtr(byte* p) => (Read32(p) * 2654435761u) >> ((MinMatch * 8) - HashLog);
+    private static uint HashPtr(byte* p) => Hash(Read32(p));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Hash(uint bytes) => (bytes * 2654435761u) >> ((MinMatch * 8) - HashLog);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint MidHash4(byte* p) => (Read32(p) * 2654435761u) >> (32 - MidHashLog);
@@ -565,25 +568,38 @@ internal sealed unsafe partial class Lz4HighEncoder
     {
         uint* hashTable = _hashTable;
         ushort* chainTable = _chainTable;
-        byte* prefixPtr = _prefixStart;
-        uint prefixIdx = _prefixIndex;
-        uint target = (uint)(ip - prefixPtr) + prefixIdx;
-        uint idx = _nextToUpdate;
-        while (idx < target)
+        byte* bytes = _prefixStart - _prefixIndex;
+        uint target = (uint)(ip - _prefixStart) + _prefixIndex;
+        uint index = _nextToUpdate;
+        for (; index + 4 < target; index += 4)
         {
-            uint h = HashPtr(prefixPtr + idx - prefixIdx);
-            uint delta = idx - hashTable[h];
-            if (delta > MaxDistance)
-            {
-                delta = MaxDistance;
-            }
+            // Four positions from one load, which reads the last byte of a fifth.
+            ulong eight = Read64(bytes + index);
+            Link(hashTable, chainTable, index, (uint)eight);
+            Link(hashTable, chainTable, index + 1, (uint)(eight >> 8));
+            Link(hashTable, chainTable, index + 2, (uint)(eight >> 16));
+            Link(hashTable, chainTable, index + 3, (uint)(eight >> 24));
+        }
 
-            chainTable[idx & ChainMask] = (ushort)delta;
-            hashTable[h] = idx;
-            idx++;
+        for (; index < target; index++)
+        {
+            Link(hashTable, chainTable, index, Read32(bytes + index));
         }
 
         _nextToUpdate = target;
+    }
+    /// <summary>Links a position to the last one with the hash of its four <paramref name="bytes"/>.</summary>
+    /// <remarks>
+    /// The distance is limited to <see cref="MaxDistance"/>, all ones in 16 bits, without a branch: in a small
+    /// block, whether a hash was seen before is a coin toss. In 64 bits, as indexes, and so distances, pass 2^31.
+    /// </remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void Link(uint* hashTable, ushort* chainTable, uint index, uint bytes)
+    {
+        uint hash = Hash(bytes);
+        uint distance = index - hashTable[hash];
+        hashTable[hash] = index;
+        chainTable[index & ChainMask] = (ushort)(distance | (uint)((MaxDistance - (long)distance) >> 32));
     }
 
     private enum RepeatState

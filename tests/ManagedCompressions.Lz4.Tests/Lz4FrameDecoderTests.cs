@@ -481,6 +481,53 @@ public sealed class Lz4FrameDecoderTests
         Assert.True(output.ToArray().AsSpan().SequenceEqual([.. first, .. second]));
     }
 
+    /// <summary>
+    /// One decoder on frames whose headers repeat, change, and come back, skippable frames and headers
+    /// refused or cut short among them: each frame is described and judged from its own header, not from
+    /// the one the decoder remembers.
+    /// </summary>
+    [Fact]
+    public void ARepeatedHeaderReadsAsTheFirstOne()
+    {
+        Random random = new(4200);
+        byte[] skippable = [0x5A, 0x2A, 0x4D, 0x18, 5, 0, 0, 0, 1, 2, 3, 4, 5];
+        var reused = new Lz4FrameDecoder();
+        for (int round = 0; round < 4000; round++)
+        {
+            byte[] data = Lz4BlockTests.Shaped(random, random.Next(0, 3000), random.Next(Lz4BlockTests.Shapes));
+            byte[] frame = random.Next(8) == 0
+                ? skippable
+                : CompressFrame(data, Prefs(4 + random.Next(2), random.Next(4) != 0, random.Next(4) == 0, random.Next(4) == 0, random.Next(4) == 0, 1));
+            if (random.Next(4) == 0)
+            {
+                frame = [.. frame];
+                frame[random.Next(7)] ^= (byte)(1 << random.Next(8));
+            }
+
+            if (random.Next(8) == 0)
+            {
+                frame = frame[..random.Next(12)];
+            }
+
+            // Whole most often, so that the header is read where it is; in pieces, it is gathered.
+            int chunk = random.Next(3) == 0 ? random.Next(1, 20) : int.MaxValue;
+            var fresh = new Lz4FrameDecoder();
+            var expected = Decode(fresh, frame, chunk, 5000);
+            var actual = Decode(reused, frame, chunk, 5000);
+            string where = $"round {round}";
+            Assert.True((expected.Status, expected.Error, expected.Consumed) == (actual.Status, actual.Error, actual.Consumed), where);
+            Assert.True(expected.Content.AsSpan().SequenceEqual(actual.Content), where);
+            if (expected.Status == OperationStatus.Done)
+            {
+                Assert.Equal(fresh.CurrentFrame, reused.CurrentFrame);
+            }
+            else
+            {
+                reused.Reset();
+            }
+        }
+    }
+
     [Fact]
     public void AFrameIsReadFromABufferLargerThanItAndWhatFollowsIsLeftAlone()
     {

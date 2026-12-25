@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using ManagedCompressions.Lz4.Internal;
 using Xunit;
 
 namespace ManagedCompressions.Lz4.Tests;
@@ -247,5 +248,36 @@ public sealed class Lz4BlockTests
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// The high levels' chains, whatever the index: a position links to the last one of its hash, up to
+    /// 65,535 bytes behind, and to nothing nearer when that one is farther. A compressor numbers its blocks
+    /// on up to 1 GiB, then a block of 2 GiB: a distance can pass 2^31.
+    /// </summary>
+    [Theory]
+    [InlineData(70_000u, 0u, 65_535)]
+    [InlineData(70_000u, 69_999u, 1)]
+    [InlineData(131_071u, 65_536u, 65_535)]
+    [InlineData(131_072u, 65_536u, 65_535)]
+    [InlineData(2_147_549_183u, 0u, 65_535)]
+    [InlineData(2_147_549_184u, 0u, 65_535)]
+    [InlineData(3_187_671_040u, 0u, 65_535)]
+    [InlineData(3_187_671_040u, 3_187_671_036u, 4)]
+    [InlineData(uint.MaxValue, 0u, 65_535)]
+    public unsafe void APositionLinksNoFartherThanAMatchReaches(uint index, uint last, int link)
+    {
+        const uint Bytes = 0x01020304;
+        uint[] hashes = new uint[1 << 15];
+        ushort[] chain = new ushort[1 << 17];
+        hashes.AsSpan().Fill(last);
+        fixed (uint* hashTable = hashes)
+        fixed (ushort* chainTable = chain)
+        {
+            Lz4HighEncoder.Link(hashTable, chainTable, index, Bytes);
+        }
+
+        Assert.Equal(link, chain[index & 0x1FFFF]);
+        Assert.Single(hashes, entry => entry == index);
     }
 }
