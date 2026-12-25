@@ -85,6 +85,52 @@ public sealed class LargeSourceTests
         Assert.True(rest.IsEmpty);
     }
 
+    /// <summary>
+    /// A frame of linked blocks past 2 GiB at a high level, against lz4: the block that would take the
+    /// positions past 2^31 has the last 64 KiB loaded again as a dictionary first, which changes the
+    /// matches it finds. As lz4 since 1.12.0, which checked it a block later before.
+    /// </summary>
+    /// <remarks>The pieces are of a size that divides nothing: whole blocks, then a rest that waits.</remarks>
+    [Theory]
+    [InlineData(2, 65_536)]
+    [InlineData(2, 100_003)]
+    [InlineData(3, 65_536)]
+    public void A_linked_frame_past_2_GiB_is_lz4s(int level, int piece)
+    {
+        Assert.SkipUnless(Enabled, "MANAGEDCOMPRESSIONS_LARGE_TESTS=1 runs it: 2 GiB compressed twice");
+        NativeLz4.Preferences prefs = Lz4FrameDecoderTests.Prefs(4, false, false, false, false, level);
+        var encoder = new Lz4FrameEncoder(Lz4FrameEncoderTests.Options(prefs));
+
+        // A few megabytes of records, read from a place that moves: no two pieces start alike.
+        byte[] records = Lz4FrameEncoderTests.Record(new Random(31), 5_000_011);
+        byte[] expected = new byte[1 << 20];
+        byte[] actual = new byte[1 << 20];
+        nint context = NativeLz4.CreateCompressionContext();
+        try
+        {
+            int written = NativeLz4.CompressBegin(context, prefs, expected);
+            int at = 0;
+            for (long total = 0; total < (2L << 30) + (4 << 20); total += piece)
+            {
+                ReadOnlySpan<byte> source = records.AsSpan(at, piece);
+                at = (at + piece) % (records.Length - piece);
+                written += NativeLz4.CompressUpdate(context, source, expected.AsSpan(written));
+                Assert.Equal(System.Buffers.OperationStatus.Done, encoder.Compress(source, actual, out int consumed, out int managed, isFinalBlock: false));
+                Assert.Equal(piece, consumed);
+                if (!expected.AsSpan(0, written).SequenceEqual(actual.AsSpan(0, managed)))
+                {
+                    Assert.Fail($"after {total} bytes: {managed} bytes against lz4's {written}");
+                }
+
+                written = 0;
+            }
+        }
+        finally
+        {
+            NativeLz4.FreeCompressionContext(context);
+        }
+    }
+
     private static bool Enabled => Environment.GetEnvironmentVariable("MANAGEDCOMPRESSIONS_LARGE_TESTS") == "1";
 
     [Fact]

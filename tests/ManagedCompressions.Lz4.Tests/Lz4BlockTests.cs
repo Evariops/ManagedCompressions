@@ -217,6 +217,26 @@ public sealed class Lz4BlockTests
     public void ACorruptBlockIsRefused(byte[] block) =>
         Assert.Throws<InvalidDataException>(() => Lz4Block.Decompress(block, new byte[12]));
 
+    /// <summary>
+    /// A block of one token: empty when it holds no literal, whatever its match length bits, which no match
+    /// reads. Into an empty destination too, as lz4 since 1.12.0; it was refused there but for a token of zero.
+    /// </summary>
+    [Fact]
+    public void ABlockOfOneTokenGetsLz4sVerdictInAnyRoom()
+    {
+        for (int token = 0; token < 256; token++)
+        {
+            byte[] block = [(byte)token];
+            foreach (int room in (int[])[0, 1, 12, 64])
+            {
+                int expected = NativeLz4.Decompress(block, new byte[room]);
+                bool read = Lz4Block.TryDecompress(block, new byte[room], out int written);
+                Assert.True(read == (expected == 0) && written == 0, $"token {token:x2}, room {room}: lz4 {expected}, the decoder {read}, {written} bytes");
+                Assert.True(read == (token < 16), $"token {token:x2}, room {room}");
+            }
+        }
+    }
+
     [Fact]
     public void AMutatedBlockIsReadOrRefusedIntoADestinationOfAnySize()
     {

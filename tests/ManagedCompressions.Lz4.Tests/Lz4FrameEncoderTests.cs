@@ -8,7 +8,7 @@ using static ManagedCompressions.Lz4.Tests.NativeLz4;
 namespace ManagedCompressions.Lz4.Tests;
 
 /// <summary>
-/// The frame compressors against lz4 1.11.1's lz4frame: <see cref="Lz4FrameCompressor"/> writes
+/// The frame compressors against lz4 1.12.0's lz4frame: <see cref="Lz4FrameCompressor"/> writes
 /// <c>LZ4F_compressFrame</c>'s bytes, and <see cref="Lz4FrameEncoder"/> those of
 /// <c>LZ4F_compressBegin</c>, <c>Update</c>, <c>Flush</c> and <c>End</c> for the same calls.
 /// </summary>
@@ -310,6 +310,82 @@ public sealed class Lz4FrameEncoderTests
             int freshLength = new Lz4FrameCompressor(options).Compress(data, fresh);
             Assert.True(fresh.AsSpan(0, freshLength).SequenceEqual(reused.AsSpan(0, reusedLength)), $"frame {frame}: the reused compressor's {reusedLength} bytes, a new one's {freshLength}");
         }
+    }
+
+    /// <summary>
+    /// Linked updates around the sizes the input buffer turns on: 64 KiB, up to which an update is
+    /// compressed from the buffer, after the history there, and a block. The buffer grows in the middle
+    /// of a frame, its history and its dictionary moved, then serves the next frames at its full length:
+    /// the bytes are a new context's all the same.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 4, false)]
+    [InlineData(1, 5, true)]
+    [InlineData(-2, 7, false)]
+    [InlineData(2, 5, false)]
+    [InlineData(2, 6, true)]
+    [InlineData(5, 4, true)]
+    [InlineData(9, 5, false)]
+    [InlineData(10, 4, false)]
+    [InlineData(12, 5, true)]
+    public void UpdatesAroundTheBuffersSizesWriteLz4sBytes(int level, int blockSizeId, bool autoFlush)
+    {
+        Random random = new(9900 + (level * 10) + blockSizeId);
+        int blockSize = 1 << (8 + (2 * blockSizeId));
+        int[] sizes = [1, 100, 65_535, 65_536, 65_537, 131_072, blockSize - 1, blockSize, blockSize + 1];
+        byte[] dictionary = Lz4BlockTests.Shaped(random, 90_000, 2);
+        foreach (byte[]? dict in (byte[]?[])[null, dictionary, dictionary.AsSpan(0, 1_000).ToArray()])
+        {
+            Preferences prefs = Lz4FrameDecoderTests.Prefs(blockSizeId, false, false, false, false, level);
+            prefs.AutoFlush = autoFlush ? 1u : 0u;
+            var encoder = new Lz4FrameEncoder(Options(prefs, dict));
+            for (int frame = 0; frame < 4; frame++)
+            {
+                // The first updates small, so that a new encoder's buffer starts small and grows.
+                var steps = new List<(FrameStep, int)> { (FrameStep.Update, random.Next(1, 3_000)), (FrameStep.Flush, 0) };
+                int length = steps[0].Item2;
+                for (int i = 0; i < 9; i++)
+                {
+                    int size = sizes[random.Next(sizes.Length)];
+                    steps.Add((FrameStep.Update, size));
+                    length += size;
+                    if (random.Next(3) == 0)
+                    {
+                        steps.Add((FrameStep.Flush, 0));
+                    }
+                }
+
+                byte[] data = frame % 2 == 0 ? Lz4DifferentialTests.Runs(random, length) : Record(random, length);
+                byte[] expected = CompressStream(data, prefs, [.. steps], dict);
+                byte[] actual = Encode(encoder, data, [.. steps], false, 1 << 23);
+                Assert.True(expected.AsSpan().SequenceEqual(actual), $"dictionary {dict?.Length}, frame {frame}, {string.Join(' ', steps)}: {actual.Length} against lz4's {expected.Length}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// The input buffer is made for what the frame gives it, not for its blocks' size: a content under a
+    /// block whose size is declared takes its own size, and an input of whole blocks none. The encoder took
+    /// a block and 128 KiB as each frame began, 4.1 MiB in blocks of 4 MiB.
+    /// </summary>
+    [Fact]
+    public void AnEncoderOfSmallFramesHoldsASmallBuffer()
+    {
+        byte[] data = Lz4BlockTests.Shaped(new Random(77), 1_000, 2);
+        byte[] output = new byte[8 << 20];
+        long Held(bool independent, byte[] content)
+        {
+            var encoder = new Lz4FrameEncoder(new Lz4FrameCompressionOptions { BlockSize = Lz4BlockSize.Max4MB, IndependentBlocks = independent, WriteContentSize = true });
+            encoder.SetSourceLength(content.Length);
+            Assert.Equal(OperationStatus.Done, encoder.Compress(content, output, out int consumed, out _, isFinalBlock: false));
+            Assert.Equal(content.Length, consumed);
+            Assert.Equal(OperationStatus.Done, encoder.Compress(default, output, out _, out _, isFinalBlock: true));
+            return encoder.RetainedBytes;
+        }
+
+        Assert.InRange(Held(independent: true, data), 1, 64 << 10);
+        Assert.InRange(Held(independent: false, data), 1, 64 << 10);
+        Assert.InRange(Held(independent: true, new byte[4 << 20]), 1, 64 << 10);
     }
 
     /// <summary>

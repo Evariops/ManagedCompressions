@@ -6,7 +6,7 @@ using ManagedCompressions.Lz4.Internal;
 namespace ManagedCompressions.Lz4;
 
 /// <summary>
-/// Compresses a whole content into one LZ4 frame: the bytes lz4 1.11.1's <c>LZ4F_compressFrame</c>
+/// Compresses a whole content into one LZ4 frame: the bytes lz4 1.12.0's <c>LZ4F_compressFrame</c>
 /// writes, which picks the smallest block size that holds the content (up to the one asked for), makes
 /// a single block independent, and compresses every block at once.
 /// </summary>

@@ -4,7 +4,7 @@ Coverage-guided fuzzing of the libraries, with [libFuzzer](https://llvm.org/docs
 [SharpFuzz](https://github.com/Metalnem/sharpfuzz). libFuzzer generates the inputs. SharpFuzz instruments
 the published libraries, so that each input reports the branches it took. A target checks what the
 libraries do with the input against the native libraries: zstd 1.6.0, as NativeCompressions ships it; lz4
-1.11.1 with lz4frame, built from its sources by `tools/native-ref/build-lz4.sh`; brotli 1.1.1, built from
+1.12.0 with lz4frame, built from its sources by `tools/native-ref/build-lz4.sh`; brotli 1.1.1, built from
 its sources by `tools/native-ref/build-brotli.sh` as .NET builds the one it ships, with the error codes
 .NET's own library does not export on Linux; liblzma 5.8.5, built from its sources by
 `tools/native-ref/build-xz.sh`; and zlib-ng, as .NET ships it in System.IO.Compression.Native.
@@ -56,9 +56,8 @@ Half of their empty pieces and rooms are such spans, `default`, whose pointer is
 empty spans against a guard page.
 
 The flags and the exact rules are in [`Targets.cs`](ManagedCompressions.Fuzz/Targets.cs). The LZ4 decoder
-departs from lz4 on three kinds of blocks, all by design. It decodes blocks that break the format's
-end-of-block rules, which lz4 refuses. It refuses a zero offset, which lz4 accepts. And into an empty
-destination, it takes only the block that is a single zero token, as lz4 does.
+departs from lz4 on two kinds of blocks, by design. It decodes blocks that break the format's
+end-of-block rules, which lz4 refuses. And it refuses a zero offset, which lz4 accepts.
 
 Into less room than the content, in a block with a branch filter (BCJ), liblzma decodes on, up to 32
 bytes, into the filter's buffer, and may find corrupt data there: it refuses the file where the XZ

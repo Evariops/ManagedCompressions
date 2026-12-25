@@ -131,8 +131,9 @@ internal static unsafe class Lz4Decoder
     {
         if (capacity == 0)
         {
-            // An empty block is a lone token of no literal.
-            return sourceLength == 1 && *source == 0 ? 0 : -1;
+            // An empty block is a lone token of no literal; its match length bits, which no match reads,
+            // are free, as they are when there is room (and as in lz4 since 1.12.0).
+            return sourceLength == 1 && *source >> 4 == 0 ? 0 : -1;
         }
 
         if (sourceLength == 0)

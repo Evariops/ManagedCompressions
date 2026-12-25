@@ -9,7 +9,7 @@ using ManagedCompressions.Zstd.Tests.Support;
 namespace ManagedCompressions.Fuzz;
 
 /// <summary>
-/// ManagedCompressions.Lz4's frames against lz4 1.11.1's lz4frame (liblz4_ref). The source and the
+/// ManagedCompressions.Lz4's frames against lz4 1.12.0's lz4frame (liblz4_ref). The source and the
 /// destination lie against inaccessible pages, so one byte read or written past either end faults.
 /// </summary>
 internal static class Lz4FrameTargets
@@ -178,18 +178,6 @@ internal static class Lz4FrameTargets
         Lz4Error error = decoder.LastError;
         if (status == OperationStatus.InvalidData && error == Lz4Error.DecompressionFailed && Lz4Scan.FrameHasZeroOffset(stream))
         {
-            return expected;
-        }
-
-        // lz4 1.11.1 refuses a frame whose blocks hold more than it declares at its end mark alone; the
-        // decoder, as lz4 since 1fe360b, at the first block past it: the content up to that block.
-        if (Lz4Scan.RefusedPastDeclaredSize(stream, status, error, expected.Content.Length))
-        {
-            if (!expected.Content.AsSpan().StartsWith(Content.ToArray()))
-            {
-                throw new FuzzFailure($"refused past the declared size after {Content.Count} bytes that are not lz4's first ones");
-            }
-
             return expected;
         }
 

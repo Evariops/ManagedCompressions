@@ -42,7 +42,7 @@ refusal is `InvalidData`.
   in `LastError`. It also refuses any block `Lz4Block` refuses, a match that reaches before the content
   and its dictionary, and a block that decodes to more than the frame's block size. A frame whose blocks
   hold more than its declared content size is refused at the first block past it, before that block's
-  content goes out, as lz4 does since its commit 1fe360b.
+  content goes out, as lz4 does since 1.12.0.
 
 **XZ**
 
@@ -179,7 +179,7 @@ Three inputs break a specification and are decoded anyway:
 Everywhere else the decoders are at least as strict as their references, and stricter in places: an
 LZ4 match at offset zero, which lz4 copies from whatever its output holds, is refused. The tests compare
 the decoders with libzstd 1.6.0, with zstd's educational decoder, which follows RFC 8878 rather than
-libzstd, with brotli 1.1.1, lz4 1.11.1, liblzma 5.8.5, and zlib-ng.
+libzstd, with brotli 1.1.1, lz4 1.12.0, liblzma 5.8.5, and zlib-ng.
 
 ## What is not guaranteed
 

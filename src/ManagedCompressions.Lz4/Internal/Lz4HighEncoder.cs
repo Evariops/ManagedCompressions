@@ -12,7 +12,7 @@ namespace ManagedCompressions.Lz4.Internal;
 /// <summary>
 /// lz4's high compression, <c>LZ4_compress_HC</c> without a dictionary, levels 2 to 12: the
 /// two-table search of level 2, the hash chains of levels 3 to 9, and the optimal parser of levels
-/// 10 to 12. It writes the bytes lz4 1.11.1 writes, at every level.
+/// 10 to 12. It writes the bytes lz4 1.12.0 writes, at every level.
 /// </summary>
 /// <remarks>
 /// lz4 clears its 256 KiB of tables before every block (<c>LZ4_compress_HC_extStateHC</c>). This one
@@ -41,6 +41,13 @@ internal sealed unsafe partial class Lz4HighEncoder
     private const int OptimalNum = 1 << 12;
     private const int TrailingLiterals = 3;
     private const uint ResetAbove = 1u << 30;
+
+    /// <summary>
+    /// The shortest run of a byte whose repetitions levels 9 and 10 measure rather than follow the chain
+    /// through: <c>LZ4HC_PA_RUN_MIN</c>. Runs of a few bytes are common (the high bytes of small integers),
+    /// and their chains cost less than the measures.
+    /// </summary>
+    private const int LongRun = 24;
 
     private enum Strategy
     {
@@ -87,6 +94,14 @@ internal sealed unsafe partial class Lz4HighEncoder
 
     private int _level;
 
+    /// <summary>
+    /// The shortest run of a byte the pattern analysis takes (lz4's <c>patternAnalysis_e</c>):
+    /// <see cref="LongRun"/> at levels 9 and 10 (<c>pa_longRuns</c>), and any, from the four bytes a
+    /// candidate shares, at levels 11 and 12 (<c>pa_all</c>), whose longer searches need it on short runs.
+    /// Levels 3 to 8 have none.
+    /// </summary>
+    private readonly int _minPatternRun;
+
     public Lz4HighEncoder(int level, bool favorDecompressionSpeed = false)
     {
         level = Math.Clamp(level, 2, 12);
@@ -105,6 +120,8 @@ internal sealed unsafe partial class Lz4HighEncoder
             11 => (Strategy.Optimal, 512, 128, 2),
             _ => (Strategy.Optimal, 16384, OptimalNum, 64),
         };
+
+        _minPatternRun = level <= 10 ? LongRun : MinMatch;
 
         // lz4 favors the decompression speed only in its optimal parser.
         _favorDecSpeed = favorDecompressionSpeed && _strategy == Strategy.Optimal;
@@ -147,8 +164,8 @@ internal sealed unsafe partial class Lz4HighEncoder
             InitInternal(source);
         }
 
-        // The numbering past 2 GiB: the last 64 KiB loaded again as a dictionary.
-        if ((ulong)(_end - _prefixStart) + _prefixIndex > (2UL << 30))
+        // The numbering past 2 GiB with this block: the last 64 KiB loaded again as a dictionary.
+        if ((ulong)(_end - _prefixStart) + _prefixIndex + (uint)length > (2UL << 30))
         {
             int dictSize = (int)Math.Min(_end - _prefixStart, 64 * 1024);
             LoadDict(_end - dictSize, dictSize);
@@ -781,10 +798,10 @@ internal sealed unsafe partial class Lz4HighEncoder
                 state.Longest = longest;
                 state.Offset = offset;
                 int action = TExt.On
-                    ? AnalyzePatternExternal(ref state, ip, iHighLimit, prefixPtr, prefixIdx, _dictStart, _lowLimit, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable)
+                    ? AnalyzePatternExternal(ref state, ip, iHighLimit, prefixPtr, prefixIdx, _dictStart, _lowLimit, lowestMatchIndex, lookBackLength, ipIndex, pattern, _minPatternRun, chainTable)
                     : TPattern.Inline
-                    ? AnalyzePatternInline(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable)
-                    : AnalyzePattern(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable);
+                    ? AnalyzePatternInline(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, _minPatternRun, chainTable)
+                    : AnalyzePattern(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, _minPatternRun, chainTable);
                 if (action != 0)
                 {
                     matchIndex = state.MatchIndex;
@@ -911,7 +928,7 @@ internal sealed unsafe partial class Lz4HighEncoder
     /// dictionary runs on into the prefix, one at the prefix's start back into the dictionary.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int AnalyzePatternExternal(ref PatternState state, byte* ip, byte* iHighLimit, byte* prefixPtr, uint prefixIdx, byte* dictStart, uint dictIdx, uint lowestMatchIndex, int lookBackLength, uint ipIndex, uint pattern, ushort* chainTable)
+    private static int AnalyzePatternExternal(ref PatternState state, byte* ip, byte* iHighLimit, byte* prefixPtr, uint prefixIdx, byte* dictStart, uint dictIdx, uint lowestMatchIndex, int lookBackLength, uint ipIndex, uint pattern, int minRun, ushort* chainTable)
     {
         uint matchIndex = state.MatchIndex;
         uint matchCandidateIdx = matchIndex - 1;
@@ -919,8 +936,8 @@ internal sealed unsafe partial class Lz4HighEncoder
         {
             if (((pattern & 0xFFFF) == (pattern >> 16)) & ((pattern & 0xFF) == (pattern >> 24)))
             {
-                state.Repeat = RepeatState.Confirmed;
                 state.SourcePatternLength = CountPattern(ip + sizeof(uint), iHighLimit, pattern) + sizeof(uint);
+                state.Repeat = state.SourcePatternLength < (nuint)minRun ? RepeatState.Not : RepeatState.Confirmed;
             }
             else
             {
@@ -1011,15 +1028,16 @@ internal sealed unsafe partial class Lz4HighEncoder
 
     /// <summary>
     /// The candidate is one position past another of the same hash: maybe a repeated pattern, which
-    /// the chain would walk a position at a time. 0 when it is not one, and the chain is followed; 1
-    /// when the search continues at <see cref="PatternState.MatchIndex"/>; 2 when it stops.
+    /// the chain would walk a position at a time. 0 when it is not one, or shorter at
+    /// <paramref name="ip"/> than <paramref name="minRun"/>, and the chain is followed; 1 when the search
+    /// continues at <see cref="PatternState.MatchIndex"/>; 2 when it stops.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static int AnalyzePattern(ref PatternState state, byte* ip, byte* iHighLimit, byte* prefixPtr, uint prefixIdx, uint lowestMatchIndex, int lookBackLength, uint ipIndex, uint pattern, ushort* chainTable) =>
-        AnalyzePatternInline(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, chainTable);
+    private static int AnalyzePattern(ref PatternState state, byte* ip, byte* iHighLimit, byte* prefixPtr, uint prefixIdx, uint lowestMatchIndex, int lookBackLength, uint ipIndex, uint pattern, int minRun, ushort* chainTable) =>
+        AnalyzePatternInline(ref state, ip, iHighLimit, prefixPtr, prefixIdx, lowestMatchIndex, lookBackLength, ipIndex, pattern, minRun, chainTable);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int AnalyzePatternInline(ref PatternState state, byte* ip, byte* iHighLimit, byte* prefixPtr, uint prefixIdx, uint lowestMatchIndex, int lookBackLength, uint ipIndex, uint pattern, ushort* chainTable)
+    private static int AnalyzePatternInline(ref PatternState state, byte* ip, byte* iHighLimit, byte* prefixPtr, uint prefixIdx, uint lowestMatchIndex, int lookBackLength, uint ipIndex, uint pattern, int minRun, ushort* chainTable)
     {
         uint matchIndex = state.MatchIndex;
         uint matchCandidateIdx = matchIndex - 1;
@@ -1027,8 +1045,8 @@ internal sealed unsafe partial class Lz4HighEncoder
         {
             if (((pattern & 0xFFFF) == (pattern >> 16)) & ((pattern & 0xFF) == (pattern >> 24)))
             {
-                state.Repeat = RepeatState.Confirmed;
                 state.SourcePatternLength = CountPattern(ip + sizeof(uint), iHighLimit, pattern) + sizeof(uint);
+                state.Repeat = state.SourcePatternLength < (nuint)minRun ? RepeatState.Not : RepeatState.Confirmed;
             }
             else
             {
@@ -1755,7 +1773,7 @@ internal sealed unsafe partial class Lz4HighEncoder
         where TFavor : struct, IFlag
         where TExt : struct, IFlag
     {
-        Match md = TExt.On || TFavor.On || _usingDictCtx || IsOneByte(Read32(ip))
+        Match md = TExt.On || TFavor.On || _usingDictCtx || (IsOneByte(Read32(ip)) && (_minPatternRun == MinMatch || IsLongRun(ip, iHighLimit)))
             ? FindInAll<TFavor, TExt>(ip, iHighLimit, nbSearches)
             : SearchFrom<Yes>(ip, iHighLimit, nbSearches);
         if (md.Length < MinMatch)

@@ -206,6 +206,30 @@ internal static unsafe class NativeLz4
 
     public static void FreeCompressionContext(nint context) => FreeCompressionContextFn(context);
 
+    /// <summary><c>LZ4F_compressBegin</c>: the header's length in <paramref name="destination"/>.</summary>
+    public static int CompressBegin(nint context, Preferences preferences, Span<byte> destination)
+    {
+        fixed (byte* dst = destination)
+        {
+            return Written(CompressBeginFn(context, dst, (nuint)destination.Length, &preferences), "LZ4F_compressBegin");
+        }
+    }
+
+    /// <summary><c>LZ4F_compressUpdate</c>, its source not stable: the bytes written to <paramref name="destination"/>.</summary>
+    public static int CompressUpdate(nint context, ReadOnlySpan<byte> source, Span<byte> destination)
+    {
+        Options options = default;
+        fixed (byte* src = source)
+        fixed (byte* dst = destination)
+        {
+            return Written(CompressUpdateFn(context, dst, (nuint)destination.Length, src, (nuint)source.Length, &options), "LZ4F_compressUpdate");
+        }
+    }
+
+    private static int Written(nuint result, string call) => FrameError(result) != 0
+        ? throw new InvalidOperationException($"{call}: error {FrameError(result)}")
+        : (int)result;
+
     /// <summary><see cref="CompressStream(ReadOnlySpan{byte}, Preferences, ValueTuple{FrameStep, int}[], byte[])"/> with a context kept from frame to frame.</summary>
     public static byte[] CompressStream(nint context, ReadOnlySpan<byte> data, Preferences preferences, (FrameStep Step, int Length)[] steps, byte[]? dictionary = null)
     {

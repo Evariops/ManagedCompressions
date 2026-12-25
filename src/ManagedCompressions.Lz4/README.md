@@ -7,7 +7,7 @@ LZ4 compression and decompression for .NET, in fully managed C#: the
 
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor, and it is compatible with trimming and Native AOT.
-- Its compressors write the bytes lz4 1.11.1 writes. Blocks: at every level, from acceleration 65537 to
+- Its compressors write the bytes lz4 1.12.0 writes. Blocks: at every level, from acceleration 65537 to
   level 12. Frames: those of `LZ4F_compressFrame`, and those of `LZ4F_compressBegin`, `LZ4F_compressUpdate`,
   `LZ4F_flush` and `LZ4F_compressEnd` for the same calls, at every level, block size, block mode, with or
   without checksums, content size and dictionary, so the ratios are lz4's.
@@ -177,8 +177,8 @@ the frame decoder:
 
 Everything else in a frame (its header, block sizes, checksums, content size, end mark) is judged as
 `LZ4F_decompress` judges it, with the same error (`Lz4FrameDecoder.LastError`). A frame whose blocks
-hold more than its declared content size is refused at the first block past it, as lz4 does since its
-commit 1fe360b (1.11.1 refuses it at the end mark, all its content given out).
+hold more than its declared content size is refused at the first block past it, as lz4 does since 1.12.0
+(earlier versions refuse it at the end mark, all its content given out).
 
 Not supported: lz4frame's multithreaded compression of linked blocks (`nbWorkers`), random access within a frame
 (`LZ4F_seek`), and writing legacy frames.

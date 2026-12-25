@@ -11,7 +11,7 @@ namespace ManagedCompressions.Lz4.Internal;
 /// <summary>
 /// lz4's fast compressor, <c>LZ4_compress_fast</c> without a dictionary: one hash table of the last
 /// position of each hash, a step that grows the longer nothing matches, and every match taken
-/// greedily. It writes the bytes lz4 1.11.1 writes, at every acceleration.
+/// greedily. It writes the bytes lz4 1.12.0 writes, at every acceleration.
 /// </summary>
 /// <remarks>
 /// <para>
