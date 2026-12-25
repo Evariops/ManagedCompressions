@@ -72,6 +72,23 @@ internal sealed unsafe partial class Lz4HighEncoder
     private static bool IsOneByte(uint pattern) => pattern == (byte)pattern * 0x01010101u;
 
     /// <summary>
+    /// Whether the run of a byte that <see cref="IsOneByte"/> found at <paramref name="ip"/> is of
+    /// <see cref="LongRun"/> bytes at least, up to <paramref name="iHighLimit"/>. On a shorter one, levels 9
+    /// and 10 follow the chain, as on any other position.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsLongRun(byte* ip, byte* iHighLimit)
+    {
+        if (iHighLimit - ip < LongRun)
+        {
+            return false;
+        }
+
+        ulong run = (byte)Read32(ip) * 0x0101010101010101UL;
+        return ((Read64(ip) ^ run) | (Read64(ip + 8) ^ run) | (Read64(ip + 16) ^ run)) == 0;
+    }
+
+    /// <summary>
     /// <see cref="InsertAndGetWiderMatch"/> of levels 3 to 9. Without a dictionary nor a pattern to analyze,
     /// a method of its own does it, whose loop has the registers to itself.
     /// </summary>
@@ -80,7 +97,7 @@ internal sealed unsafe partial class Lz4HighEncoder
         where TPattern : struct, IFlag
         where TExt : struct, IFlag
     {
-        if (TExt.On || _usingDictCtx || (TPattern.On && IsOneByte(Read32(ip))))
+        if (TExt.On || _usingDictCtx || (TPattern.On && IsOneByte(Read32(ip)) && IsLongRun(ip, iHighLimit)))
         {
             return SearchAll<TPattern, TExt>(ip, iLowLimit, iHighLimit, longest, attempts);
         }
