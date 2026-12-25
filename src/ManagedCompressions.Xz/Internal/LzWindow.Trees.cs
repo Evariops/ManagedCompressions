@@ -203,6 +203,8 @@ internal sealed unsafe partial class LzWindow
 
             uint delta2 = pos - hash[hash2];
             uint delta3 = pos - hash[hash3];
+            InWindow(pos, delta2);
+            InWindow(pos, delta3);
             hash[hash2] = pos;
             hash[hash3] = pos;
             hash[hash4] = pos;
@@ -284,6 +286,7 @@ internal sealed unsafe partial class LzWindow
                     // window, which keeps CompareExtra bytes after the input: a read of eight that starts
                     // below the nice length ends within them.
                     Bounds.Range((nint)(node - son), 2, _son.Length);
+                    InWindow(walk->Pos, delta);
                     byte* pb = window + candidate;
                     byte* cur = window + walk->Pos;
                     uint len = walk->Len;

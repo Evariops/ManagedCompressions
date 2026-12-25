@@ -162,7 +162,8 @@ internal sealed unsafe partial class LzWindow
         // past them by the cyclic size: every old one is then as far as an empty one, a zero, is from
         // the first position, the cyclic size, and is passed over as it is. Normalizing (MovePos) only
         // ever zeroes positions that far. The tables are cleared once the positions near half their range.
-        long next = (long)ReadPos + Offset + CyclicSize;
+        // A stream left in its middle has hashed positions past its read position: those searched ahead.
+        long next = (long)ReadPos + (_aheadEnd - _aheadNext) + Offset + CyclicSize;
         if (_hash.Length < HashCount)
         {
             _hash = GC.AllocateArray<uint>((int)HashCount, pinned: true);
@@ -650,6 +651,19 @@ internal sealed unsafe partial class LzWindow
         }
     }
 
+    /// <summary>
+    /// Asserts that a position <paramref name="delta"/> before <paramref name="pos"/>, when less than the cycle
+    /// back, is one of this stream's, in the window: a former stream's lies farther (<see cref="Init"/>).
+    /// </summary>
+    [System.Diagnostics.Conditional("DEBUG")]
+    private void InWindow(uint pos, uint delta)
+    {
+        if (delta < CyclicSize)
+        {
+            Bounds.Index((nint)((long)pos - delta - Offset), (nint)WritePos);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Hash4(byte* cur, out uint hash2, out uint hash3, out uint hashValue)
     {
@@ -826,6 +840,8 @@ internal sealed unsafe partial class LzWindow
             hash[Fix3HashSize + hash3] = pos;
             hash[Fix4HashSize + hashValue] = pos;
             PrefetchNext(cur, pos, hash, son, tree: true);
+            InWindow(pos, delta2);
+            InWindow(pos, delta3);
             uint lenBest = 1;
             uint count = 0;
             if (delta2 < CyclicSize && *(cur - delta2) == *cur)
@@ -944,6 +960,7 @@ internal sealed unsafe partial class LzWindow
             // keeps CompareExtra bytes after the input: a read of eight below the limit ends within them.
             uint* node = NodeOf(son, candidate, origin, cyclicSize);
             Bounds.Range((nint)(node - son), 2, _son.Length);
+            InWindow(pos, pos - candidate);
             byte* pb = window + candidate;
             uint len = Math.Min(afterLen, beforeLen);
             ulong differ = Unsafe.ReadUnaligned<ulong>(pb + len) ^ Unsafe.ReadUnaligned<ulong>(cur + len);
