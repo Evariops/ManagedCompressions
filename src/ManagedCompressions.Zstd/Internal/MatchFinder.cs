@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics.X86;
 
 namespace ManagedCompressions.Zstd.Internal;
 
@@ -225,14 +226,38 @@ internal readonly struct AttachedDictionary : IDictionaryMode
 }
 
 /// <summary>
+/// Whether a binary tree has outgrown the caches, as a type argument of its walks: then each node, and
+/// the bytes of its position, are prefetched ahead of the walk (<see cref="MatchFinder.PrefetchNode"/>).
+/// In a tree the L2 cache holds, the prefetches would only cost their instructions.
+/// </summary>
+internal interface ITreeReach
+{
+    static abstract bool Prefetch { get; }
+}
+
+internal readonly struct CachedTree : ITreeReach
+{
+    public static bool Prefetch => false;
+}
+
+internal readonly struct FarTree : ITreeReach
+{
+    public static bool Prefetch => true;
+}
+
+/// <summary>
 /// A hash of the next bytes of the source: libzstd's <c>ZSTD_hashPtr</c> for one length, from the
 /// eight bytes there, read once by the match finder for every use it has of them.
 /// </summary>
-internal unsafe interface IMatchHash
+internal unsafe interface IMatchHash : IPositionHash
 {
     /// <summary>The prime, shifted so that the hash is the top bits of the eight bytes times it.</summary>
     static abstract ulong Multiplier { get; }
+}
 
+/// <summary>Any hash of the eight bytes at a position.</summary>
+internal interface IPositionHash
+{
     static abstract nuint Hash(ulong bytes, int hashLog);
 }
 
@@ -291,6 +316,60 @@ internal readonly struct Hash8 : IMatchHash
 /// <summary>What the match finders share.</summary>
 internal static unsafe class MatchFinder
 {
+    /// <summary>
+    /// How many positions ahead the head of a hash's tree is prefetched, then, once it is there to be read,
+    /// the node and the bytes it points to.
+    /// </summary>
+    public const int PrefetchHeadAhead = 6;
+
+    public const int PrefetchRootAhead = 2;
+
+    /// <summary>
+    /// The positions from which a tree is a <see cref="FarTree"/>: 512 KiB of tree, at eight bytes each,
+    /// beside the hashes and the source it points into.
+    /// </summary>
+    private const uint FarTreePositions = 1 << 16;
+
+    /// <summary>
+    /// Whether the binary tree searched at <paramref name="ip"/> has outgrown the caches. Never
+    /// on Arm64, where .NET has no prefetch.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsFarTree(ref MatchState state, byte* ip) =>
+        Sse.IsSupported && Math.Min((uint)(ip - state.Base) - state.LowLimit, 1u << (state.Parameters.ChainLog - 1)) >= FarTreePositions;
+
+    /// <summary>
+    /// Brings on their way the node of <paramref name="index"/>, and its position's first bytes, before
+    /// the walk that may go through it. Any index will do: a prefetch reads nothing and never faults.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void PrefetchNode(byte* @base, uint* tree, nuint treeMask, nuint index)
+    {
+        if (Sse.IsSupported)
+        {
+            Sse.Prefetch0(@base + index);
+            Sse.Prefetch0(tree + (2 * (index & treeMask)));
+        }
+    }
+
+    /// <summary>
+    /// Brings on their way the roots of the next positions' trees: the head of the hash of a position
+    /// ahead, and what the head of a nearer one, prefetched a few positions ago, points to.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void PrefetchRoots<THash>(ref MatchState state, byte* ip, byte* end)
+        where THash : IPositionHash
+    {
+        if (Sse.IsSupported && end - ip >= PrefetchHeadAhead + sizeof(ulong))
+        {
+            uint* hashTable = state.HashTable;
+            int hashLog = state.Parameters.HashLog;
+            Sse.Prefetch0(hashTable + THash.Hash(Read64(ip + PrefetchHeadAhead), hashLog));
+            uint near = hashTable[THash.Hash(Read64(ip + PrefetchRootAhead), hashLog)];
+            PrefetchNode(state.Base, state.ChainTable, (1u << (state.Parameters.ChainLog - 1)) - 1, near);
+        }
+    }
+
     /// <summary>libzstd's <c>HASH_READ_SIZE</c>: a hash reads eight bytes, which must be in the source.</summary>
     public const int HashReadSize = 8;
 

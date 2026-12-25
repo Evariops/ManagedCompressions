@@ -22,7 +22,7 @@ internal sealed record DataSet(string Name, string Title, byte[] Content, int[] 
 /// </summary>
 internal static class DataSets
 {
-    public static readonly string[] Names = ["silesia", "silesia-64k", "silesia-sample", "github", "github-dict"];
+    public static readonly string[] Names = ["silesia", "silesia-64k", "silesia-sample", "sample-64k", "sample-4k", "github", "github-dict"];
 
     public static string Directory { get; } = Path.Combine(RepositoryRoot(), "tests", "ManagedCompressions.Zstd.Tests", "testdata", "corpus");
 
@@ -66,6 +66,17 @@ internal static class DataSets
 
                 byte[] content = sample.ToArray();
                 return new DataSet(name, $"1 MiB every 16 MiB of silesia.tar, {content.Length:N0} bytes, one frame or block", content, [0, content.Length], null);
+            }
+
+            case "sample-64k":
+            case "sample-4k":
+            {
+                // The sample in pages, each a frame or a block of its own: of 64 KiB, or of 4 KiB, which the
+                // L1 cache holds.
+                DataSet sample = Load("silesia-sample");
+                int page = name == "sample-64k" ? 64 << 10 : 4 << 10;
+                int[] offsets = [.. Enumerable.Range(0, (sample.Content.Length + page - 1) / page).Select(i => i * page), sample.Content.Length];
+                return new DataSet(name, $"the sample of silesia.tar in {offsets.Length - 1:N0} pages of {page >> 10} KiB, each its own frame or block", sample.Content, offsets, null);
             }
 
             case "github":

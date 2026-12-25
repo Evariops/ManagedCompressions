@@ -103,13 +103,13 @@ internal sealed unsafe class OptimalState
     public BlockState? SymbolCosts;
 }
 
-/// <summary>The minimum length of the optimal parser's matches: libzstd's <c>mls</c>, 3 to 6.</summary>
-internal interface IOptimalLength
+/// <summary>
+/// The minimum length of the optimal parser's matches, libzstd's <c>mls</c>, 3 to 6, and the hash of
+/// its binary tree: 4 bytes for a minimum of 3 (libzstd's <c>ZSTD_hashPtr</c>).
+/// </summary>
+internal interface IOptimalLength : IPositionHash
 {
     static abstract int MinLength { get; }
-
-    /// <summary>The hash of the binary tree: 4 bytes for a minimum of 3 (libzstd's <c>ZSTD_hashPtr</c>).</summary>
-    static abstract nuint Hash(ulong bytes, int hashLog);
 }
 
 internal readonly struct OptimalLength3 : IOptimalLength
@@ -1253,7 +1253,13 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
         }
 
         hashTable[hash] = current;
-        return WalkTree(matches, count, bestLength, ref state, ip, end, matchIndex, matchLow);
+        if (IsFarTree(ref state, ip))
+        {
+            PrefetchRoots<TLength>(ref state, ip, end);
+            return WalkTree<FarTree>(matches, count, bestLength, ref state, ip, end, matchIndex, matchLow);
+        }
+
+        return WalkTree<CachedTree>(matches, count, bestLength, ref state, ip, end, matchIndex, matchLow);
     }
 
     /// <summary>
@@ -1267,8 +1273,9 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
     /// </remarks>
     /// <returns>The number of matches.</returns>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static uint WalkTree(
+    private static uint WalkTree<TReach>(
         OptimalMatch* matches, uint count, nuint bestLength, ref MatchState state, byte* ip, byte* end, nuint matchIndex, nuint matchLow)
+        where TReach : ITreeReach
     {
         byte* @base = state.Base;
         uint* tree = state.ChainTable;
@@ -1288,6 +1295,13 @@ internal static unsafe class OptimalParser<TLength, TLevel, TDictionary>
         for (; (compares != 0) && (matchIndex >= matchLow); compares--)
         {
             uint* nextPtr = tree + (2 * (matchIndex & treeMask));
+            if (TReach.Prefetch)
+            {
+                // Both children: which one the walk takes, the bytes compared below tell.
+                PrefetchNode(@base, tree, treeMask, nextPtr[0]);
+                PrefetchNode(@base, tree, treeMask, nextPtr[1]);
+            }
+
             nuint matchLength = Math.Min(commonLengthSmaller, commonLengthLarger);
             byte* match;
             if (TDictionary.Mode != ExtDictionary.Value || matchIndex + matchLength >= dictLimit)

@@ -984,12 +984,20 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
             return 0;
         }
 
-        Update(ref state, ip);
-        return FindBestMatchInTree(ref state, ip, end, ref offBase);
+        if (IsFarTree(ref state, ip))
+        {
+            Update<FarTree>(ref state, ip);
+            PrefetchRoots<THash>(ref state, ip, end);
+            return FindBestMatchInTree<FarTree>(ref state, ip, end, ref offBase);
+        }
+
+        Update<CachedTree>(ref state, ip);
+        return FindBestMatchInTree<CachedTree>(ref state, ip, end, ref offBase);
     }
 
     /// <summary>libzstd's <c>ZSTD_updateDUBT</c>: the positions up to <paramref name="ip"/> (excluded) chained, unsorted.</summary>
-    private static void Update(ref MatchState state, byte* ip)
+    private static void Update<TReach>(ref MatchState state, byte* ip)
+        where TReach : ITreeReach
     {
         uint* hashTable = state.HashTable;
         int hashLog = state.Parameters.HashLog;
@@ -1000,6 +1008,13 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
         for (uint index = state.NextToUpdate; index < target; index++)
         {
             nuint hash = THash.Hash(Read64(@base + index), hashLog);
+            if (TReach.Prefetch)
+            {
+                // SAFETY: the bytes hashed end before those of the search at ip, which this precedes by one position at least.
+                uint ahead = Math.Min(index + PrefetchHeadAhead, target);
+                Sse.Prefetch0(hashTable + THash.Hash(Read64(@base + ahead), hashLog));
+            }
+
             uint matchIndex = hashTable[hash];
             uint* next = tree + (2 * (index & treeMask));
             hashTable[hash] = index;
@@ -1011,7 +1026,8 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
     }
 
     /// <summary>libzstd's <c>ZSTD_DUBT_findBestMatch</c> without a dictionary.</summary>
-    private static nuint FindBestMatchInTree(ref MatchState state, byte* ip, byte* end, ref nuint offBase)
+    private static nuint FindBestMatchInTree<TReach>(ref MatchState state, byte* ip, byte* end, ref nuint offBase)
+        where TReach : ITreeReach
     {
         uint* hashTable = state.HashTable;
         nuint hash = THash.Hash(Read64(ip), state.Parameters.HashLog);
@@ -1052,7 +1068,7 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
         {
             uint* nextCandidateIndex = tree + (2 * (matchIndex & treeMask)) + 1;
             uint next = *nextCandidateIndex;
-            Insert(ref state, matchIndex, end, candidates, unsortLimit);
+            Insert<TReach>(ref state, matchIndex, end, candidates, unsortLimit);
             matchIndex = next;
             candidates++;
         }
@@ -1075,6 +1091,13 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
         for (; (compares != 0) && (matchIndex > windowLow); compares--)
         {
             uint* nextPtr = tree + (2 * (matchIndex & treeMask));
+            if (TReach.Prefetch)
+            {
+                // Both children: which one the walk takes, the bytes compared below tell.
+                PrefetchNode(@base, tree, treeMask, nextPtr[0]);
+                PrefetchNode(@base, tree, treeMask, nextPtr[1]);
+            }
+
             nuint matchLength = Math.Min(commonLengthSmaller, commonLengthLarger);
             byte* match;
             if (TDictionary.Mode != ExtDictionary.Value || matchIndex + matchLength >= dictLimit)
@@ -1235,7 +1258,8 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
     /// libzstd's <c>ZSTD_insertDUBT1</c> without a dictionary: an unsorted position sorted into its
     /// tree, comparing it with up to <paramref name="compares"/> positions.
     /// </summary>
-    private static void Insert(ref MatchState state, uint current, byte* end, uint compares, uint treeLow)
+    private static void Insert<TReach>(ref MatchState state, uint current, byte* end, uint compares, uint treeLow)
+        where TReach : ITreeReach
     {
         uint* tree = state.ChainTable;
         uint treeMask = (1u << (state.Parameters.ChainLog - 1)) - 1;
@@ -1261,6 +1285,13 @@ internal readonly unsafe struct BinaryTreeSearch<THash, TDictionary> : ILazySear
         for (; (compares != 0) && (matchIndex > windowLow); compares--)
         {
             uint* nextPtr = tree + (2 * (matchIndex & treeMask));
+            if (TReach.Prefetch)
+            {
+                // Both children: which one the walk takes, the bytes compared below tell.
+                PrefetchNode(@base, tree, treeMask, nextPtr[0]);
+                PrefetchNode(@base, tree, treeMask, nextPtr[1]);
+            }
+
             nuint matchLength = Math.Min(commonLengthSmaller, commonLengthLarger);
             byte* match;
             if (TDictionary.Mode != ExtDictionary.Value || matchIndex + matchLength >= dictLimit || current < dictLimit)
