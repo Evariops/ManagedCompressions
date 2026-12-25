@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
@@ -277,15 +278,30 @@ internal unsafe struct BlockSplitter<THistogram>
         }
     }
 
-    /// <summary>brotli's <c>BlockSplitterAddSymbol</c>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void AddSymbol(nuint symbol)
+    /// <summary>
+    /// brotli's <c>BlockSplitterAddSymbol</c>, for the <paramref name="count"/> next symbols,
+    /// <paramref name="stride"/> items apart.
+    /// </summary>
+    public void AddSymbols<TSymbol>(TSymbol* symbols, nuint count, nuint stride)
+        where TSymbol : unmanaged, IBinaryInteger<TSymbol>
     {
-        Histogram.Add(_histograms + _currHistogramIx, symbol);
-        ++_blockSize;
-        if (_blockSize == _targetBlockSize)
+        while (count != 0)
         {
-            FinishBlock(isFinal: false);
+            nuint n = Math.Min(count, _targetBlockSize - _blockSize);
+            THistogram* histogram = _histograms + _currHistogramIx;
+            uint* data = Histogram.Data(histogram);
+            for (TSymbol* end = symbols + (n * stride); symbols < end; symbols += stride)
+            {
+                ++data[nuint.CreateTruncating(*symbols)];
+            }
+
+            *Histogram.TotalCount(histogram) += n;
+            count -= n;
+            _blockSize += n;
+            if (_blockSize == _targetBlockSize)
+            {
+                FinishBlock(isFinal: false);
+            }
         }
     }
 }
@@ -483,15 +499,29 @@ internal unsafe struct ContextBlockSplitter
         }
     }
 
-    /// <summary>brotli's <c>ContextBlockSplitterAddSymbol</c>.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void AddSymbol(nuint symbol, nuint context)
+    /// <summary>
+    /// brotli's <c>ContextBlockSplitterAddSymbol</c>, for the <paramref name="count"/> next literals: each
+    /// one's context comes from <paramref name="lut"/> and <paramref name="contextMap"/>, by the bytes before
+    /// it, in <paramref name="previous"/> and <paramref name="beforePrevious"/>. The histograms' totals, which
+    /// the greedy builder has no use for, are left out.
+    /// </summary>
+    public void AddLiterals(byte* literals, byte* previous, byte* beforePrevious, nuint count, byte* lut, uint* contextMap)
     {
-        Histogram.Add(_histograms + _currHistogramIx + context, symbol);
-        ++_blockSize;
-        if (_blockSize == _targetBlockSize)
+        for (nuint i = 0; i < count;)
         {
-            FinishBlock(isFinal: false);
+            nuint n = Math.Min(count - i, _targetBlockSize - _blockSize);
+            HistogramLiteral* histograms = _histograms + _currHistogramIx;
+            for (nuint end = i + n; i < end; ++i)
+            {
+                nuint context = contextMap[lut[previous[i]] | lut[256 + beforePrevious[i]]];
+                ++Histogram.Data(histograms + context)[literals[i]];
+            }
+
+            _blockSize += n;
+            if (_blockSize == _targetBlockSize)
+            {
+                FinishBlock(isFinal: false);
+            }
         }
     }
 }
@@ -506,20 +536,25 @@ internal sealed unsafe class GreedyMetaBlockBuilder
     /// <summary>The numbers of histograms the splitters update: pinned, as the splitters hold pointers to them.</summary>
     private readonly PinnedBuffer<nuint> _histogramsSizes = new();
 
+    /// <summary>The commands looked at together, whose distances are lined up as the literals are.</summary>
+    private const int CommandsAtOnce = 512;
+
+    /// <summary>The literals lined up together, by <see cref="Histogram.LineUp"/>.</summary>
+    private const int LiteralsAtOnce = Histogram.LiteralsAtOnce;
+    private const int LiteralsSlack = Histogram.LiteralsSlack;
+
+    private readonly PinnedBuffer<byte> _literals = new();
+    private readonly PinnedBuffer<ushort> _distances = new();
+
     /// <summary>The bytes the builder's buffers hold.</summary>
     public long RetainedBytes =>
         _literalCombined.Bytes + _commandCombined.Bytes + _distanceCombined.Bytes + _lastEntropy.Bytes
-        + _histogramsSizes.Bytes;
+        + _histogramsSizes.Bytes + _literals.Bytes + _distances.Bytes;
 
     /// <summary>brotli's <c>BrotliBuildMetaBlockGreedy</c>.</summary>
-    public void Build(byte* ringBuffer, nuint pos, nuint mask, byte prevByte, byte prevByte2, byte* literalContextLut, nuint numContexts, uint* staticContextMap, Command* commands, nuint numCommands, MetaBlockSplit mb)
+    public void Build(byte* ringBuffer, nuint pos, nuint mask, byte prevByte, byte prevByte2, byte* literalContextLut, nuint numContexts, uint* staticContextMap, Command* commands, nuint numCommands, nuint numLiterals, MetaBlockSplit mb)
     {
-        nuint numLiterals = 0;
-        for (nuint i = 0; i < numCommands; ++i)
-        {
-            numLiterals += commands[i].InsertLen;
-        }
-
+        nuint start = pos;
         nuint* sizes = _histogramsSizes.Ensure(3);
         BlockSplitter<HistogramLiteral> plain = default;
         ContextBlockSplitter context = default;
@@ -558,40 +593,60 @@ internal sealed unsafe class GreedyMetaBlockBuilder
             distanceBlocks.Init(64, 512, 100.0, numCommands, mb.DistanceSplit, mb.AllocateDistanceHistograms(size), sizes + 2, _distanceCombined.Ensure(2));
         }
 
-        for (nuint i = 0; i < numCommands; ++i)
+        byte* literals = _literals.Ensure(3 * (LiteralsAtOnce + LiteralsSlack));
+        byte* previous = literals + LiteralsAtOnce + LiteralsSlack;
+        byte* beforePrevious = previous + LiteralsAtOnce + LiteralsSlack;
+        ushort* distances = _distances.Ensure(CommandsAtOnce);
+        nuint count = 0;
+        for (nuint first = 0; first < numCommands; first += CommandsAtOnce)
         {
-            Command* cmd = commands + i;
-            commandBlocks.AddSymbol(cmd->CmdPrefix);
-            for (nuint j = cmd->InsertLen; j != 0; --j)
+            nuint n = Math.Min(numCommands - first, CommandsAtOnce);
+            commandBlocks.AddSymbols(&commands[first].CmdPrefix, n, (nuint)(sizeof(Command) / sizeof(ushort)));
+            nuint numDistances = 0;
+            for (Command* cmd = commands + first; cmd < commands + first + n; ++cmd)
             {
-                byte literal = ringBuffer[pos & mask];
-                if (numContexts == 1)
+                nuint left = cmd->InsertLen;
+                do
                 {
-                    plain.AddSymbol(literal);
-                }
-                else
-                {
-                    nuint ctx = (nuint)(literalContextLut[prevByte] | literalContextLut[256 + prevByte2]);
-                    context.AddSymbol(literal, staticContextMap[ctx]);
-                }
+                    // SAFETY: the literals, fewer than the ring buffer's tail, are contiguous in it, and it has two
+                    // bytes before its start.
+                    nuint part = Math.Min(left, LiteralsAtOnce - count);
+                    byte* from = ringBuffer + (pos & mask);
+                    Histogram.LineUp(literals + count, from, part);
+                    if (numContexts != 1)
+                    {
+                        Histogram.LineUp(previous + count, from - 1, part);
+                        Histogram.LineUp(beforePrevious + count, from - 2, part);
+                        if (pos == start)
+                        {
+                            // The bytes before the meta-block, which the ring buffer's start may not have before it.
+                            previous[0] = prevByte;
+                            beforePrevious[0] = prevByte2;
+                            beforePrevious[1] = prevByte;
+                        }
+                    }
 
-                prevByte2 = prevByte;
-                prevByte = literal;
-                ++pos;
+                    count += part;
+                    pos += part;
+                    left -= part;
+                    if (count == LiteralsAtOnce)
+                    {
+                        AddLiterals(ref plain, ref context, literals, count, numContexts, literalContextLut, staticContextMap);
+                        count = 0;
+                    }
+                }
+                while (left != 0);
+
+                uint copyLen = Commands.CopyLen(cmd);
+                pos += copyLen;
+                distances[numDistances] = (ushort)(cmd->DistPrefix & 0x3FF);
+                numDistances += copyLen != 0 && cmd->CmdPrefix >= 128 ? 1u : 0u;
             }
 
-            uint copyLen = Commands.CopyLen(cmd);
-            pos += copyLen;
-            if (copyLen != 0)
-            {
-                prevByte2 = ringBuffer[(pos - 2) & mask];
-                prevByte = ringBuffer[(pos - 1) & mask];
-                if (cmd->CmdPrefix >= 128)
-                {
-                    distanceBlocks.AddSymbol((nuint)(cmd->DistPrefix & 0x3FF));
-                }
-            }
+            distanceBlocks.AddSymbols(distances, numDistances, 1);
         }
+
+        AddLiterals(ref plain, ref context, literals, count, numContexts, literalContextLut, staticContextMap);
 
         if (numContexts == 1)
         {
@@ -621,6 +676,21 @@ internal sealed unsafe class GreedyMetaBlockBuilder
                     map[(i << Prefix.LiteralContextBits) + j] = offset + staticContextMap[j];
                 }
             }
+        }
+    }
+
+    /// <summary>The <paramref name="count"/> literals lined up in <paramref name="literals"/>, after which are the bytes before each.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void AddLiterals(ref BlockSplitter<HistogramLiteral> plain, ref ContextBlockSplitter context, byte* literals, nuint count, nuint numContexts, byte* lut, uint* contextMap)
+    {
+        if (numContexts == 1)
+        {
+            plain.AddSymbols(literals, count, 1);
+        }
+        else
+        {
+            const int Next = LiteralsAtOnce + LiteralsSlack;
+            context.AddLiterals(literals, literals + Next, literals + (2 * Next), count, lut, contextMap);
         }
     }
 

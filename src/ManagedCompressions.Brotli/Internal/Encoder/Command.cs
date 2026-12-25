@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace ManagedCompressions.Brotli.Internal;
 
@@ -57,6 +58,43 @@ internal static unsafe class Commands
     private static ReadOnlySpan<uint> CopyBase => [2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 18, 22, 30, 38, 54, 70, 102, 134, 198, 326, 582, 1094, 2118];
 
     private static ReadOnlySpan<byte> CopyExtra => [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24];
+
+    /// <summary>See <see cref="Lengths"/>.</summary>
+    private static readonly ulong[] LengthsByPrefix = BuildLengths();
+
+    private static ulong[] BuildLengths()
+    {
+        ulong[] lengths = new ulong[Prefix.NumCommandSymbols];
+        for (int ins = 0; ins < InsBase.Length; ++ins)
+        {
+            for (int copy = 0; copy < CopyBase.Length; ++copy)
+            {
+                ulong value = InsBase[ins] | (CopyBase[copy] << 16) | ((ulong)InsExtra[ins] << 32) | ((ulong)(InsExtra[ins] + CopyExtra[copy]) << 40);
+                lengths[CombineLengthCodes((uint)ins, (uint)copy, useLastDistance: false)] = value;
+                lengths[CombineLengthCodes((uint)ins, (uint)copy, useLastDistance: true)] = value;
+            }
+        }
+
+        return lengths;
+    }
+
+    /// <summary>
+    /// What the insert-and-copy code <paramref name="cmdPrefix"/> stands for: the smallest insert length, the
+    /// smallest copy length from bit 16, the insert length's extra bits from bit 32, and those of both from bit 40.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong Lengths(nuint cmdPrefix) =>
+        Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(LengthsByPrefix), (nint)cmdPrefix);
+
+    /// <summary>The <paramref name="count"/> extra bits of the lengths of a command, whose code's <see cref="Lengths"/> are <paramref name="lengths"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong ExtraBits(Command* self, ulong lengths, out int count)
+    {
+        count = (int)(lengths >> 40);
+        ulong insert = self->InsertLen - (ulong)(ushort)lengths;
+        ulong copy = CopyLenCode(self) - (ulong)(ushort)(lengths >> 16);
+        return insert | (copy << (int)(lengths >> 32));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint GetInsertLengthCode(nuint insertLen)
@@ -121,13 +159,7 @@ internal static unsafe class Commands
         CombineLengthCodes(GetInsertLengthCode(insertLen), GetCopyLengthCode(copyLen), useLastDistance);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static uint GetInsertBase(uint insCode) => InsBase[(int)insCode];
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint GetInsertExtra(uint insCode) => InsExtra[(int)insCode];
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static uint GetCopyBase(uint copyCode) => CopyBase[(int)copyCode];
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint GetCopyExtra(uint copyCode) => CopyExtra[(int)copyCode];

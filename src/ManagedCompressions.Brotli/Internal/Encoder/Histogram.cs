@@ -89,6 +89,44 @@ internal static unsafe class Histogram
         ++*TotalCount(h);
     }
 
+    /// <summary>
+    /// The literals counted together: those of the commands, 1 to 3 of them mostly, are lined up in a buffer
+    /// first, so that the loop that counts them does not end with each command, which is a branch that nothing
+    /// predicts.
+    /// </summary>
+    public const int LiteralsAtOnce = 4096;
+
+    /// <summary>The bytes <see cref="LineUp"/> writes past the last literal, at most.</summary>
+    public const int LiteralsSlack = sizeof(ulong);
+
+    /// <summary>
+    /// Copies <paramref name="count"/> literals, eight at a time: up to seven bytes past them are read, within the
+    /// ring buffer's slack, and up to eight written.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void LineUp(byte* to, byte* from, nuint count)
+    {
+        nuint i = 0;
+        do
+        {
+            Unsafe.WriteUnaligned(to + i, Unsafe.ReadUnaligned<ulong>(from + i));
+            i += sizeof(ulong);
+        }
+        while (i < count);
+    }
+
+    /// <summary>Counts <paramref name="count"/> literals.</summary>
+    public static void AddLiterals(HistogramLiteral* h, byte* literals, nuint count)
+    {
+        uint* data = Data(h);
+        for (nuint i = 0; i < count; ++i)
+        {
+            ++data[literals[i]];
+        }
+
+        h->TotalCount += count;
+    }
+
     /// <summary>brotli's <c>HistogramAddHistogram</c>, a vector at a time.</summary>
     public static void AddHistogram<T>(T* self, T* v)
         where T : unmanaged, IHistogram
