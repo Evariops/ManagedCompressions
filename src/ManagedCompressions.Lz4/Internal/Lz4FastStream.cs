@@ -12,7 +12,7 @@ namespace ManagedCompressions.Lz4.Internal;
 /// <c>LZ4_compress_fast_continue</c> for linked blocks (the history in a prefix, an external
 /// dictionary, or an attached dictionary), <c>LZ4_compress_fast_extState_fastReset</c> for independent
 /// ones, and the dictionaries' <c>LZ4_loadDict</c>, <c>LZ4_saveDict</c> and
-/// <c>LZ4_attach_dictionary</c>. It writes lz4 1.11.1's bytes for the same calls, history included:
+/// <c>LZ4_attach_dictionary</c>. It writes lz4 1.12.0's bytes for the same calls, history included:
 /// a table kept from block to block, numbered by <see cref="_currentOffset"/>, whose stale entries
 /// are skipped where lz4 skips them.
 /// </summary>

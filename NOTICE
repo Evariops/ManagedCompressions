@@ -62,8 +62,8 @@ src/ManagedCompressions.Lz4 implements the LZ4 block format
 (https://github.com/lz4/lz4/blob/dev/doc/lz4_Frame_format.md). Its decoders are
 its own. Its compressors reproduce lz4's (lib/lz4.c, lib/lz4hc.c and
 lib/lz4frame.c), so that both write the same blocks and frames at every level;
-that part is derived from lz4 1.11.1 and remains under its license,
-BSD-2-Clause for lz4's lib directory, whose text, from lz4 1.11.1's
+that part is derived from lz4 1.12.0 and remains under its license,
+BSD-2-Clause for lz4's lib directory, whose text, from lz4 1.12.0's
 lib/LICENSE file, follows:
 
     LZ4 Library

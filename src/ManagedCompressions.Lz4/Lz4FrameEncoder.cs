@@ -7,7 +7,7 @@ using ManagedCompressions.Lz4.Internal;
 namespace ManagedCompressions.Lz4;
 
 /// <summary>
-/// Compresses LZ4 frames as their content arrives: the bytes lz4 1.11.1's lz4frame writes
+/// Compresses LZ4 frames as their content arrives: the bytes lz4 1.12.0's lz4frame writes
 /// (<c>LZ4F_compressBegin</c>, <c>LZ4F_compressUpdate</c>, <c>LZ4F_flush</c>, <c>LZ4F_compressEnd</c>)
 /// for the same calls, each call's source one update. Shaped as ManagedCompressions.Zstd's
 /// <c>ZstdEncoder</c>.

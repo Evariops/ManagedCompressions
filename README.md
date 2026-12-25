@@ -7,7 +7,7 @@
 Zstandard, LZ4, Brotli, XZ and zlib for .NET, written entirely in C#. No native library and no P/Invoke:
 the packages trim, compile with Native AOT, and run wherever .NET runs on x64 or arm64.
 
-- **Upstream's bytes.** The compressors write exactly what libzstd 1.6.0, lz4 1.11.1, brotli 1.1.1 and
+- **Upstream's bytes.** The compressors write exactly what libzstd 1.6.0, lz4 1.12.0, brotli 1.1.1 and
   liblzma 5.8.5 write, at every level. The decoders accept and refuse the same inputs, with a few
   documented exceptions. Differential tests against the native libraries check both.
 - **Fast.** Zstandard decompresses 1.3–1.5× as fast as native libzstd on arm64 and at 0.9× on x64. Brotli
