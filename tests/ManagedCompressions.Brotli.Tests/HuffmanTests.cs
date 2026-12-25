@@ -100,25 +100,15 @@ public sealed unsafe class HuffmanTests
     {
         int alphabet = lengths.Length;
 
-        // The lists of symbols by length, as the decoder makes them.
-        ushort[] lists = new ushort[16 + alphabet];
+        // The lengths a byte each, with the vector past them that sorting the symbols clears and reads.
+        byte[] bytes = new byte[alphabet + 32];
+        bytes.AsSpan(alphabet).Fill(0xAA);
         ushort[] count = new ushort[16];
-        int[] nextSymbol = new int[16];
-        for (int i = 0; i < 16; i++)
-        {
-            nextSymbol[i] = i - 16;
-            lists[16 + nextSymbol[i]] = 0xFFFF;
-        }
-
+        ushort[] sorted = new ushort[alphabet];
         for (int symbol = 0; symbol < alphabet; symbol++)
         {
-            int length = lengths[symbol];
-            if (length != 0)
-            {
-                lists[16 + nextSymbol[length]] = (ushort)symbol;
-                nextSymbol[length] = symbol;
-                count[length]++;
-            }
+            bytes[symbol] = (byte)lengths[symbol];
+            count[lengths[symbol]]++;
         }
 
         // The canonical codewords: by length, then by symbol.
@@ -140,13 +130,16 @@ public sealed unsafe class HuffmanTests
         uint[] table = new uint[(1 << rootBits) + (alphabet << Math.Max(0, 14 - rootBits)) + 512];
         int size;
         fixed (uint* t = table)
-        fixed (ushort* l = lists)
+        fixed (byte* b = bytes)
+        fixed (ushort* s = sorted)
         fixed (ushort* c = count)
         {
-            size = Huffman.BuildTable(t, rootBits, l + 16, c);
+            Huffman.SortSymbols(b, alphabet, c, s);
+            size = Huffman.BuildTable(t, rootBits, s, c);
         }
 
         Assert.True(size <= table.Length - 512);
+        Assert.Equal(Enumerable.Range(0, alphabet).Where(symbol => lengths[symbol] != 0).OrderBy(symbol => lengths[symbol]), sorted.Take(lengths.Count(length => length != 0)).Select(symbol => (int)symbol));
         for (int symbol = 0; symbol < alphabet; symbol++)
         {
             int length = lengths[symbol];
@@ -174,6 +167,42 @@ public sealed unsafe class HuffmanTests
 
             Assert.Equal(symbol, (int)(entry >> 16));
             Assert.Equal(length, consumed);
+        }
+    }
+
+    /// <summary>The move to front of any index among any number of values, sixteen moves at a time or more.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void InverseMoveToFrontIsTheListsOwn(int seed)
+    {
+        var random = new Random(seed);
+        foreach (int count in new[] { 2, 3, 15, 16, 17, 18, 31, 32, 33, 34, 100, 255, 256 })
+        {
+            byte[] values = new byte[2000];
+            for (int i = 0; i < values.Length; i++)
+            {
+                values[i] = (byte)(random.Next(3) == 0 ? 0 : random.Next(random.Next(1, count + 1)));
+            }
+
+            var list = Enumerable.Range(0, count).Select(i => (byte)i).ToList();
+            byte[] expected = new byte[values.Length];
+            for (int i = 0; i < values.Length; i++)
+            {
+                byte value = list[values[i]];
+                list.RemoveAt(values[i]);
+                list.Insert(0, value);
+                expected[i] = value;
+            }
+
+            fixed (byte* v = values)
+            {
+                BrotliDecompressor.InverseMoveToFront(v, values.Length, count);
+            }
+
+            Assert.Equal(expected, values);
         }
     }
 }

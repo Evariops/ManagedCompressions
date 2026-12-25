@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Brotli.Internal;
@@ -104,71 +105,115 @@ internal static unsafe class Huffman
         return length - rootBits;
     }
 
+    /// <summary>The bytes the lengths of the code length code take, a whole vector: those past the 18 are 0.</summary>
+    public const int CodeLengthsSize = 32;
+
+    // An entry of the code length code's table, a byte each: the bits its code and its extra bits take, those
+    // of the code alone, the length its symbols take, how many they are without the extra bits, the
+    // mask of the extra bits, and that of the previous length, for the code that repeats it.
+    public const int CodeBitsShift = 8;
+    public const int LengthShift = 16;
+    public const int RunShift = 24;
+    public const int ExtraMaskShift = 32;
+    public const int PreviousMaskShift = 40;
+
+    /// <summary>A bit for each of the two codes that repeat a length, in their entries.</summary>
+    public const ulong Repetitions = (1UL << 48) | (1UL << 49);
+
+    private const ulong RepeatPrevious = 2 | (3UL << RunShift) | (3UL << ExtraMaskShift) | (0xFFUL << PreviousMaskShift) | (1UL << 48);
+    private const ulong RepeatZeros = 3 | (3UL << RunShift) | (7UL << ExtraMaskShift) | (1UL << 49);
+
     /// <summary>
     /// The table of the code length code: 18 symbols of at most 5 bits, read with 5 bits of lookahead
-    /// (32 entries). <paramref name="count"/> is the histogram of <paramref name="codeLengths"/>.
+    /// (32 entries). <paramref name="codes"/> of the <paramref name="codeLengths"/> are not 0.
     /// </summary>
-    public static void BuildCodeLengthsTable(uint* table, byte* codeLengths, ushort* count)
+    public static void BuildCodeLengthsTable(ulong* table, byte* codeLengths, int codes)
     {
-        const int Codes = 18;
-        int* sorted = stackalloc int[Codes];
-        int* offset = stackalloc int[MaxCodeLengthCodeLength + 1];
-
-        int symbol = -1;
-        for (int bits = 1; bits <= MaxCodeLengthCodeLength; bits++)
-        {
-            symbol += count[bits];
-            offset[bits] = symbol;
-        }
-
-        // The symbols of length 0 go after the others.
-        offset[0] = Codes - 1;
-
-        // Sorted by length, and within a length by symbol.
-        // SAFETY: the offsets come from the histogram of the lengths, each slot taken once.
-        symbol = Codes;
-        do
-        {
-            symbol--;
-            Bounds.Index(offset[codeLengths[symbol]], Codes);
-            sorted[offset[codeLengths[symbol]]--] = symbol;
-        }
-        while (symbol != 0);
-
         const int TableSize = 1 << MaxCodeLengthCodeLength;
+        Vector256<byte> lengths = Vector256.Load(codeLengths);
 
         // All lengths but one are zero: that symbol reads no bit.
-        if (offset[0] == 0)
+        if (codes == 1)
         {
-            uint only = Entry(0, sorted[0]);
-            for (int key = 0; key < TableSize; ++key)
-            {
-                table[key] = only;
-            }
-
+            uint present = ~Vector256.Equals(lengths, Vector256<byte>.Zero).ExtractMostSignificantBits();
+            new Span<ulong>(table, TableSize).Fill(CodeLengthEntry(BitOperations.TrailingZeroCount(present), 0));
             return;
         }
 
-        ref byte reverse = ref Unsafe.AsRef(in ReverseBits[0]);
-        uint k = 0;
-        uint keyStep = ReverseBitsLowest;
-        symbol = 0;
-        int step = 2;
+        // As the root tables below: each code once at its bit-reversed codeword, by increasing length, and
+        // the table doubled from one length to the next.
+        uint key = 0;
+        int filled = 1;
         for (int bits = 1; bits <= MaxCodeLengthCodeLength; bits++)
         {
-            for (int n = count[bits]; n != 0; --n)
+            for (int i = 0; i < filled; i += Vector256<ulong>.Count)
             {
-                // SAFETY: the code is complete, so k stays below 256 while symbols remain; a code's first
-                // slot is its codeword reversed, below its stride, and its slots lie within the table.
-                uint code = Entry(bits, sorted[symbol++]);
-                Bounds.Index((nint)k, 256);
-                Debug.Assert(Unsafe.Add(ref reverse, (int)k) < step, "a code's first slot below its stride");
-                Replicate(table + Unsafe.Add(ref reverse, (int)k), step, TableSize, code);
-                k += keyStep;
+                Vector256.Load(table + i).Store(table + filled + i);
             }
 
-            step <<= 1;
-            keyStep >>= 1;
+            filled <<= 1;
+            uint symbols = Vector256.Equals(lengths, Vector256.Create((byte)bits)).ExtractMostSignificantBits();
+            for (; symbols != 0; symbols &= symbols - 1)
+            {
+                // SAFETY: the code is complete, so the key stays below 1 << 16 while symbols remain.
+                uint codeword = Reverse16(key);
+                Bounds.Index((nint)codeword, filled);
+                table[codeword] = CodeLengthEntry(BitOperations.TrailingZeroCount(symbols), bits);
+                key += 1u << (16 - bits);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong CodeLengthEntry(int symbol, int bits)
+    {
+        ulong entry = symbol < Prefix.RepeatPreviousCodeLength ? ((ulong)symbol << LengthShift) | (1UL << RunShift)
+            : symbol == Prefix.RepeatPreviousCodeLength ? RepeatPrevious : RepeatZeros;
+        return entry + (ulong)bits + ((ulong)bits << CodeBitsShift);
+    }
+
+    /// <summary>
+    /// The symbols that have a length, by increasing length then by symbol, into <paramref name="sorted"/>.
+    /// The <paramref name="lengths"/> of <paramref name="symbols"/> symbols are read by whole vectors, and
+    /// <paramref name="count"/> is the number of symbols of each length.
+    /// </summary>
+    public static void SortSymbols(byte* lengths, int symbols, ushort* count, ushort* sorted)
+    {
+        ushort* offsets = stackalloc ushort[MaxCodeLength + 1];
+        int offset = 0;
+        for (int length = 1; length <= MaxCodeLength; length++)
+        {
+            offsets[length] = (ushort)offset;
+            offset += count[length];
+        }
+
+        Vector256<byte>.Zero.Store(lengths + symbols);
+        for (int i = 0; i < symbols; i += Vector256<byte>.Count)
+        {
+            // SAFETY: the counts are those of the lengths, so each slot is taken once.
+            uint present = ~Vector256.Equals(Vector256.Load(lengths + i), Vector256<byte>.Zero).ExtractMostSignificantBits();
+            for (; present != 0; present &= present - 1)
+            {
+                int symbol = i + BitOperations.TrailingZeroCount(present);
+                int length = lengths[symbol];
+                int slot = offsets[length];
+                offsets[length] = (ushort)(slot + 1);
+                sorted[slot] = (ushort)symbol;
+            }
+        }
+    }
+
+    /// <summary>
+    /// The first <paramref name="filled"/> entries of a table again after them, eight at a time: what goes past
+    /// them is written over as the table doubles in turn.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Double(uint* table, int filled)
+    {
+        // SAFETY: a root table has 256 entries at least, a power of two.
+        for (int i = 0; i < filled; i += Vector256<uint>.Count)
+        {
+            Vector256.Load(table + i).Store(table + filled + i);
         }
     }
 
@@ -182,11 +227,9 @@ internal static unsafe class Huffman
     }
 
     /// <summary>
-    /// The table of a code given by its lengths: <paramref name="symbolLists"/> holds, for each length,
-    /// a list of the symbols of that length in increasing order (heads at <c>length - 16</c>, links at
-    /// the symbols, empty heads 0xFFFF), and <paramref name="count"/> the number of symbols of each
-    /// length, of which this clears those longer than <paramref name="rootBits"/>. The code is
-    /// complete. Returns the number of entries written.
+    /// The table of a code given by its symbols, by increasing length then by symbol in <paramref name="sorted"/>, and
+    /// <paramref name="count"/>, the number of symbols of each length, of which this clears those longer
+    /// than <paramref name="rootBits"/>. The code is complete. Returns the number of entries written.
     /// </summary>
     /// <remarks>
     /// The entries are brotli's, built another way for the root table: brotli writes each code at every
@@ -196,75 +239,45 @@ internal static unsafe class Huffman
     /// tables. The second-level tables are brotli's algorithm, which picks up the key where the root
     /// codes leave it: their Kraft sum, over 16 bits.
     /// </remarks>
-    public static int BuildTable(uint* table, int rootBits, ushort* symbolLists, ushort* count)
+    public static int BuildTable(uint* table, int rootBits, ushort* sorted, ushort* count)
     {
-        // SAFETY: the code is complete, so some length from 1 to 15 has symbols.
-        int maxLength = -1;
-        while (symbolLists[maxLength] == 0xFFFF)
-        {
-            maxLength--;
-            Debug.Assert(maxLength > -(MaxCodeLength + 1), "a code with symbols");
-        }
-
-        maxLength += MaxCodeLength + 1;
+        const uint Complete = 1u << 16;
         int rootSize = 1 << rootBits;
-        int tableBits = Math.Min(rootBits, maxLength);
-
-        // The codes of the root table, by increasing length. codeword is the next one, bit-reversed:
-        // appending zeros to move to a longer length leaves it as it is.
-        int length = 1;
-        while (length <= tableBits && count[length] == 0)
+        uint key = 0;
+        int filled = 1;
+        int length;
+        for (length = 1; length <= rootBits; length++)
         {
-            length++;
-        }
-
-        if (length <= tableBits)
-        {
-            uint codeword = 0;
-            int filled = 1 << length;
-            while (true)
+            if (key != 0)
             {
-                int symbol = length - (MaxCodeLength + 1);
-                for (int n = count[length]; n != 0; --n)
+                Double(table, filled);
+            }
+
+            filled <<= 1;
+            uint keyStepOfLength = Complete >> length;
+            for (int n = count[length]; n != 0; --n)
+            {
+                // SAFETY: the code is complete, so the key stays below 1 << 16 while symbols remain: reversed,
+                // a slot of the codes of this length.
+                uint codeword = Reverse16(key);
+                Bounds.Index((nint)codeword, filled);
+                table[codeword] = Entry(length, *sorted++);
+                key += keyStepOfLength;
+            }
+
+            if (key == Complete)
+            {
+                for (; filled < rootSize; filled <<= 1)
                 {
-                    symbol = symbolLists[symbol];
-                    Bounds.Index((nint)codeword, filled);
-                    table[codeword] = Entry(length, symbol);
-                    if (codeword == (uint)filled - 1)
-                    {
-                        // The last codeword, all ones: the code ends in the root table.
-                        for (; filled < rootSize; filled <<= 1)
-                        {
-                            Buffer.MemoryCopy(table, table + filled, (long)filled * sizeof(uint), (long)filled * sizeof(uint));
-                        }
-
-                        return rootSize;
-                    }
-
-                    // The next codeword of this length: increment the bit-reversed codeword, by setting
-                    // its highest clear bit and clearing the bits above it.
-                    uint bit = 1u << BitOperations.Log2(codeword ^ ((uint)filled - 1));
-                    codeword = (codeword & (bit - 1)) | bit;
+                    Double(table, filled);
                 }
 
-                if (++length > tableBits)
-                {
-                    break;
-                }
-
-                Buffer.MemoryCopy(table, table + filled, (long)filled * sizeof(uint), (long)filled * sizeof(uint));
-                filled <<= 1;
+                return rootSize;
             }
         }
 
         // The second-level tables, each pointed at by a root entry, as brotli builds them.
         const uint Lowest = 1u << 15;
-        uint key = 0;
-        for (int l = 1; l <= rootBits; l++)
-        {
-            key += (uint)count[l] << (16 - l);
-        }
-
         uint keyStep = Lowest >> (rootBits - 1);
         uint subKey = Lowest << 1;
         uint subKeyStep = Lowest;
@@ -272,9 +285,8 @@ internal static unsafe class Huffman
         int subTableSize = rootSize;
         int totalSize = rootSize;
         int step = 2;
-        for (length = rootBits + 1; length <= maxLength; ++length)
+        for (length = rootBits + 1; key != Complete || subKey != Lowest << 1; ++length)
         {
-            int symbol = length - (MaxCodeLength + 1);
             for (; count[length] != 0; --count[length])
             {
                 if (subKey == Lowest << 1)
@@ -293,8 +305,7 @@ internal static unsafe class Huffman
                     subKey = 0;
                 }
 
-                symbol = symbolLists[symbol];
-                uint code = Entry(length - rootBits, symbol);
+                uint code = Entry(length - rootBits, *sorted++);
                 Debug.Assert(Reverse16(subKey) < (uint)step && subTableSize % step == 0, "a code's slots within its table");
                 Replicate(subTable + Reverse16(subKey), step, subTableSize, code);
                 subKey += subKeyStep;
@@ -389,7 +400,7 @@ internal static unsafe class Huffman
 
         while (tableSize != goalSize)
         {
-            Buffer.MemoryCopy(table, table + tableSize, (long)tableSize * sizeof(uint), (long)tableSize * sizeof(uint));
+            Double(table, tableSize);
             tableSize <<= 1;
         }
 

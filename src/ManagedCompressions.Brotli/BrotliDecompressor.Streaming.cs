@@ -501,7 +501,7 @@ public sealed unsafe partial class BrotliDecompressor
 
             if (inverse)
             {
-                InverseMoveToFront(contextMap, contextMapSize);
+                InverseMoveToFront(contextMap, contextMapSize, _mapTrees);
             }
 
             // As DecodeContextMap: the values are below the number of codes, which the command loop relies on.
