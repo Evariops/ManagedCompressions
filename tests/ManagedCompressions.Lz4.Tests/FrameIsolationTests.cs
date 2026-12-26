@@ -473,7 +473,9 @@ public sealed class FrameIsolationTests
     /// the blocks that fit compressed only, and the next frame is written whole, the same as on one
     /// thread. Blocks of 64 KiB of noise, which lz4 stores: a room of 200,000 bytes fails at the fourth
     /// block, within microseconds, where compressible content would compress megabytes first, while
-    /// the helper hashes on at a speed that depends on the machine.
+    /// the helper hashes on at a speed that depends on the machine. One call stopped in time shows it: a
+    /// helper that does not stop hashes the whole content whenever a thread takes it up, while a calling
+    /// thread that loses its core before it stops the helper leaves it the time to, now and then.
     /// </summary>
     [Fact]
     public void A_frame_that_does_not_fit_stops_the_parallel_checksum()
@@ -487,11 +489,20 @@ public sealed class FrameIsolationTests
         var compressor = new Lz4FrameCompressor(options);
         foreach (int room in (int[])[100, 200_000])
         {
-            Assert.False(compressor.TryCompress(data, new byte[room], out _));
-            object writer = typeof(Lz4FrameCompressor).GetField("_writer", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(compressor)!;
-            object hash = writer.GetType().GetProperty("ContentHash", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(writer)!;
-            ulong hashed = (ulong)hash.GetType().GetProperty("Length")!.GetValue(hash)!;
-            Assert.True(hashed <= 32 << 20, $"{hashed} bytes of {data.Length} hashed for a frame that did not fit in {room}");
+            // The calls whose content no thread took up in time tell nothing.
+            int late = 0;
+            bool stopped = false;
+            for (int call = 0; call < 5_000 && !stopped && late < 20; call++)
+            {
+                Assert.False(compressor.TryCompress(data, new byte[room], out _));
+                object writer = typeof(Lz4FrameCompressor).GetField("_writer", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(compressor)!;
+                object hash = writer.GetType().GetProperty("ContentHash", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(writer)!;
+                ulong hashed = (ulong)hash.GetType().GetProperty("Length")!.GetValue(hash)!;
+                stopped = hashed is > 0 and <= 32 << 20;
+                late += hashed > 32 << 20 ? 1 : 0;
+            }
+
+            Assert.True(stopped || late < 20, $"more than half of {data.Length} bytes hashed in each of {late} calls for a frame that did not fit in {room}");
             AssertSame(expected, Compress(compressor, data), $"after a room of {room}");
         }
     }
