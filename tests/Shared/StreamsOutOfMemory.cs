@@ -44,7 +44,7 @@ internal static class StreamsOutOfMemory
             EmptyPools();
             var underlying = new MemoryStream(file);
             Stream stream = openWriter(underlying);
-            List<byte[]>? ballast = LimitedHeap.LeaveOnly(free);
+            List<byte[]> ballast = LimitedHeap.LeaveOnly(free);
             bool failed = false;
             for (int at = 0; at < content.Length && !failed; at += Piece)
             {
@@ -58,8 +58,8 @@ internal static class StreamsOutOfMemory
                 }
             }
 
-            GC.KeepAlive(ballast);
-            ballast = null;
+            // Emptied, not let go of: without optimizations, the local lives to the end of the method.
+            ballast.Clear();
             GC.Collect();
             if (failed)
             {
@@ -128,7 +128,7 @@ internal static class StreamsOutOfMemory
             EmptyPools();
             using Stream stream = openReader(new MemoryStream(file));
             int length = step % 2 == 0 ? 0 : stream.Read(back, 0, 1000);
-            List<byte[]>? ballast = LimitedHeap.LeaveOnly(free);
+            List<byte[]> ballast = LimitedHeap.LeaveOnly(free);
             bool failed = false;
             try
             {
@@ -142,8 +142,8 @@ internal static class StreamsOutOfMemory
                 failed = true;
             }
 
-            GC.KeepAlive(ballast);
-            ballast = null;
+            // Emptied, not let go of: without optimizations, the local lives to the end of the method.
+            ballast.Clear();
             GC.Collect();
             Assert.True(content.AsSpan(0, length).SequenceEqual(back.AsSpan(0, length)), $"{free} KiB left: another content");
             if (failed)
