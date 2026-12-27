@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Zlib.Internal;
@@ -151,6 +152,105 @@ public sealed class CompressAsyncTests
         }
 
         Assert.Equal(expected, await Compress(compressor, data, degree));
+    }
+
+    /// <summary>
+    /// A cancelled call ends once the sections it started have: one still compressing writes into the
+    /// destination, which is the caller's again as soon as the call ends. Two sections are held as each
+    /// takes the destination, the call is cancelled, and one is let go: once the call has placed it and
+    /// found itself cancelled, it must still wait for the other.
+    /// </summary>
+    [Fact]
+    public async Task A_cancelled_call_waits_for_the_sections_that_run()
+    {
+        byte[] data = DataKinds.Generate("text", 6 * Section);
+        var compressor = new ZlibCompressor(1);
+        for (int trial = 0; ; trial++)
+        {
+            using var destination = new HeldDestination(ZlibCompressor.GetMaxCompressedLength(data.Length));
+            using var cancellation = new CancellationTokenSource();
+            Task<int> call = compressor.CompressAsync(data, destination.Memory, 2, cancellation.Token).AsTask();
+            await destination.BothRunning.WaitAsync(TimeSpan.FromMinutes(1), TestContext.Current.CancellationToken);
+            await cancellation.CancelAsync();
+            destination.LetFirstGo();
+
+            // The first to come is the first of the content nearly always. Otherwise the call waits for the
+            // one held, in its order, and shows nothing: another try.
+            Task placed = await Task.WhenAny(destination.Placed, Task.Delay(100 * (trial + 1), TestContext.Current.CancellationToken));
+            bool conclusive = placed == destination.Placed;
+            if (conclusive)
+            {
+                await Task.WhenAny(call, Task.Delay(200, TestContext.Current.CancellationToken));
+                Assert.False(call.IsCompleted, "the call ended before a section that writes into its destination");
+            }
+
+            destination.LetSecondGo();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
+            if (conclusive)
+            {
+                return;
+            }
+
+            Assert.InRange(trial, 0, 30);
+        }
+    }
+
+    /// <summary>
+    /// A destination that holds the two sections <see cref="ZlibCompressor.CompressAsync"/> runs at once at
+    /// degree 2. The call takes its span first, for the header; then each section does; then the call
+    /// again, to place the first of them.
+    /// </summary>
+    private sealed class HeldDestination(int size) : MemoryManager<byte>
+    {
+        private readonly byte[] _bytes = new byte[size];
+        private readonly ManualResetEventSlim _first = new();
+        private readonly ManualResetEventSlim _second = new();
+        private readonly TaskCompletionSource _bothRunning = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _placed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _taken;
+
+        /// <summary>The bytes, without a call of <see cref="GetSpan"/> for their length.</summary>
+        public override Memory<byte> Memory => CreateMemory(size);
+
+        public Task BothRunning => _bothRunning.Task;
+
+        public Task Placed => _placed.Task;
+
+        public void LetFirstGo() => _first.Set();
+
+        public void LetSecondGo() => _second.Set();
+
+        public override Span<byte> GetSpan()
+        {
+            switch (Interlocked.Increment(ref _taken))
+            {
+                case 2:
+                    _first.Wait();
+                    break;
+                case 3:
+                    _bothRunning.SetResult();
+                    _second.Wait();
+                    break;
+                case 4:
+                    _placed.SetResult();
+                    break;
+            }
+
+            return _bytes;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin()
+        {
+        }
+
+        /// <summary>Lets go of the sections still held, after a failure.</summary>
+        protected override void Dispose(bool disposing)
+        {
+            _first.Set();
+            _second.Set();
+        }
     }
 
     /// <summary>
