@@ -321,7 +321,8 @@ public sealed class XzCompressionOptions
     /// and each block in flight its content and its output: up to twice the degree of them, as
     /// <c>xz -T</c> keeps its output queue, the degree of them compressing at once. A call blocks its
     /// thread once that many are in flight, that of <see cref="XzStream.WriteAsync(ReadOnlyMemory{byte}, System.Threading.CancellationToken)"/>
-    /// included, until the oldest one is done. <see cref="XzCompressor.CompressAsync"/> takes its degree
+    /// included, until the oldest one is done, and compresses that one itself if no thread of the pool has
+    /// begun it. <see cref="XzCompressor.CompressAsync"/> takes its degree
     /// as an argument instead, and waits without blocking.
     /// </para>
     /// <para>

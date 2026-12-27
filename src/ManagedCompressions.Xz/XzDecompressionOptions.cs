@@ -90,6 +90,7 @@ public sealed class XzDecompressionOptions
     /// <para>
     /// A call that waits for a block blocks its thread, that of <see cref="XzStream.ReadAsync(Memory{byte}, System.Threading.CancellationToken)"/>
     /// included, as liblzma's <c>lzma_code</c> blocks its own; the blocks themselves go on on the pool.
+    /// A block no thread of the pool has begun by then is decoded by the calling thread.
     /// </para>
     /// </remarks>
     public int MaxDegreeOfParallelism { get; set; } = 1;

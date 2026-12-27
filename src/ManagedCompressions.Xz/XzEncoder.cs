@@ -3,7 +3,6 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
-using System.Threading.Tasks;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
 
@@ -34,8 +33,9 @@ namespace ManagedCompressions.Xz;
 /// the next one gathers, and come out in their order: the same bytes, faster. Up to twice the degree
 /// of blocks are in flight, the degree of them compressing at once, the others waiting their turn; a
 /// call blocks once that many are in flight, until the oldest is done; a flush or the end of the
-/// stream waits for all of them. Each block in flight holds its content, its output and, while it
-/// compresses, a compressor of its own.
+/// stream waits for all of them. A block no thread of the pool has begun by then is compressed by the
+/// calling thread: a pool whose threads are all taken delays a call, and never holds it. Each block in
+/// flight holds its content, its output and, while it compresses, a compressor of its own.
 /// </para>
 /// <para>
 /// A call that throws while compressing, a block's compression on a worker included, leaves the
@@ -44,7 +44,7 @@ namespace ManagedCompressions.Xz;
 /// </para>
 /// <para>
 /// An encoder keeps its window, hash tables and buffers from one stream to the next: once warm, it
-/// allocates nothing (on several threads, but for the tasks of its blocks). It is not thread-safe.
+/// allocates nothing (on several threads, but for its blocks' own objects). It is not thread-safe.
 /// </para>
 /// </remarks>
 public sealed class XzEncoder : IPooledCodec
@@ -195,7 +195,7 @@ public sealed class XzEncoder : IPooledCodec
     /// <summary>For the tests, on several threads: the compressors of the workers, idle (see <see cref="XzCompressor.IdleWorkerCount"/>).</summary>
     internal int IdleWorkerCount => _blockCompressor!.IdleWorkerCount;
 
-    /// <summary>For the tests, on several threads: what each block's compression runs first, on its worker.</summary>
+    /// <summary>For the tests, on several threads: what each block's compression runs first, on whichever thread does it.</summary>
     internal Action? BlockFault { get; set; }
 
     /// <summary>The memory the encoder holds on to, roughly.</summary>
@@ -236,7 +236,7 @@ public sealed class XzEncoder : IPooledCodec
 
     /// <summary>
     /// Forgets the stream in progress: the next call begins a new one. On several threads, it first
-    /// waits for the blocks still compressing. The one way on for an encoder a call threw from.
+    /// waits for the blocks compressing. The one way on for an encoder a call threw from.
     /// </summary>
     public void Reset()
     {
@@ -639,7 +639,7 @@ public sealed class XzEncoder : IPooledCodec
     private bool GatherParallel(ReadOnlySpan<byte> source, ref int inPos, int action, out bool done)
     {
         done = false;
-        if (_jobs.Count > 0 && _jobs.Peek().Task!.IsCompleted)
+        if (_jobs.Count > 0 && _jobs.Peek().IsDone)
         {
             HandOutOldest();
             return true;
@@ -702,7 +702,7 @@ public sealed class XzEncoder : IPooledCodec
     {
         int capacity = (int)XzCompressor.BlockCapacity(_gathered, _blockSize);
         byte[] output = _freeOutputs.TryPop(out byte[]? free) && free.Length >= capacity ? free : GC.AllocateUninitializedArray<byte>(capacity);
-        var job = new BlockJob(_blockCompressor!, _blockInput, _gathered, output, _blockSize, BlockFault);
+        var job = new BlockJob(_slots!, _blockCompressor!, _blockInput, _gathered, output, _blockSize, BlockFault);
         _jobs.Enqueue(job);
 
         // The buffer is the job's from here on, whatever fails below: let go of before anything can. Kept
@@ -710,7 +710,7 @@ public sealed class XzEncoder : IPooledCodec
         bool whole = _gathered == _blockSize;
         _blockInput = [];
         _gathered = 0;
-        job.Task = _slots!.RunAsync(static state => ((BlockJob)state!).Compress(), job);
+        _slots!.Start(job);
 
         // After a whole block, the next ones most likely are too: a block's room at once, rather than
         // grown by doubling. A flush's short block leaves the next to grow as the first did.
@@ -724,44 +724,49 @@ public sealed class XzEncoder : IPooledCodec
         }
     }
 
-    /// <summary>The oldest block, waited for if it is still compressing, handed out next.</summary>
+    /// <summary>
+    /// The oldest block handed out next: waited for if it is still compressing, compressed here if no
+    /// worker has begun it.
+    /// </summary>
     private void HandOutOldest()
     {
         // In the queue until it is done: were the wait interrupted, or the block lost, AbandonJobs would
         // find it there, and take its buffers back only once its worker is through with them.
         BlockJob job = _jobs.Peek();
-        WorkerSlots.WaitFor(job.Task!);
-        int size = job.Task!.GetAwaiter().GetResult();
+        job.Finish();
+        job.ThrowIfFailed();
         _records.Add(job.Record);
         _jobs.Dequeue();
         _freeInputs.Push(job.Input);
         _handing = job;
         _pendingPos = 0;
-        _pendingLength = size;
+        _pendingLength = job.Size;
         _stage = Stage.BlockOut;
     }
 
     /// <summary>
-    /// The blocks in flight waited for and forgotten, their failures with them, their buffers kept for the
-    /// next stream. An interruption waits for the end: the thread is interrupted again then.
+    /// The blocks in flight forgotten, their failures with them, their buffers kept for the next stream:
+    /// those no worker has begun dropped, the others waited for. An interruption waits for the end: the
+    /// thread is interrupted again then.
     /// </summary>
     private void AbandonJobs()
     {
         bool interrupted = false;
+        foreach (BlockJob job in _jobs)
+        {
+            job.Drop();
+        }
+
         while (_jobs.Count > 0)
         {
             BlockJob job = _jobs.Peek();
-            if (job.Task is { } task)
-            {
-                // None when it could not be started.
-                interrupted |= WorkerSlots.WaitThrough(task);
-            }
-
+            interrupted |= job.WaitThrough();
             _jobs.Dequeue();
             _freeInputs.Push(job.Input);
             _freeOutputs.Push(job.Output);
         }
 
+        _slots?.Clear();
         if (_handing is not null)
         {
             _freeOutputs.Push(_handing.Output);
@@ -774,19 +779,19 @@ public sealed class XzEncoder : IPooledCodec
         }
     }
 
-    /// <summary>A block compressing on the pool: its content, its output, and once done its record.</summary>
-    private sealed class BlockJob(XzCompressor owner, byte[] input, int length, byte[] output, long blockSize, Action? fault)
+    /// <summary>A block left to a worker: its content, its output, and once done its size and its record.</summary>
+    private sealed class BlockJob(WorkerSlots slots, XzCompressor owner, byte[] input, int length, byte[] output, long blockSize, Action? fault) : BlockWork(slots)
     {
         public byte[] Input { get; } = input;
 
         public byte[] Output { get; } = output;
 
-        public Task<int>? Task { get; set; }
+        public int Size { get; private set; }
 
         public BlockRecord Record { get; private set; }
 
-        /// <summary>The block, as a thread of <c>lzma_stream_encoder_mt</c> writes it, by a compressor of the owner's: its size.</summary>
-        public int Compress()
+        /// <summary>The block, as a thread of <c>lzma_stream_encoder_mt</c> writes it, by a compressor of the owner's.</summary>
+        protected override void Run()
         {
             XzCompressor worker = owner.RentWorker();
             try
@@ -800,7 +805,7 @@ public sealed class XzEncoder : IPooledCodec
                 }
 
                 Record = new BlockRecord(unpadded, (ulong)length);
-                return size;
+                Size = size;
             }
             finally
             {

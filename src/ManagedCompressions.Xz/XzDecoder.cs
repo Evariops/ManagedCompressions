@@ -4,7 +4,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
 using System.Threading;
-using System.Threading.Tasks;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
 
@@ -35,7 +34,9 @@ namespace ManagedCompressions.Xz;
 /// next ones arrive, its content then given out in its order; a block without sizes is decoded here,
 /// once the blocks before it are out. A call may return <see cref="OperationStatus.NeedMoreData"/>
 /// while blocks are still decoding: their content comes out in the next calls, and the end of a stream
-/// waits for them. The verdict on invalid data is the one a decoder on one thread gives, a block that
+/// waits for them. A block no thread of the pool has begun when the decoder can go no further without it
+/// is decoded by the calling thread: a pool whose threads are all taken delays a call, and never holds
+/// it. The verdict on invalid data is the one a decoder on one thread gives, a block that
 /// fails being decoded again here; the content before it is all given out, but at an end of input that
 /// cuts the stream short.
 /// </para>
@@ -46,7 +47,7 @@ namespace ManagedCompressions.Xz;
 /// </para>
 /// <para>
 /// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing (on
-/// several threads, but for the tasks of its blocks; their buffers come from <see cref="ArrayPool{T}.Shared"/>).
+/// several threads, but for its blocks' own objects; their buffers come from <see cref="ArrayPool{T}.Shared"/>).
 /// </para>
 /// </remarks>
 public sealed unsafe class XzDecoder : IPooledCodec
@@ -247,7 +248,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// </summary>
     internal bool InlineJobs { get; set; }
 
-    /// <summary>For the tests: what each block's decoding on a worker runs first.</summary>
+    /// <summary>For the tests: what each block's decoding runs first, on whichever thread does it.</summary>
     internal Action? BlockFault { get; set; }
 
     /// <summary>
@@ -601,9 +602,16 @@ public sealed unsafe class XzDecoder : IPooledCodec
                     // In the queue before it starts, for AbandonJobs to find it there whatever throws.
                     _jobs.Enqueue(job);
                     _gathering = null;
-                    job.Task = InlineJobs
-                        ? Task.FromResult(job.Decode())
-                        : _slots!.RunAsync(static state => ((BlockJob)state!).Decode(), job);
+                    if (InlineJobs)
+                    {
+                        _slots!.RunHere(job);
+                        job.ThrowIfFailed();
+                    }
+                    else
+                    {
+                        _slots!.Start(job);
+                    }
+
                     _index.AppendBlock((ulong)job.HeaderSize + job.Header.CompressedSize + (ulong)XzFormat.CheckSizes[job.Check], job.Header.UncompressedSize);
                     _stage = Stage.BlockStart;
                     break;
@@ -884,7 +892,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
             return false;
         }
 
-        _gathering = new BlockJob(this)
+        _gathering = new BlockJob(_slots!, this)
         {
             Header = _block,
             HeaderSize = _need,
@@ -971,7 +979,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
             }
 
             BlockJob head = _jobs.Peek();
-            if (wait == Wait.None && !head.Task!.IsCompleted)
+            if (wait == Wait.None && !head.IsDone)
             {
                 return Served.Out;
             }
@@ -1043,24 +1051,24 @@ public sealed unsafe class XzDecoder : IPooledCodec
     }
 
     /// <summary>
-    /// What a worker made of <paramref name="job"/>, waited for. The job stays in the queue until it is
-    /// done: an interruption of the wait, the calling thread's affair, comes out and leaves it there, for
-    /// <see cref="AbandonJobs"/> to give its buffers back once its worker is through with them.
+    /// What a worker made of <paramref name="job"/>, waited for, or the calling thread when no worker has
+    /// begun it. The job stays in the queue until it is done: an interruption of the wait, the calling
+    /// thread's affair, comes out and leaves it there, for <see cref="AbandonJobs"/> to give its buffers
+    /// back once its worker is through with them.
     /// </summary>
     private static XzError ResultOf(BlockJob job)
     {
-        Task<XzError> task = job.Task!;
-        WorkerSlots.WaitFor(task);
-        if (task.Exception is { } thrown)
+        job.Finish();
+        if (job.Failure is { } thrown)
         {
             // Not a verdict, which a worker returns: out of memory on its thread, or a bug. Decoded
             // again here, alone, the block gives its content and its verdict all the same; a bug
             // does not hide from the tests, which run checked builds too.
-            WorkerThrew(thrown.InnerException!);
+            WorkerThrew(thrown);
             return XzError.CorruptData;
         }
 
-        return task.Result;
+        return job.Verdict;
     }
 
     /// <summary>A worker's exception: out of memory, the one a worker may meet; any other, a bug of the library.</summary>
@@ -1131,24 +1139,27 @@ public sealed unsafe class XzDecoder : IPooledCodec
     private bool BetweenBlocks => _stage == Stage.BlockStart;
 
     /// <summary>
-    /// The blocks in flight waited for and forgotten, their failures with them, their buffers given back.
-    /// An interruption waits for the end: the thread is interrupted again then.
+    /// The blocks in flight forgotten, their failures with them, their buffers given back: those no worker
+    /// has begun dropped, the others waited for. An interruption waits for the end: the thread is
+    /// interrupted again then.
     /// </summary>
     private void AbandonJobs()
     {
         bool interrupted = false;
+        foreach (BlockJob job in _jobs)
+        {
+            job.Drop();
+        }
+
         while (_jobs.Count > 0)
         {
             BlockJob job = _jobs.Peek();
-            if (job.Task is { } task)
-            {
-                // None when it could not be started.
-                interrupted |= WorkerSlots.WaitThrough(task);
-            }
-
+            interrupted |= job.WaitThrough();
             _jobs.Dequeue();
             ReturnJob(job);
         }
+
+        _slots?.Clear();
 
         if (_handing is not null)
         {
@@ -1215,7 +1226,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
     }
 
     /// <summary>A block left to a worker: its bytes from its header to its check, then its content and its verdict.</summary>
-    private sealed class BlockJob(XzDecoder owner)
+    private sealed class BlockJob(WorkerSlots slots, XzDecoder owner) : BlockWork(slots)
     {
         public BlockHeader Header;
         public int HeaderSize;
@@ -1231,15 +1242,15 @@ public sealed unsafe class XzDecoder : IPooledCodec
         public long Memory;
         public byte[] Bytes = [];
         public byte[] Content = [];
-        public Task<XzError>? Task;
+        public XzError Verdict;
 
-        public XzError Decode()
+        protected override void Run()
         {
             XzDecompressor worker = owner.RentWorker();
             try
             {
                 owner.BlockFault?.Invoke();
-                return worker.DecodeLoneBlock(Bytes.AsSpan(0, Length), Content.AsSpan(0, ContentLength), Check);
+                Verdict = worker.DecodeLoneBlock(Bytes.AsSpan(0, Length), Content.AsSpan(0, ContentLength), Check);
             }
             finally
             {
