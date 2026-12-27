@@ -19,6 +19,11 @@ namespace ManagedCompressions.Xz;
 /// (<see cref="XzEncoder"/>) unless a reader wants <c>.lzma</c>.
 /// </para>
 /// <para>
+/// A call that throws, out of memory, leaves the file cut short: the next calls throw
+/// <see cref="InvalidOperationException"/> until <see cref="Reset"/>, rather than write some of the
+/// content twice.
+/// </para>
+/// <para>
 /// An encoder keeps its window, hash tables and buffers from one file to the next: once warm, it
 /// allocates nothing. It is not thread-safe.
 /// </para>
@@ -30,6 +35,9 @@ public sealed class LzmaEncoder : IPooledCodec
     private readonly byte[] _header = new byte[LzmaAlone.HeaderSize];
     private int _headerPos;
     private bool _started;
+
+    /// <summary>A call threw: what it had taken and written, its caller does not know.</summary>
+    private bool _failed;
 
     /// <summary>Creates an encoder at <paramref name="preset"/>, 0 to 9.</summary>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="preset"/> is not 0 to 9.</exception>
@@ -62,11 +70,12 @@ public sealed class LzmaEncoder : IPooledCodec
 
     void IPooledCodec.Trim(long limit) => _lzma.Trim(limit);
 
-    /// <summary>Forgets the file in progress: the next call begins a new one.</summary>
+    /// <summary>Forgets the file in progress: the next call begins a new one. The one way on for an encoder a call threw from.</summary>
     public void Reset()
     {
         _headerPos = 0;
         _started = false;
+        _failed = false;
     }
 
     /// <summary>
@@ -85,32 +94,27 @@ public sealed class LzmaEncoder : IPooledCodec
     /// <see cref="OperationStatus.DestinationTooSmall"/> when the destination filled first: call again
     /// with the rest of the source.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, which left the file cut short: <see cref="Reset"/> begins another.
+    /// </exception>
     public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock)
     {
-        int inPos = 0;
-        int outPos = 0;
-        bool done = false;
-        if (_headerPos < LzmaAlone.HeaderSize)
+        if (_failed)
         {
-            int count = Math.Min(LzmaAlone.HeaderSize - _headerPos, destination.Length);
-            _header.AsSpan(_headerPos, count).CopyTo(destination);
-            _headerPos += count;
-            outPos += count;
+            throw new InvalidOperationException("A call threw while compressing: the file is cut short, and goes no further until a reset.");
         }
 
-        if (_headerPos == LzmaAlone.HeaderSize)
+        int inPos = 0;
+        int outPos = 0;
+        bool done;
+        try
         {
-            if (!_started)
-            {
-                if (!_lzma.Start(_options, uint.MaxValue, endMarker: true))
-                {
-                    throw new ArgumentException("The LZMA options are invalid.");
-                }
-
-                _started = true;
-            }
-
-            done = _lzma.Code(source, ref inPos, destination, ref outPos, isFinalBlock ? LzWindow.ActionFinish : LzWindow.ActionRun);
+            done = Run(source, ref inPos, destination, ref outPos, isFinalBlock ? LzWindow.ActionFinish : LzWindow.ActionRun);
+        }
+        catch
+        {
+            _failed = true;
+            throw;
         }
 
         bytesConsumed = inPos;
@@ -127,6 +131,35 @@ public sealed class LzmaEncoder : IPooledCodec
 
         Reset();
         return OperationStatus.Done;
+    }
+
+    /// <summary>The header, then the data: true once the file is written to its end.</summary>
+    private bool Run(ReadOnlySpan<byte> source, ref int inPos, Span<byte> destination, ref int outPos, int action)
+    {
+        if (_headerPos < LzmaAlone.HeaderSize)
+        {
+            int count = Math.Min(LzmaAlone.HeaderSize - _headerPos, destination.Length);
+            _header.AsSpan(_headerPos, count).CopyTo(destination);
+            _headerPos += count;
+            outPos += count;
+        }
+
+        if (_headerPos < LzmaAlone.HeaderSize)
+        {
+            return false;
+        }
+
+        if (!_started)
+        {
+            if (!_lzma.Start(_options, uint.MaxValue, endMarker: true))
+            {
+                throw new ArgumentException("The LZMA options are invalid.");
+            }
+
+            _started = true;
+        }
+
+        return _lzma.Code(source, ref inPos, destination, ref outPos, action);
     }
 
     /// <summary>

@@ -171,8 +171,9 @@ internal sealed unsafe partial class LzmaSymbolEncoder
         uint niceLen = Math.Max((uint)options.MatchFinder & 0x0F, options.NiceLen);
         _matchLenPrices.TableSize = niceLen + 1 - MatchLenMin;
         _repLenPrices.TableSize = niceLen + 1 - MatchLenMin;
-        if (_opts.Length == 0)
+        if (_optPrices.Length == 0)
         {
+            // Both, unless the second is there: memory may lack for it alone.
             _opts = GC.AllocateArray<LzmaOptimal>(Opts, pinned: true);
             _optPrices = GC.AllocateUninitializedArray<uint>(Opts + LengthsAtOnce, pinned: true);
         }

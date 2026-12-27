@@ -242,9 +242,12 @@ public sealed class XzEncoder : IPooledCodec
     {
         AbandonJobs();
 
+        // Until all of it is done: a reset short of memory leaves an encoder to reset again, not one that
+        // begins a stream without its header.
+        _stage = Stage.Failed;
+
         // As at a stream's end: the large compressors of an abandoned or failed stream let go too.
         _blockCompressor?.TrimIdleWorkers();
-        _stage = Stage.StreamHeader;
         _action = ActionRun;
         _records.Clear();
         if (_records.Capacity > KeptRecords)
@@ -263,6 +266,7 @@ public sealed class XzEncoder : IPooledCodec
         XzWriter.WriteStreamHeader(_pending, _check);
         _pendingPos = 0;
         _pendingLength = XzFormat.StreamHeaderSize;
+        _stage = Stage.StreamHeader;
     }
 
     /// <summary>
