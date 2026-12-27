@@ -20,6 +20,8 @@
   <ItemGroup>
     <!-- What the tests of every library check of their streams alike (tests/Shared). -->
     <Compile Include="../Shared/*.cs" Link="Shared/%(Filename)%(Extension)" />
+    <!-- The library's public API, which PublicApiTests holds it to. -->
+    <EmbeddedResource Include="PublicApi.txt" LogicalName="PublicApi.txt" />
   </ItemGroup>
 
   <ItemGroup>

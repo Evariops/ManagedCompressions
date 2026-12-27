@@ -1,0 +1,87 @@
+sealed class BrotliCompressionStream : IAsyncDisposable, IDisposable, Stream
+    .ctor(Stream stream, CompressionLevel level, Boolean leaveOpen = false)
+    .ctor(Stream stream, CompressionMode mode, Boolean leaveOpen = false)
+    .ctor(Stream stream, Int32 quality, Int32 windowLog = 22, BrotliMode mode = 0, Boolean leaveOpen = false)
+    Stream BaseStream { get; }
+    override Boolean CanRead { get; }
+    override Boolean CanSeek { get; }
+    override Boolean CanWrite { get; }
+    override Int32 Read(Byte[] buffer, Int32 offset, Int32 count)
+    override Int32 Read(Span<Byte> buffer)
+    override Int32 ReadByte()
+    override Int64 Length { get; }
+    override Int64 Position { get; set; }
+    override Int64 Seek(Int64 offset, SeekOrigin origin)
+    override Task FlushAsync(CancellationToken cancellationToken)
+    override Task WriteAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override Task<Int32> ReadAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override ValueTask DisposeAsync()
+    override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = null)
+    override ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = null)
+    override Void Flush()
+    override Void SetLength(Int64 value)
+    override Void Write(Byte[] buffer, Int32 offset, Int32 count)
+    override Void Write(ReadOnlySpan<Byte> buffer)
+    override Void WriteByte(Byte value)
+    protected override Void Dispose(Boolean disposing)
+sealed class BrotliCompressor
+    .ctor()
+    .ctor(Int32 quality, Int32 windowLog = 22, BrotliMode mode = 0)
+    Boolean TryCompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    BrotliMode Mode { get; }
+    Int32 Quality { get; }
+    Int32 WindowLog { get; }
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    const Int32 DefaultQuality = 4
+    const Int32 DefaultWindowLog = 22
+    const Int32 MaxQuality = 11
+    const Int32 MaxWindowLog = 24
+    const Int32 MinQuality = 0
+    const Int32 MinWindowLog = 10
+    static Int32 GetMaxCompressedLength(Int32 sourceLength)
+sealed class BrotliDecompressor
+    .ctor()
+    Boolean TryDecompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    BrotliError LastError { get; }
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+enum BrotliError : Int32
+    BlockLength = 11
+    BlockSwitch = 17
+    CodeLengthSpace = 8
+    ContextMapRepeat = 10
+    DestinationTooSmall = 2
+    Dictionary = 13
+    Distance = 16
+    ExuberantMetaNibble = 5
+    ExuberantNibble = 3
+    HuffmanSpace = 9
+    None = 0
+    Padding = 15
+    Reserved = 4
+    SimpleHuffmanAlphabet = 6
+    SimpleHuffmanSame = 7
+    Transform = 12
+    Truncated = 1
+    WindowBits = 14
+enum BrotliMode : Int32
+    Font = 2
+    Generic = 0
+    Text = 1
+sealed class BrotliStreamDecoder : IDisposable
+    .ctor()
+    Boolean IsFinished { get; }
+    BrotliError LastError { get; }
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Dispose()
+    Void Reset()
+sealed class BrotliStreamEncoder
+    .ctor()
+    .ctor(Int32 quality, Int32 windowLog = 22, BrotliMode mode = 0)
+    Boolean IsFinished { get; }
+    BrotliMode Mode { get; }
+    Int32 Quality { get; }
+    Int32 WindowLog { get; }
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten, Boolean isFinalBlock)
+    OperationStatus Flush(Span<Byte> destination, out Int32 bytesWritten)
+    Void Reset()

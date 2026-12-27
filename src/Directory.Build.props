@@ -13,9 +13,12 @@
   <!-- Packing compares the public API with the last release's, and .NET 10's with .NET 11's: what would
        break an application compiled against it fails the pack, unless a CompatibilitySuppressions.xml
        next to the project says that it is meant (dotnet pack -p:GenerateCompatibilitySuppressionFile=true
-       writes it). After a release, its version comes here. -->
+       writes it). After a release, its version comes here. A parameter renamed counts as a break: it is
+       one for a call that names it. What this lets through, a default value or a constant that changes,
+       shows in the PublicApi.txt of each library's tests. -->
   <PropertyGroup>
     <EnablePackageValidation>true</EnablePackageValidation>
+    <ApiCompatEnableRuleCannotChangeParameterName>true</ApiCompatEnableRuleCannotChangeParameterName>
     <PackageValidationBaselineVersion>0.5.0</PackageValidationBaselineVersion>
   </PropertyGroup>
 

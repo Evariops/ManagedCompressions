@@ -1,0 +1,121 @@
+static class Lz4Block
+    static Boolean TryDecompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    static Int32 Compress(ReadOnlySpan<Byte> source, Span<Byte> destination)
+    static Int32 MaxCompressedLength(Int32 length)
+    static Void Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination)
+enum Lz4BlockSize : Int32
+    Max1MB = 6
+    Max256KB = 5
+    Max4MB = 7
+    Max64KB = 4
+    None = 0
+sealed class Lz4Compressor
+    .ctor(Int32 level = 1)
+    Boolean TryCompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    Int32 Compress(ReadOnlySpan<Byte> source, Span<Byte> destination)
+    Int32 Level { get; }
+    const Int32 DefaultLevel = 1
+    const Int32 MaxLevel = 12
+    const Int32 MinLevel = -65536
+    static Int32 GetMaxCompressedLength(Int32 length)
+enum Lz4Error : Int32
+    BlockChecksumInvalid = 6
+    ContentChecksumInvalid = 9
+    DecompressionFailed = 7
+    FrameSizeWrong = 8
+    FrameTypeUnknown = 1
+    HeaderChecksumInvalid = 5
+    HeaderVersionWrong = 2
+    MaxBlockSizeInvalid = 4
+    None = 0
+    ReservedFlagSet = 3
+static class Lz4Frame
+    static Boolean TryGetFrameInfo(ReadOnlySpan<Byte> source, out Lz4FrameInfo info)
+    static Int64 GetMaxCompressedLength(Int64 length, Lz4FrameCompressionOptions options = null)
+sealed class Lz4FrameCompressionOptions
+    .ctor()
+    Boolean AutoFlush { get; set; }
+    Boolean BlockChecksum { get; set; }
+    Boolean ContentChecksum { get; set; }
+    Boolean FavorDecompressionSpeed { get; set; }
+    Boolean IndependentBlocks { get; set; }
+    Boolean WriteContentSize { get; set; }
+    Int32 Level { get; set; }
+    Int32 MaxDegreeOfParallelism { get; set; }
+    Lz4BlockSize BlockSize { get; set; }
+    ReadOnlyMemory<Byte> Dictionary { get; set; }
+    UInt32 DictionaryId { get; set; }
+sealed class Lz4FrameCompressor
+    .ctor(Int32 level = 0)
+    .ctor(Lz4FrameCompressionOptions options)
+    Boolean TryCompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    Int32 Compress(ReadOnlySpan<Byte> source, Span<Byte> destination)
+    Int64 GetMaxCompressedLength(Int64 length)
+sealed class Lz4FrameDecoder
+    .ctor()
+    .ctor(Lz4FrameDecompressionOptions options)
+    Lz4Error LastError { get; }
+    Lz4FrameInfo? CurrentFrame { get; }
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+sealed class Lz4FrameDecompressionOptions
+    .ctor()
+    Boolean LegacyFrames { get; set; }
+    Boolean VerifyBlockChecksums { get; set; }
+    Boolean VerifyContentChecksum { get; set; }
+    Int32 MaxDegreeOfParallelism { get; set; }
+    ReadOnlyMemory<Byte> Dictionary { get; set; }
+sealed class Lz4FrameEncoder
+    .ctor(Int32 level = 0)
+    .ctor(Lz4FrameCompressionOptions options)
+    Int64 GetMaxCompressedLength(Int64 inputLength)
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten, Boolean isFinalBlock)
+    OperationStatus Flush(Span<Byte> destination, out Int32 bytesWritten)
+    Void Reset()
+    Void SetSourceLength(Int64 length)
+struct Lz4FrameInfo
+    Boolean BlockChecksum { get; }
+    Boolean ContentChecksum { get; }
+    Boolean IndependentBlocks { get; }
+    Int32 HeaderLength { get; }
+    Lz4BlockSize BlockSize { get; }
+    Lz4FrameKind Kind { get; }
+    UInt32? DictionaryId { get; }
+    UInt64? ContentSize { get; }
+enum Lz4FrameKind : Int32
+    Frame = 0
+    Legacy = 2
+    Skippable = 1
+sealed class Lz4Stream : IAsyncDisposable, IDisposable, Stream
+    .ctor(Stream stream, CompressionLevel level, Boolean leaveOpen = false)
+    .ctor(Stream stream, CompressionMode mode)
+    .ctor(Stream stream, CompressionMode mode, Boolean leaveOpen)
+    .ctor(Stream stream, Lz4FrameCompressionOptions options, Boolean leaveOpen = false)
+    .ctor(Stream stream, Lz4FrameDecoder decoder, Boolean leaveOpen = false)
+    .ctor(Stream stream, Lz4FrameDecompressionOptions options, Boolean leaveOpen = false)
+    .ctor(Stream stream, Lz4FrameEncoder encoder, Boolean leaveOpen = false)
+    Stream BaseStream { get; }
+    Void SetSourceLength(Int64 length)
+    override Boolean CanRead { get; }
+    override Boolean CanSeek { get; }
+    override Boolean CanWrite { get; }
+    override Int32 Read(Byte[] buffer, Int32 offset, Int32 count)
+    override Int32 Read(Span<Byte> buffer)
+    override Int32 ReadByte()
+    override Int64 Length { get; }
+    override Int64 Position { get; set; }
+    override Int64 Seek(Int64 offset, SeekOrigin origin)
+    override Task CopyToAsync(Stream destination, Int32 bufferSize, CancellationToken cancellationToken)
+    override Task FlushAsync(CancellationToken cancellationToken)
+    override Task WriteAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override Task<Int32> ReadAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override ValueTask DisposeAsync()
+    override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = null)
+    override ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = null)
+    override Void CopyTo(Stream destination, Int32 bufferSize)
+    override Void Flush()
+    override Void SetLength(Int64 value)
+    override Void Write(Byte[] buffer, Int32 offset, Int32 count)
+    override Void Write(ReadOnlySpan<Byte> buffer)
+    override Void WriteByte(Byte value)
+    protected override Void Dispose(Boolean disposing)

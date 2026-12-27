@@ -1,0 +1,112 @@
+sealed class ZlibCompressionOptions
+    .ctor()
+    Int32 Level { get; set; }
+    Int32 MemoryLevel { get; set; }
+    Int32 WindowLog { get; set; }
+    ZlibStrategy Strategy { get; set; }
+sealed class ZlibCompressionStream : IAsyncDisposable, IDisposable, Stream
+    .ctor(Stream stream, CompressionLevel level, ZlibFormat format = 1, Boolean leaveOpen = false)
+    .ctor(Stream stream, CompressionMode mode, ZlibFormat format = 1, Boolean leaveOpen = false)
+    .ctor(Stream stream, ZlibCompressionOptions options, ZlibFormat format = 1, Boolean leaveOpen = false)
+    Stream BaseStream { get; }
+    ZlibFormat Format { get; }
+    override Boolean CanRead { get; }
+    override Boolean CanSeek { get; }
+    override Boolean CanWrite { get; }
+    override Int32 Read(Byte[] buffer, Int32 offset, Int32 count)
+    override Int32 Read(Span<Byte> buffer)
+    override Int32 ReadByte()
+    override Int64 Length { get; }
+    override Int64 Position { get; set; }
+    override Int64 Seek(Int64 offset, SeekOrigin origin)
+    override Task CopyToAsync(Stream destination, Int32 bufferSize, CancellationToken cancellationToken)
+    override Task FlushAsync(CancellationToken cancellationToken)
+    override Task WriteAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override Task<Int32> ReadAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override ValueTask DisposeAsync()
+    override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = null)
+    override ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = null)
+    override Void CopyTo(Stream destination, Int32 bufferSize)
+    override Void Flush()
+    override Void SetLength(Int64 value)
+    override Void Write(Byte[] buffer, Int32 offset, Int32 count)
+    override Void Write(ReadOnlySpan<Byte> buffer)
+    override Void WriteByte(Byte value)
+    protected override Void Dispose(Boolean disposing)
+sealed class ZlibCompressor
+    .ctor(Int32 level = 6, ZlibFormat format = 1, Int32 windowLog = 15, ZlibStrategy strategy = 0)
+    .ctor(ZlibCompressionOptions options, ZlibFormat format = 1)
+    Boolean TryCompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    Int32 Level { get; }
+    Int32 MemoryLevel { get; }
+    Int32 WindowLog { get; }
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    ValueTask<Int32> CompressAsync(ReadOnlyMemory<Byte> source, Memory<Byte> destination, Int32 maxDegreeOfParallelism = -1, CancellationToken cancellationToken = null)
+    ZlibFormat Format { get; }
+    ZlibStrategy Strategy { get; }
+    const Int32 DefaultLevel = 6
+    const Int32 DefaultWindowLog = 15
+    const Int32 MaxLevel = 9
+    const Int32 MaxWindowLog = 15
+    const Int32 MinLevel = 0
+    const Int32 MinWindowLog = 8
+    static Int32 GetMaxCompressedLength(Int32 sourceLength, ZlibFormat format = 1)
+sealed class ZlibDecompressor
+    .ctor(ZlibFormat format = 1)
+    Boolean TryDecompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+    ZlibError LastError { get; }
+    ZlibFormat Format { get; }
+enum ZlibError : Int32
+    DestinationTooSmall = 2
+    HeaderCrcMismatch = 7
+    IncorrectDataCheck = 20
+    IncorrectHeaderCheck = 3
+    IncorrectLengthCheck = 21
+    InvalidBitLengthRepeat = 13
+    InvalidBlockType = 9
+    InvalidCodeLengthsSet = 12
+    InvalidDistanceCode = 18
+    InvalidDistanceTooFarBack = 19
+    InvalidDistancesSet = 16
+    InvalidLiteralLengthCode = 17
+    InvalidLiteralLengthsSet = 15
+    InvalidStoredBlockLengths = 10
+    InvalidWindowSize = 5
+    MissingEndOfBlock = 14
+    NeedDictionary = 8
+    None = 0
+    TooManyLengthOrDistanceSymbols = 11
+    Truncated = 1
+    UnknownCompressionMethod = 4
+    UnknownHeaderFlags = 6
+enum ZlibFormat : Int32
+    Deflate = 0
+    Gzip = 2
+    Zlib = 1
+enum ZlibStrategy : Int32
+    Default = 0
+    Filtered = 1
+    Fixed = 4
+    HuffmanOnly = 2
+    RunLengthEncoding = 3
+sealed class ZlibStreamDecoder
+    .ctor(ZlibFormat format = 1)
+    Boolean IsFinished { get; }
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+    ZlibError LastError { get; }
+    ZlibFormat Format { get; }
+sealed class ZlibStreamEncoder
+    .ctor(Int32 level = 6, ZlibFormat format = 1, Int32 windowLog = 15, ZlibStrategy strategy = 0)
+    .ctor(ZlibCompressionOptions options, ZlibFormat format = 1)
+    Boolean IsFinished { get; }
+    Int32 Level { get; }
+    Int32 MemoryLevel { get; }
+    Int32 WindowLog { get; }
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten, Boolean isFinalBlock)
+    OperationStatus Flush(Span<Byte> destination, out Int32 bytesWritten)
+    Void Reset()
+    ZlibFormat Format { get; }
+    ZlibStrategy Strategy { get; }

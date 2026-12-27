@@ -1,0 +1,138 @@
+sealed class ZstdCompressionOptions
+    .ctor()
+    Boolean AppendChecksum { get; set; }
+    Boolean WriteContentSize { get; set; }
+    Boolean WriteDictionaryId { get; set; }
+    Boolean? LongDistanceMatching { get; set; }
+    Int32 Level { get; set; }
+    Int32 WindowLog { get; set; }
+    ReadOnlyMemory<Byte> Dictionary { get; set; }
+    ZstdDictionary PreparedDictionary { get; set; }
+    ZstdExperimentalOptions Experimental { get; set; }
+    const Int32 MaxWindowLog = 31
+    const Int32 MinWindowLog = 10
+sealed class ZstdCompressor
+    .ctor()
+    .ctor(Int32 level)
+    .ctor(Int32 level, ReadOnlySpan<Byte> dictionary)
+    .ctor(Int32 level, ZstdExperimentalOptions experimental)
+    .ctor(ZstdCompressionOptions options)
+    .ctor(ZstdDictionary dictionary)
+    Boolean AppendChecksum { get; set; }
+    Int32 Level { get; }
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    ValueTask<Int32> CompressAsync(ReadOnlyMemory<Byte> source, Memory<Byte> destination, Int32 maxDegreeOfParallelism = -1, CancellationToken cancellationToken = null)
+    ZstdExperimentalOptions Experimental { get; }
+    ZstdJobFrames JobFrames { get; set; }
+    const Int32 DefaultLevel = 3
+    const Int32 MaxLevel = 22
+    const Int32 MinLevel = -131072
+    static Int32 GetMaxCompressedLength(Int32 sourceLength)
+sealed class ZstdDecoder
+    .ctor()
+    .ctor(ReadOnlySpan<Byte> dictionary)
+    .ctor(ZstdDecompressionOptions options)
+    .ctor(ZstdDictionary dictionary)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+    ZstdError LastError { get; }
+sealed class ZstdDecompressionOptions
+    .ctor()
+    Int32 MaxWindowLog { get; set; }
+    ReadOnlyMemory<Byte> Dictionary { get; set; }
+    ZstdDictionary PreparedDictionary { get; set; }
+    const Int32 DefaultMaxWindowLog = 27
+    const Int32 MinWindowLog = 10
+    const Int32 WindowLogLimit = 30
+sealed class ZstdDecompressor
+    .ctor()
+    .ctor(ReadOnlySpan<Byte> dictionary)
+    .ctor(ZstdDictionary dictionary)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, ReadOnlySpan<Byte> dictionary, out Int32 bytesConsumed, out Int32 bytesWritten)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    OperationStatus DecompressPrefix(ReadOnlySpan<Byte> source, Span<Byte> destination, ReadOnlySpan<Byte> dictionary, out Int32 bytesWritten)
+    ValueTask<Int32> DecompressAsync(ReadOnlyMemory<Byte> source, Memory<Byte> destination, Int32 maxDegreeOfParallelism = -1, CancellationToken cancellationToken = null)
+    Void Reset()
+    ZstdError LastError { get; }
+    static Boolean TryGetFrameContentSize(ReadOnlySpan<Byte> source, out UInt64 size)
+sealed class ZstdDictionary
+    Int32 Level { get; }
+    ReadOnlyMemory<Byte> Data { get; }
+    UInt32 Id { get; }
+    static ZstdDictionary Create(ReadOnlySpan<Byte> dictionary)
+    static ZstdDictionary Create(ReadOnlySpan<Byte> dictionary, Int32 level)
+sealed class ZstdEncoder
+    .ctor()
+    .ctor(Int32 level)
+    .ctor(Int32 level, Int32 windowLog)
+    .ctor(ZstdCompressionOptions options)
+    .ctor(ZstdDictionary dictionary)
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten, Boolean isFinalBlock)
+    OperationStatus Flush(Span<Byte> destination, out Int32 bytesWritten)
+    Void Reset()
+    Void SetSourceLength(Int64 length)
+    static Int64 GetMaxCompressedLength(Int64 inputLength)
+enum ZstdError : Int32
+    BlockTooLarge = 9
+    ChecksumMismatch = 11
+    ContentSizeMismatch = 10
+    DestinationTooSmall = 2
+    DictionaryCorrupted = 23
+    DictionaryMismatch = 7
+    FseTable = 18
+    HuffmanStream = 16
+    HuffmanTable = 15
+    LiteralsHeader = 12
+    LiteralsOverrun = 21
+    LiteralsSizeTooLarge = 13
+    None = 0
+    OffsetTooLarge = 22
+    RepeatWithoutTable = 19
+    ReservedBitSet = 4
+    ReservedBlockType = 8
+    SequenceBitstream = 20
+    SequencesHeader = 17
+    SkippableFrameTooLarge = 6
+    TreelessWithoutTable = 14
+    Truncated = 1
+    UnknownMagic = 3
+    WindowTooLarge = 5
+[Flags] enum ZstdExperimentalOptions : Int32
+    EntropyAwareMatches = 1
+    None = 0
+enum ZstdJobFrames : Int32
+    Independent = 1
+    Single = 0
+sealed class ZstdStream : IAsyncDisposable, IDisposable, Stream
+    .ctor(Stream stream, CompressionLevel level, Boolean leaveOpen = false)
+    .ctor(Stream stream, CompressionMode mode)
+    .ctor(Stream stream, CompressionMode mode, Boolean leaveOpen)
+    .ctor(Stream stream, ZstdCompressionOptions options, Boolean leaveOpen = false)
+    .ctor(Stream stream, ZstdDecoder decoder, Boolean leaveOpen = false)
+    .ctor(Stream stream, ZstdDecompressionOptions options, Boolean leaveOpen = false)
+    .ctor(Stream stream, ZstdEncoder encoder, Boolean leaveOpen = false)
+    Stream BaseStream { get; }
+    Void SetSourceLength(Int64 length)
+    override Boolean CanRead { get; }
+    override Boolean CanSeek { get; }
+    override Boolean CanWrite { get; }
+    override Int32 Read(Byte[] buffer, Int32 offset, Int32 count)
+    override Int32 Read(Span<Byte> buffer)
+    override Int32 ReadByte()
+    override Int64 Length { get; }
+    override Int64 Position { get; set; }
+    override Int64 Seek(Int64 offset, SeekOrigin origin)
+    override Task CopyToAsync(Stream destination, Int32 bufferSize, CancellationToken cancellationToken)
+    override Task FlushAsync(CancellationToken cancellationToken)
+    override Task WriteAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override Task<Int32> ReadAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override ValueTask DisposeAsync()
+    override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = null)
+    override ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = null)
+    override Void CopyTo(Stream destination, Int32 bufferSize)
+    override Void Flush()
+    override Void SetLength(Int64 value)
+    override Void Write(Byte[] buffer, Int32 offset, Int32 count)
+    override Void Write(ReadOnlySpan<Byte> buffer)
+    override Void WriteByte(Byte value)
+    protected override Void Dispose(Boolean disposing)

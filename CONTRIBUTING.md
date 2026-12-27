@@ -59,6 +59,9 @@ Packing compares the public API with that of the last release, `PackageValidatio
 [src/Directory.Build.props](src/Directory.Build.props), and fails on a breaking change that no
 suppression file states. Move that version after each release.
 
+Each library's tests hold its public API to a file, `PublicApi.txt`: a change you mean is written there by
+running `PublicApiTests` with `MANAGEDCOMPRESSIONS_WRITE_API=1`, and shows in the pull request.
+
 ## Repository layout
 
 | Path | Contents |
