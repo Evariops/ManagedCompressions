@@ -104,6 +104,94 @@ public sealed class XzDecompressAsyncTests
     }
 
     /// <summary>
+    /// A worker that cannot be started, once others are: the exception comes once they have ended, and the
+    /// destination is the caller's again.
+    /// </summary>
+    [Fact]
+    public async Task AWorkerThatCannotStartLeavesNoneWriting()
+    {
+        byte[] data = Shapes.Make(new Random(73), 12 << 20, 2);
+        byte[] file = new byte[data.Length];
+        var compressor = new XzCompressor(new XzCompressionOptions { Preset = 0, BlockSize = 128 << 10 });
+        file = file.AsSpan(0, await compressor.CompressAsync(data, file, cancellationToken: TestContext.Current.CancellationToken)).ToArray();
+        int workers = 0;
+        var decompressor = new XzDecompressor
+        {
+            WorkerFault = () =>
+            {
+                if (++workers == 3)
+                {
+                    // Late enough for the two others to be at work.
+                    Thread.Sleep(5);
+                    throw new OutOfMemoryException("A fault, for the test.");
+                }
+            },
+        };
+        byte[] back = new byte[data.Length];
+        await Assert.ThrowsAsync<OutOfMemoryException>(async () => await decompressor.DecompressAsync(file, back, 4, TestContext.Current.CancellationToken));
+        byte[] left = (byte[])back.Clone();
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Assert.True(left.AsSpan().SequenceEqual(back), "a worker still wrote after the call");
+
+        // The decompressor goes on.
+        decompressor.WorkerFault = null;
+        Assert.Equal(data.Length, await decompressor.DecompressAsync(file, back, 4, TestContext.Current.CancellationToken));
+        Assert.True(data.AsSpan().SequenceEqual(back));
+    }
+
+    /// <summary>
+    /// The token stops the blocks not started yet, on the calling thread too: one after the other there, or
+    /// again there once a worker's has failed.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task ACancelledCallStopsBetweenTwoBlocks(int degree)
+    {
+        byte[] data = Shapes.Make(new Random(79), 400_000, 2);
+        byte[] file = new byte[data.Length];
+        var compressor = new XzCompressor(new XzCompressionOptions { Preset = 0, BlockSize = 200_000 });
+        file = file.AsSpan(0, await compressor.CompressAsync(data, file, cancellationToken: TestContext.Current.CancellationToken)).ToArray();
+        file[file.Length * 3 / 4] ^= 0x40;
+
+        // Read once by the pass through the file, once for each of its two blocks, the second damaged, then
+        // from its start again; or, on one thread, from its start alone.
+        using var source = new CancellingMemory(file, degree == 1 ? 1 : 4);
+        ValueTask<int> call = new XzDecompressor().DecompressAsync(source.Memory, new byte[data.Length], degree, source.Token);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await call);
+    }
+
+    /// <summary>A file whose <paramref name="last"/>th reading cancels the token.</summary>
+    private sealed class CancellingMemory(byte[] file, int last) : MemoryManager<byte>
+    {
+        private readonly CancellationTokenSource _source = new();
+        private int _readings;
+
+        public CancellationToken Token => _source.Token;
+
+        /// <summary>The file, without a reading for its length.</summary>
+        public override Memory<byte> Memory => CreateMemory(file.Length);
+
+        public override Span<byte> GetSpan()
+        {
+            if (Interlocked.Increment(ref _readings) == last)
+            {
+                _source.Cancel();
+            }
+
+            return file;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+
+        public override void Unpin()
+        {
+        }
+
+        protected override void Dispose(bool disposing) => _source.Dispose();
+    }
+
+    /// <summary>
     /// Every error comes in the task, as an async method's, whichever path finds it: the pass on the
     /// calling thread (a file cut short, blocks without sizes, one thread), the workers (a block left to
     /// them that fails), a destination too small, a token cancelled before the call. None is thrown by

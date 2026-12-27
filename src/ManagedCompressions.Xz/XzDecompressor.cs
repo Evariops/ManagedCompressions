@@ -4,6 +4,7 @@ using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO.Hashing;
 using System.Security.Cryptography;
+using System.Threading;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
 
@@ -98,7 +99,7 @@ public sealed partial class XzDecompressor
     {
         bytesConsumed = 0;
         bytesWritten = 0;
-        XzError error = DecodeFile(source, destination, out int written, null);
+        XzError error = DecodeFile(source, destination, out int written, null, default);
         LastError = error;
         switch (error)
         {
@@ -231,10 +232,11 @@ public sealed partial class XzDecompressor
     /// <summary>
     /// Decodes every stream of the file, in the order liblzma checks them; the error, if any. With
     /// <paramref name="jobs"/>, the blocks a worker can decode alone are left to them, listed there.
+    /// <paramref name="cancellationToken"/> is looked at before each block.
     /// </summary>
-    private XzError DecodeFile(ReadOnlySpan<byte> source, Span<byte> destination, out int written, List<BlockJob>? jobs)
+    private XzError DecodeFile(ReadOnlySpan<byte> source, Span<byte> destination, out int written, List<BlockJob>? jobs, CancellationToken cancellationToken)
     {
-        XzError error = DecodeStreams(source, destination, out written, jobs);
+        XzError error = DecodeStreams(source, destination, out written, jobs, cancellationToken);
         if (error != XzError.None)
         {
             // A refused file lets go of the index's SHA-256 states, native handles; a file decoded keeps
@@ -249,7 +251,7 @@ public sealed partial class XzDecompressor
     internal bool HoldsNativeState => _index.HoldsNativeState;
 
     /// <summary>The streams of the file, one after the other, and the padding after each: <see cref="DecodeFile"/>'s work.</summary>
-    private XzError DecodeStreams(ReadOnlySpan<byte> source, Span<byte> destination, out int written, List<BlockJob>? jobs)
+    private XzError DecodeStreams(ReadOnlySpan<byte> source, Span<byte> destination, out int written, List<BlockJob>? jobs, CancellationToken cancellationToken)
     {
         written = 0;
         int pos = 0;
@@ -286,6 +288,7 @@ public sealed partial class XzDecompressor
                     break;
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 LastBlockStart = pos;
                 LastBlockCheck = check;
                 error = jobs is not null && TryPlanBlock(source, ref pos, destination.Length, ref outPos, check, jobs)
