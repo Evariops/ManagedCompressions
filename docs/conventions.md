@@ -153,7 +153,8 @@ The encoders, and the compressors of frames and files, whose output can outgrow 
 ## Degree of parallelism
 
 A `MaxDegreeOfParallelism` of 0 or less means `Environment.ProcessorCount`, and 1 means the calling
-thread alone. .NET's `ParallelOptions` differs: it takes -1 for no limit and refuses 0.
+thread alone. .NET's `ParallelOptions` differs: it takes -1 for no limit and refuses 0. The XZ library
+takes a degree over 16,384, the most threads liblzma accepts, for 16,384.
 
 ## Names
 

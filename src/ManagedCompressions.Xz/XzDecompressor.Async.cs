@@ -33,7 +33,7 @@ public sealed partial class XzDecompressor
     /// <param name="destination">Where the content is written, the streams' one after the other.</param>
     /// <param name="maxDegreeOfParallelism">
     /// The most threads the call uses at once; 0 or less for <see cref="Environment.ProcessorCount"/>, 1
-    /// for the calling thread alone.
+    /// for the calling thread alone. Over 16,384, it counts as 16,384.
     /// </param>
     /// <param name="cancellationToken">
     /// Stops the blocks not started yet, on the calling thread too; those being decoded run to their end,
@@ -97,7 +97,7 @@ public sealed partial class XzDecompressor
     /// </summary>
     private ValueTask<int> Start(ReadOnlyMemory<byte> source, Memory<byte> destination, int maxDegreeOfParallelism, CancellationToken cancellationToken)
     {
-        int degree = maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount;
+        int degree = WorkerSlots.DegreeOf(maxDegreeOfParallelism);
         if (degree < 2)
         {
             return new ValueTask<int>(DecompressInOrder(source.Span, destination.Span, cancellationToken));

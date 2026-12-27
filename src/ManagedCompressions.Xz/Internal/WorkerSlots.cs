@@ -12,6 +12,19 @@ namespace ManagedCompressions.Xz.Internal;
 internal sealed class WorkerSlots(int degree)
 {
     /// <summary>
+    /// The most blocks worked on at once, whatever a caller asks for: liblzma's <c>LZMA_THREADS_MAX</c>,
+    /// past which it refuses. Twice as many, the blocks in flight, are far from what an <see cref="int"/> holds.
+    /// </summary>
+    public const int MaxDegree = 16384;
+
+    /// <summary>
+    /// The degree a <c>MaxDegreeOfParallelism</c> asks for: the processors for 0 and less, and no more
+    /// than <see cref="MaxDegree"/>.
+    /// </summary>
+    public static int DegreeOf(int maxDegreeOfParallelism) =>
+        Math.Min(maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount, MaxDegree);
+
+    /// <summary>
     /// Never disposed of: its wait handle, the one thing disposing lets go of, is made only when
     /// asked for, which it never is.
     /// </summary>

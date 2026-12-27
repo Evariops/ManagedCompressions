@@ -88,7 +88,7 @@ public sealed partial class XzCompressor
     /// </param>
     /// <param name="maxDegreeOfParallelism">
     /// The most blocks compressed at once; 0 or less for <see cref="Environment.ProcessorCount"/>, 1 for
-    /// the calling thread alone.
+    /// the calling thread alone. Over 16,384, it counts as 16,384.
     /// </param>
     /// <param name="cancellationToken">
     /// Stops the blocks not started yet; the file is then abandoned. A block already compressing runs to
@@ -128,7 +128,7 @@ public sealed partial class XzCompressor
         XzWriter.WriteStreamHeader(destination.Span, _check);
         int written = XzFormat.StreamHeaderSize;
         var records = new BlockRecord[blocks];
-        int degree = Math.Min(maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount, blocks);
+        int degree = Math.Min(WorkerSlots.DegreeOf(maxDegreeOfParallelism), blocks);
         if (degree <= 1)
         {
             // One after the other, on this thread, by this compressor.

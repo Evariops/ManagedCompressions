@@ -119,6 +119,41 @@ public sealed class ParallelLimitTests
     }
 
     /// <summary>
+    /// The largest degree a caller can ask for, whose double, the blocks in flight, no <see cref="int"/>
+    /// holds: the same bytes as at any other, and more than one block decoding at once.
+    /// </summary>
+    [Fact]
+    public void The_largest_degree_runs_as_any_other()
+    {
+        const int BlockSize = 128 << 10;
+        byte[] content = Content(8 * BlockSize);
+        byte[] expected = Blocks(content, BlockSize);
+        var encoder = new XzEncoder(new XzCompressionOptions { Preset = 1, BlockSize = BlockSize, MaxDegreeOfParallelism = int.MaxValue });
+        var file = new MemoryStream();
+        Write(encoder, content, file);
+        Finish(encoder, file);
+        Assert.Equal(expected, file.ToArray());
+
+        using var two = new CountdownEvent(2);
+        int blocks = 0;
+        bool together = true;
+        var decoder = new XzDecoder(new XzDecompressionOptions { MaxDegreeOfParallelism = int.MaxValue })
+        {
+            BlockFault = () =>
+            {
+                // The first block waits for the second one to begin.
+                if (Interlocked.Increment(ref blocks) <= 2)
+                {
+                    two.Signal();
+                    together &= two.Wait(TimeSpan.FromSeconds(20));
+                }
+            },
+        };
+        Assert.Equal(content, Decode(decoder, expected));
+        Assert.True(together, "one block at a time");
+    }
+
+    /// <summary>
     /// A block's worker throws: the exception comes out of a call, and every call after it refuses,
     /// rather than go on to a valid stream without that block. A reset begins a stream anew.
     /// </summary>
