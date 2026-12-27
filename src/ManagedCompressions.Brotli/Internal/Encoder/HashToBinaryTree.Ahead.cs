@@ -103,6 +103,7 @@ internal unsafe partial struct HashToBinaryTree
         _ahead = (AheadBuffers*)memory.Get(2, (nuint)sizeof(AheadBuffers));
         _aheadNext = 0;
         _aheadEnd = 0;
+        _aheadBegun = 0;
         _aheadSize = AheadMax;
     }
 
@@ -150,6 +151,7 @@ internal unsafe partial struct HashToBinaryTree
 
         _aheadNext = 0;
         _aheadEnd = count;
+        _aheadBegun = count;
         if (end < count)
         {
             ForgetAhead(end);
@@ -243,7 +245,8 @@ internal unsafe partial struct HashToBinaryTree
                 TreeWalk* walk = walks + i;
                 uint candidate = walk->Candidate;
                 uint delta = walk->Pos - candidate;
-                if (delta > walk->MaxBackward || walk->Steps == MaxTreeSearchDepth)
+                // A distance of none ends a walk too, as brotli's: less one, it is past any window.
+                if (delta - 1 >= walk->MaxBackward || walk->Steps == MaxTreeSearchDepth)
                 {
                     *walk->After = _invalidPos;
                     *walk->Before = _invalidPos;
@@ -298,11 +301,16 @@ internal unsafe partial struct HashToBinaryTree
     }
 
     /// <summary>Undoes the walks of the positions searched ahead from <paramref name="from"/> on: a long copy covers them.</summary>
+    /// <remarks>
+    /// <see cref="WalkTrees"/> leaves the walks in the order they ended: all of the batch are looked through,
+    /// but for those a first call undid. One left in place would keep in its tree a position whose node is
+    /// never written, and holds whatever the memory did.
+    /// </remarks>
     private void ForgetAhead(int from)
     {
-        for (TreeWalk* walk = Walks, last = walk + _aheadEnd; walk < last; walk++)
+        for (TreeWalk* walk = Walks, last = walk + _aheadBegun; walk < last; walk++)
         {
-            if (walk->Index < from)
+            if (walk->Index < from || walk->Index >= _aheadEnd)
             {
                 continue;
             }

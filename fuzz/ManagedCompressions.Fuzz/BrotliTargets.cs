@@ -105,7 +105,8 @@ internal static unsafe class BrotliTargets
     /// mod 15, mode: the byte / 15 mod 3. Flags: bits 0 and 1, the destination: the bound, brotli's
     /// stream's size, one byte less, or <c>(flags &gt;&gt; 2 &amp; 15) * 97</c> bytes; bits 6 and 7, the
     /// source and the destination against the lower guard page rather than the upper. Qualities 10 and
-    /// 11 take the first 128 KiB of the content, the others 1 MiB.
+    /// 11 take the first 256 KiB of the content, enough for their searches to be ahead by batches over
+    /// several blocks, the others 1 MiB.
     /// </summary>
     /// <remarks>
     /// The compressor must write brotli's bytes into any destination brotli writes them into, refuse any
@@ -124,7 +125,7 @@ internal static unsafe class BrotliTargets
         int mode = input[1] / 15 % 3;
         int flags = input[2];
         ReadOnlySpan<byte> content = input[3..];
-        int limit = quality >= 10 ? 1 << 17 : 1 << 20;
+        int limit = quality >= 10 ? 1 << 18 : 1 << 20;
         if (content.Length > limit)
         {
             content = content[..limit];

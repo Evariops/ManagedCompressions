@@ -79,6 +79,9 @@ internal unsafe partial struct HashToBinaryTree
     private int _aheadNext;
     private int _aheadEnd;
 
+    /// <summary>The walks of the batch, those undone since included: they are not in the positions' order.</summary>
+    private int _aheadBegun;
+
     /// <summary>The positions the next batch tries.</summary>
     private int _aheadSize;
 

@@ -84,6 +84,55 @@ public sealed class SearchAheadTests
         }
     }
 
+    /// <summary>
+    /// Searches undone twice in a batch: a long copy found by one of its walks, then the same copy taken
+    /// from an earlier position, at a last distance. The walks end in another order than the positions', and
+    /// one forgotten by the second undoing would leave in its tree a position whose node is not written. A
+    /// position a window further on meets it, there and in what the content before left on the same encoder.
+    /// </summary>
+    [Fact]
+    public void SearchesAreUndoneTwiceInABatch()
+    {
+        const int window = 18;
+        var reused = new BrotliCompressor(10, window);
+        for (int seed = 0; seed < 8; seed++)
+        {
+            var random = new Random(seed);
+            int first = 60_000 + random.Next(5000);
+            int second = 150_000 + random.Next(5000);
+            int length = 17_000 + random.Next(2000);
+            byte[] data = new byte[second + (1 << window) + 3000];
+            random.NextBytes(data);
+            byte[] copied = data.AsSpan(first, length).ToArray();
+            data.AsSpan(first - 101, length + 101).CopyTo(data.AsSpan(second - 101));
+            data[second - 1] ^= 0x55;
+
+            // The trees of the copy's first bytes made deep: their walks end at different steps.
+            copied.AsSpan(0, 140).CopyTo(data.AsSpan(second - 6000));
+            for (int position = second - 5500; position < second - 400;)
+            {
+                int count = random.Next(4, 12);
+                copied.AsSpan(random.Next(0, 20), count).CopyTo(data.AsSpan(position));
+                position += count + random.Next(1, 4);
+            }
+
+            // The same first bytes after the copy, then a window after it.
+            for (int i = 2; i < 14; i++)
+            {
+                Span<byte> after = data.AsSpan(second + length + 100 + ((i - 2) * 40));
+                copied.AsSpan(i, 4).CopyTo(after);
+                after.Slice(4, 3).Fill(0xFF);
+            }
+
+            copied.AsSpan(2, 13).CopyTo(data.AsSpan(second + (1 << window) + 2));
+            data.AsSpan(second + (1 << window) + 15, 4).Clear();
+
+            AssertBrotlisStream(data, 10, window, $"content {seed}");
+            AssertBrotlisStream(reused, data, 10, window, $"content {seed} after another");
+            AssertBrotlisStream(reused, data, 10, window, $"content {seed} after itself");
+        }
+    }
+
     /// <summary>Runs, and patterns of a few bytes, up to the end of the data: a hash comes back within a batch, which ends before it.</summary>
     [Theory]
     [InlineData(10)]
@@ -190,10 +239,16 @@ public sealed class SearchAheadTests
         Assert.True(found > 10_000, $"{found} words");
     }
 
-    private static void AssertBrotlisStream(byte[] data, int quality, int window, string what)
+    private static void AssertBrotlisStream(byte[] data, int quality, int window, string what) =>
+        AssertBrotlisStream(new BrotliCompressor(quality, window), data, quality, window, what);
+
+    private static void AssertBrotlisStream(BrotliCompressor compressor, byte[] data, int quality, int window, string what)
     {
         byte[] output = new byte[BrotliCompressor.GetMaxCompressedLength(data.Length)];
-        Assert.Equal(OperationStatus.Done, new BrotliCompressor(quality, window).Compress(data, output, out _, out int written));
+        Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out int written));
+        byte[] decoded = new byte[data.Length];
+        Assert.Equal(OperationStatus.Done, new BrotliDecompressor().Decompress(output.AsSpan(0, written), decoded, out _, out _));
+        Assert.True(data.AsSpan().SequenceEqual(decoded), $"another content: {what}");
         Assert.True(NativeBrotli.Compress(data, quality, window).AsSpan().SequenceEqual(output.AsSpan(0, written)), $"not brotli's stream: {what}");
     }
 
