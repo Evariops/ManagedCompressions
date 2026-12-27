@@ -25,6 +25,11 @@ namespace ManagedCompressions.Xz;
 /// holds more than 20 bytes of it, more than any symbol reads. It keeps the last bytes, and tries them
 /// as the end of the file, undoing the try when they are not; it takes nothing past the end.
 /// </para>
+/// <para>
+/// A call that throws, out of memory, loses the content it had decoded: the next calls throw
+/// <see cref="InvalidOperationException"/> until <see cref="Reset"/>, rather than go on past it to an end
+/// that nothing in the format, which has no check, would tell from the content's.
+/// </para>
 /// <para>A decoder serves one file at a time, and is not thread-safe. Once warm, it allocates nothing.</para>
 /// </remarks>
 public sealed unsafe class LzmaDecoder : IPooledCodec
@@ -53,6 +58,9 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
         /// <summary>The data is corrupt: what was decoded before the corrupt symbol goes out, then the refusal.</summary>
         Corrupt,
         Failed,
+
+        /// <summary>A call threw: the file cannot go on, short of the content it lost.</summary>
+        Broken,
     }
 
     private readonly LzmaSymbolDecoder _lzma = new();
@@ -159,17 +167,44 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     /// data follows its end (see <see cref="LastError"/>), once the content decoded before the corrupt
     /// data has been written: from then on, until <see cref="Reset"/>, the decoder refuses every call.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, which lost the content it had decoded: <see cref="Reset"/> begins another file.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
+        ThrowIfBroken();
         int inPos = 0;
         int outPos = 0;
-        OperationStatus status = Run(source, ref inPos, destination, ref outPos);
+        OperationStatus status;
+        try
+        {
+            status = Run(source, ref inPos, destination, ref outPos);
+        }
+        catch
+        {
+            // What the call had decoded, and counted as given out, never reached the caller. A decoder that
+            // went on would leave it out without a word, so this one refuses to until a reset.
+            _stage = Stage.Broken;
+            throw;
+        }
+
         bytesConsumed = inPos;
         bytesWritten = outPos;
         return status;
     }
 
-    /// <summary>Forgets the file in progress and any refusal: the next call starts a new file. The buffers are kept.</summary>
+    private void ThrowIfBroken()
+    {
+        if (_stage == Stage.Broken)
+        {
+            throw new InvalidOperationException("A call threw while decompressing: some of the content is lost, and the decoder goes no further until a reset.");
+        }
+    }
+
+    /// <summary>
+    /// Forgets the file in progress and any refusal: the next call starts a new file. The buffers are kept.
+    /// The one way on for a decoder a call threw from.
+    /// </summary>
     public void Reset()
     {
         _stage = Stage.Header;
@@ -195,6 +230,7 @@ public sealed unsafe class LzmaDecoder : IPooledCodec
     /// </remarks>
     internal XzError EndOfInput()
     {
+        ThrowIfBroken();
         XzError verdict = _stage switch
         {
             Stage.End => XzError.None,

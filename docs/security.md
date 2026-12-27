@@ -157,7 +157,8 @@ workers before it returns their buffers to the shared array pool.
 
 An `XzEncoder` whose call throws refuses every call after it until `Reset`. An `XzStream` then leaves
 the file it was writing without its end, so the decoders refuse a file a failure cut short rather than
-read it as complete.
+read it as complete. An `XzDecoder`, `LzmaDecoder` or `LzmaRawDecoder` whose call throws, out of memory,
+does the same: the content that call had decoded is lost, and the decoder does not go on past it.
 
 ## Platforms
 

@@ -185,6 +185,10 @@ public sealed class LzmaRawEncoder
 /// (<see cref="XzError.DictionaryTooLarge"/>). A decoder serves one stream at a time, and is not
 /// thread-safe. Once warm, it allocates nothing.
 /// </para>
+/// <para>
+/// A call that throws, out of memory, loses the content it had decoded: the next calls throw
+/// <see cref="InvalidOperationException"/> until <see cref="Reset"/>, rather than go on past it.
+/// </para>
 /// </remarks>
 public sealed class LzmaRawDecoder
 {
@@ -253,11 +257,17 @@ public sealed class LzmaRawDecoder
     /// data is corrupt (see <see cref="LastError"/>): from then on, until <see cref="Reset"/>, the
     /// decoder refuses every call.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, which lost the content it had decoded: <see cref="Reset"/> begins new data.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten) => _lzma1 is not null
         ? _lzma1.Decompress(source, destination, out bytesConsumed, out bytesWritten)
         : _lzma2!.Decompress(source, destination, out bytesConsumed, out bytesWritten);
 
-    /// <summary>Forgets the data in progress and any refusal: the next call starts new data, with the same properties.</summary>
+    /// <summary>
+    /// Forgets the data in progress and any refusal: the next call starts new data, with the same
+    /// properties. The one way on for a decoder a call threw from.
+    /// </summary>
     public void Reset()
     {
         _lzma1?.Reset();

@@ -39,6 +39,11 @@ namespace ManagedCompressions.Xz;
 /// cuts the stream short.
 /// </para>
 /// <para>
+/// A call that throws, out of memory, loses the content it had decoded: the next calls throw
+/// <see cref="InvalidOperationException"/> until <see cref="Reset"/>, rather than go on past it to an end
+/// that nothing would tell from the content's.
+/// </para>
+/// <para>
 /// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing (on
 /// several threads, but for the tasks of its blocks; their buffers come from <see cref="ArrayPool{T}.Shared"/>).
 /// </para>
@@ -66,6 +71,9 @@ public sealed unsafe class XzDecoder : IPooledCodec
         /// <summary>Raw LZMA2: its end reached; what follows is left untaken.</summary>
         RawEnd,
         Failed,
+
+        /// <summary>A call threw: the stream cannot go on, short of the content it lost.</summary>
+        Broken,
 
         /// <summary>On several threads: a block with both sizes, its bytes gathered whole for a worker.</summary>
         ParallelGather,
@@ -346,11 +354,25 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// the stream is not valid <c>.xz</c> (see <see cref="LastError"/>): from then on, until
     /// <see cref="Reset"/>, the decoder refuses every call.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, which lost the content it had decoded: <see cref="Reset"/> begins another stream.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
+        ThrowIfBroken();
         int inPos = 0;
         int outPos = 0;
-        OperationStatus status = Run(source, ref inPos, destination, ref outPos);
+        OperationStatus status;
+        try
+        {
+            status = Run(source, ref inPos, destination, ref outPos);
+        }
+        catch
+        {
+            Break();
+            throw;
+        }
+
         _taken += inPos;
         bytesConsumed = inPos;
         bytesWritten = outPos;
@@ -358,8 +380,27 @@ public sealed unsafe class XzDecoder : IPooledCodec
     }
 
     /// <summary>
+    /// After an exception: what the call had decoded, and counted as given out, never reached the caller. A
+    /// decoder that went on would leave it out without a word, so this one refuses to until a reset.
+    /// </summary>
+    private void Break()
+    {
+        _stage = Stage.Broken;
+        ReleaseHashes();
+        AbandonJobs();
+    }
+
+    private void ThrowIfBroken()
+    {
+        if (_stage == Stage.Broken)
+        {
+            throw new InvalidOperationException("A call threw while decompressing: some of the content is lost, and the decoder goes no further until a reset.");
+        }
+    }
+
+    /// <summary>
     /// Forgets the stream in progress and any refusal: the next call starts a new stream, whose first
-    /// bytes must be a stream header. The buffers are kept.
+    /// bytes must be a stream header. The buffers are kept. The one way on for a decoder a call threw from.
     /// </summary>
     public void Reset()
     {
@@ -405,12 +446,23 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// </remarks>
     internal XzError EndOfInput()
     {
+        ThrowIfBroken();
         if (_stage == Stage.Failed)
         {
             return LastError;
         }
 
-        XzError error = EndOfInputVerdict();
+        XzError error;
+        try
+        {
+            error = EndOfInputVerdict();
+        }
+        catch
+        {
+            Break();
+            throw;
+        }
+
         if (error != XzError.None)
         {
             AbandonJobs();
@@ -1124,7 +1176,11 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         _inFlight -= job.Memory;
         ArrayPool<byte>.Shared.Return(job.Bytes);
-        ArrayPool<byte>.Shared.Return(job.Content);
+        if (job.Content.Length > 0)
+        {
+            // None when it could not be rented.
+            ArrayPool<byte>.Shared.Return(job.Content);
+        }
     }
 
     private XzDecompressor RentWorker()
