@@ -91,6 +91,28 @@ public sealed class ParallelLimitTests
         Assert.InRange(decoder.IdleWorkerCount, 1, degree);
     }
 
+    /// <summary>As the fuzzing has it: the blocks left to workers decoded on the calling thread, one after the other.</summary>
+    [Fact]
+    public void A_decoder_decodes_its_blocks_in_line_when_asked_to()
+    {
+        byte[] content = Content(2 << 20);
+        byte[] file = Blocks(content, 128 << 10);
+        int caller = Environment.CurrentManagedThreadId;
+        int blocks = 0;
+        var decoder = new XzDecoder(new XzDecompressionOptions { MaxDegreeOfParallelism = 2 })
+        {
+            InlineJobs = true,
+            BlockFault = () =>
+            {
+                Assert.Equal(caller, Environment.CurrentManagedThreadId);
+                blocks++;
+            },
+        };
+        Assert.Equal(content, Decode(decoder, file));
+        Assert.Equal(16, blocks);
+        Assert.Equal(1, decoder.IdleWorkerCount);
+    }
+
     /// <summary>
     /// Blocks of 100,000 bytes, whose content the pool hands out in 131,072 bytes, and their compressed
     /// bytes, some 21,000, in 32,768: 163,840 a block. Two of them fit in 400,000, three do not; one
