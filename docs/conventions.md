@@ -85,7 +85,7 @@ request and its reply can then go through compressed streams over a connection.
 | Stream | Reading on several threads |
 |:--|:--|
 | `ZlibCompressionStream`, `BrotliCompressionStream`, `ZstdStream` | not offered: they read live |
-| `Lz4Stream` | live: the blocks decode on the reading thread, only the content checksum of a read of 4 MiB and more goes to the pool |
+| `Lz4Stream` | live: the pool only takes a part of blocks already read, and the content checksum of a read of 4 MiB and more |
 | `XzStream` | live, but for the blocks that declare their sizes |
 
 That is the one exception: `XzStream` on several threads (`XzDecompressionOptions.MaxDegreeOfParallelism`

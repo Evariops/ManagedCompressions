@@ -100,7 +100,8 @@ public sealed partial class XzCompressor
     /// <param name="bytesWritten">The file's size, once compressed; otherwise 0.</param>
     /// <returns>
     /// <see cref="OperationStatus.Done"/> once the file is written;
-    /// <see cref="OperationStatus.DestinationTooSmall"/> when it does not fit, nothing written then.
+    /// <see cref="OperationStatus.DestinationTooSmall"/> when it does not fit; the destination may then
+    /// hold a part of it, which <paramref name="bytesWritten"/> does not count.
     /// </returns>
     public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {

@@ -6,8 +6,8 @@ and gzip ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for .NET, in fully
 - It contains no native code: no bundled library and no P/Invoke, so it runs wherever .NET runs on a
   little-endian processor in a 64-bit process, and it is compatible with trimming and Native AOT.
 - Its compressor writes streams of its own, which zlib, zlib-ng and .NET read back, at every level from 0
-  to 9, every strategy, window and memory level: from level 2 on as dense as zlib-ng's within 0.2 %, and
-  denser by a fifth at level 1.
+  to 9, every strategy, window and memory level: from level 2 on as dense as zlib-ng's within 0.7 %, and
+  denser by a sixth or more at level 1.
 - Its decompressor accepts and refuses the streams zlib-ng's `inflate` does, the zlib .NET 10 and .NET 11
   ship, and reports why it refuses one with zlib-ng's own reason.
 - It decodes 1.0 to 1.2 times as fast as zlib-ng on large streams, and 1.25 to 1.6 times on small ones
@@ -67,7 +67,8 @@ The streams are the compressor's own, not zlib-ng's bytes. What it guarantees is
 `ZLibStream` and `GZipStream` and with `ZlibDecompressor`, and check that its codes are all complete and
 that no match reaches past the window. A gzip header holds no name and no time, and the operating system
 255 (unknown), so that the bytes do not depend on the machine: a compressor writes the same stream for the
-same content and parameters, whatever it compressed before.
+same content and parameters, whatever it compressed before. Another version of the package may write
+another stream: compare the contents, not the compressed bytes.
 
 Levels 1 to 3 take the longest match they find at once, level 1 from a single candidate; levels 4 to 9
 wait a byte for a longer one, as RFC 1951 describes, and level 9 a second byte, looking at more of the
@@ -231,7 +232,7 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
   distances), and for the longer codes, subtables indexed by the bits after them. The table of a dynamic
   block is filled only as far as its longest code needs, then copied onto itself: a block of a few
   hundred bytes, whose codes rarely pass 8 bits, fills a few hundred entries rather than a thousand. The
-  codes of each length are found 16 at a time by vector compares, so that building the tables of a
+  codes of each length are counted 32 at a time by vector compares, so that building the tables of a
   block takes 200 to 600 ns.
 - **The fast loop.** Far from the ends of the source and of the destination, the decoder reads the stream
   eight bytes at a time into a 64-bit buffer, takes up to three literals per refill, and looks up the
@@ -263,7 +264,7 @@ are the ratios, zlib-ng's first.
 | silesia.tar in streams of 64 KiB | 0.72× (2.202 → 2.604) | 0.90× (2.740 → 2.772) | 0.85× (2.902 → 2.910) | 0.89× (2.953 → 2.970) | 0.91× (3.008 → 3.006) |
 | GitHub's JSON records | 0.83× (2.488 → 3.022) | 1.79× (3.097 → 3.125) | 1.79× (3.131 → 3.135) | 1.46× (3.154 → 3.154) | 1.70× (3.179 → 3.179) |
 
-From level 2 on, the streams are as small as zlib-ng's within 0.2 %, at 0.85 to 0.93 times its speed on
+From level 2 on, the streams are as small as zlib-ng's within 0.7 % (levels 7 and 8), at 0.85 to 0.93 times its speed on
 large content, and 1.5 to 1.8 times on small records, which zlib-ng sets up its tables for each time.
 Level 1 searches more than zlib-ng's, which writes the fixed codes only: 18 to 21 % smaller, 17 to 28 %
 slower. The same machine under Windows gave 0.94 to 1.08 times zlib-ng's speed on large content from
@@ -310,7 +311,7 @@ kept from call to call, both given pieces and rooms of the same size:
 | 64 KiB | 1.12× | 1.05× | 1.02× |
 | 4 KiB | 0.96× | 0.95× | 0.90× |
 
-In rooms of 4 KiB, the careful loop decodes the last few hundred bytes of each, 7 % of the content.
+In rooms of 4 KiB, the careful loop decodes the last bytes of each, less than 1 % of the content.
 `ZlibCompressionStream` gives the decoder rooms of 64 KiB and more, whatever the size of its reads.
 arm64 is not measured yet.
 

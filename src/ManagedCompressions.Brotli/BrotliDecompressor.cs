@@ -20,8 +20,9 @@ namespace ManagedCompressions.Brotli;
 /// <see cref="Decompress(ReadOnlySpan{byte}, Span{byte}, out int, out int)"/> decodes one whole stream
 /// per call, from the start of the source into the start of the destination, which must hold all of
 /// its content: a Brotli stream does not record its size. When the source ends before the stream
-/// does, or the destination cannot hold it, it reports so without consuming or writing anything: call
-/// again with the whole stream, or with a larger destination.
+/// does, or the destination cannot hold it, it reports so with nothing consumed or written counted
+/// (the destination may hold a part of the content): call again with the whole stream, or with a
+/// larger destination.
 /// </para>
 /// <para>
 /// It accepts and refuses the streams brotli 1.1.1's decoder does, and decodes them to the same bytes.

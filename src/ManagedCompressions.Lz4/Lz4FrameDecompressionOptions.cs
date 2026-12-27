@@ -45,7 +45,8 @@ public sealed class Lz4FrameDecompressionOptions
     /// <item>The content checksum, on a thread of its own, in calls that decode at least 4 MiB straight
     /// into their destination.</item>
     /// </list>
-    /// <see cref="Lz4Stream"/> reads its source 64 KiB at a time: its blocks decode on the reading thread.
+    /// <see cref="Lz4Stream"/> reads its source 64 KiB at a time: its blocks decode on the reading thread,
+    /// but for content that compresses well, whose blocks reach 256 KiB of content in one read.
     /// </remarks>
     public int MaxDegreeOfParallelism { get; set; } = 1;
 }

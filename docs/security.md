@@ -23,10 +23,12 @@ refusal is `InvalidData`.
 
 - `ZstdDecompressor.Decompress` refuses every frame libzstd refuses, including a block over RFC 8878's
   size limit.
-- `ZstdDecoder.Decompress` refuses every stream libzstd's streaming decoder refuses, including an offset
-  past the frame's window, and a window larger than the decoder's `MaxWindowLog`. The one exception is
-  libzstd's own: when a single call holds the whole frame and room for its declared content, the frame
-  is decoded in one pass into that room.
+- `ZstdDecoder.Decompress` refuses the streams libzstd's streaming decoder refuses, including a window
+  larger than the decoder's `MaxWindowLog`. An offset past the frame's window is refused once it reaches
+  further than the content the decoder still holds. Below that, it is decoded, to that content: libzstd
+  refuses or decodes such an offset depending on how the input is cut. When a single call holds the
+  whole frame and room for its declared content, the frame is decoded in one pass into that room, as
+  libzstd does.
 
 **Brotli**
 
@@ -100,7 +102,7 @@ What each decoder holds, at most:
 | `ZstdDecompressor` | a block's literals and sequences, under 2 MiB, and a copy of a dictionary passed as bytes; the destination is its window. `DecompressAsync` on several threads holds as much for each frame decoded at once, and 15 MiB at most for a frame decoded on several |
 | `ZstdDecoder` | the same, a block, and the frame's window, up to `ZstdDecompressionOptions.MaxWindowLog` (128 MiB by default), allocated as soon as the header is read, as libzstd does: a frame of ten bytes may declare the largest |
 | `BrotliDecompressor` | its prefix codes: at most 256 of each kind, a few megabytes whatever the stream's size; the destination is its window |
-| `BrotliStreamDecoder` | the same, a few pieces of 64 KiB of input, and a history that grows with the content: at most 64 MiB for the largest window (16 MiB), 32 MiB for the others. The meta-block being read has its room at once, up to 16 MiB for the length it declares. RFC 7932 has no larger window, and no option lowers this |
+| `BrotliStreamDecoder` | the same, a few pieces of 64 KiB of input, and a history that grows with the content: at most 64 MiB for the largest window (16 MiB), 32 MiB for the others. The meta-block being read has its room at once, up to 32 MiB for the 16 MiB of input it may declare. RFC 7932 has no larger window, and no option lowers this |
 | `Lz4FrameDecoder` | a block, a 128 KiB window, and what a block decodes to, at most 255 times its compressed size: 8.2 MiB for frames of 4 MiB blocks, 16.2 MiB for legacy frames (read only on request) |
 | `XzDecompressor`, `LzmaDecompressor` | LZMA's probabilities, 28 KiB, whatever the file declares; the destination is their dictionary |
 | `XzDecoder`, `LzmaDecoder`, `LzmaRawDecoder` | a window that grows with the content, up to the dictionary declared plus half as much again, or plus 2 MiB if that is more: at most 192 MiB with the default `XzDecompressionOptions.MaxDictionarySize` (128 MiB); a larger declaration is refused |
@@ -168,11 +170,15 @@ around past a buffer's end.
 
 ## Where the decoders depart from the specifications
 
-Three inputs break a specification and are decoded anyway:
+These inputs break a specification and are decoded anyway:
 
 | Input | Specification | Reference | Here |
 |:--|:--|:--|:--|
 | Zstandard Huffman codes of 12 bits | RFC 8878 caps them at 11 | libzstd decodes them | decoded |
+| A Zstandard table of Huffman weights that names a weight over 11 no stream uses | RFC 8878 (4.2.1) has no such weight | libzstd 1.6.0 decodes it | decoded |
+| A Zstandard FSE table description that runs past its input, or that has a single symbol | RFC 8878 (4.1.1) allows neither | libzstd 1.6.0 decodes them | decoded |
+| A Zstandard frame whose content size field is 2^64-1 | a size no content has | libzstd 1.6.0 takes it for a frame that declares none | the same |
+| An offset past a Zstandard frame's window, the frame decoded in one pass | RFC 8878 bounds offsets by the window | libzstd 1.6.0 decodes it | decoded, to the frame's own content |
 | LZ4 blocks that break the end-of-block rules: five literals at the end, the last match 12 bytes before it | the format asks encoders to follow them | lz4 refuses some, depending on its build and on the room it decodes into | decoded when every literal and match lies within bounds |
 | DEFLATE's length code 284 with extra bits of 31, meaning a length of 258 | RFC 1951 gives 258 to code 285 alone | zlib-ng decodes it | decoded |
 
@@ -210,7 +216,7 @@ than their window; a smaller input takes less:
 | `ZstdCompressor` | its level's tables: 1 MiB at level 1, 2 MiB at level 3, 9 MiB at level 9 (11 MiB without AVX2), 82 MiB at level 19, 706 MiB at level 22. A larger `WindowLog` and long-distance matching add to it. `CompressAsync` on several threads holds as much for each worker, and the jobs in flight |
 | `ZstdEncoder` | the same and its window: 2 MiB at level 1, 4 MiB at level 3, 13 MiB at level 9 (15 MiB without AVX2), 90 MiB at level 19, 834 MiB at level 22 |
 | `BrotliCompressor`, `BrotliStreamEncoder` | with the default window, 4 MiB: under 2 MiB at qualities 0 and 1, 43 MiB at 4, 89 MiB at 9, 165 MiB at 11. With the largest, 16 MiB: 106 MiB at quality 4, 155 MiB at 9, up to 380 MiB at 10 and 11 |
-| `Lz4Compressor` | 48 KiB up to level 1, 256 KiB at levels 2 to 9, 320 KiB from level 10 |
+| `Lz4Compressor` | 48 KiB up to level 1, 384 KiB at levels 2 to 9, 448 KiB from level 10 |
 | `XzCompressor`, `LzmaEncoder`, `LzmaRawEncoder` | at most what liblzma's encoder takes for the same options: about 94 MiB at presets 5 and 6, 674 MiB at preset 9. The hash tables (16 and 64 MiB) from the start, the rest as the input grows. The `Hc4` match finder, presets 1 to 3's, takes up to twice liblzma's past 256 KiB of input: 17, 33 and 64 MiB |
 | `XzEncoder`, `XzStream`, `XzCompressor.CompressAsync` on several threads | the degree's compressors and up to twice the degree's blocks with their output: some 1.5 GiB at preset 6 on 8 threads. The degree bounds it, as it bounds liblzma's `lzma_stream_encoder_mt`; with 0 or less it is the machine's processor count. |
 | `Lz4FrameCompressor` | its level's tables and one block, whatever the source's size. On several threads, as much for each |

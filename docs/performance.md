@@ -251,7 +251,7 @@ preset 1.
 ## zlib
 
 x64 only so far. The zlib package writes streams of its own rather than zlib's bytes, so its compression
-ratios differ too: from level 2 on they are within 0.2 % of zlib-ng's, and level 1 is about a fifth
+ratios differ too: from level 2 on they are within 0.7 % of zlib-ng's, and level 1 is a sixth or more
 smaller, because it searches where zlib-ng's level 1 only writes fixed codes.
 
 | Workload | Decompression | Compression |

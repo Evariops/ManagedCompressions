@@ -86,9 +86,9 @@ into destinations of any size, frames following each other, skippable frames ski
 ## Options
 
 `Lz4FrameCompressionOptions` are lz4frame's preferences, and their defaults are lz4frame's: blocks of
-64 KiB, linked, no checksum, no content size, level 0. The `lz4` program writes blocks of 4 MiB with a
-content checksum by default: `BlockSize = Lz4BlockSize.Max4MB, ContentChecksum = true` writes the same
-kind of frame.
+64 KiB, linked, no checksum, no content size, level 0. The `lz4` program writes linked blocks of 256 KiB
+with a content checksum by default since 1.12.0, and wrote independent blocks of 4 MiB before:
+`BlockSize = Lz4BlockSize.Max256KB, ContentChecksum = true` writes the same kind of frame.
 
 | Option | lz4frame | Default |
 |:--|:--|:--|
@@ -141,11 +141,12 @@ var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { MaxDegreeOf
   blocks take 1.4 % more room than linked ones at level 1 and 9.9 % at level 9 in blocks of 64 KiB, the
   default, but 0.2 % and 0.6 % in blocks of 1 MiB.
 - **The content checksum**, on a thread of its own, beside the blocks; with linked blocks too, from 4 MiB
-  of content. Linked blocks of 4 MiB with it, the `lz4` program's default, before the block decoder took the
+  of content. Linked blocks of 4 MiB with it, before the block decoder took the
   stripes: decompression 3,900 → 5,990 MB/s, compression 820 → 910 MB/s at level 1 (Ryzen 9 7950X).
 - The compressor needs a destination of `GetMaxCompressedLength`, the decoder the frame in its source and
-  room for its content. Elsewhere, and in `Lz4Stream`, `Lz4FrameEncoder` and the frames of linked blocks,
-  the blocks stay on the calling thread.
+  room for its content. Elsewhere, and in `Lz4FrameEncoder` and the frames of linked blocks, the blocks stay
+  on the calling thread. `Lz4Stream` compresses there too; it reads its source 64 KiB at a time, and shares
+  the blocks of a read only when they hold 256 KiB of content, those of content that compresses well.
 - The calling thread works too, and does all that no thread of the pool takes up: a busy pool delays
   nothing.
 

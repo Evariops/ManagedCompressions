@@ -27,7 +27,7 @@ public sealed class Lz4FrameCompressionOptions
         }
     }
 
-    /// <summary>The largest content a block holds. 64 KiB by default, lz4frame's; the <c>lz4</c> program writes 4 MiB.</summary>
+    /// <summary>The largest content a block holds. 64 KiB by default, lz4frame's; the <c>lz4</c> program writes 256 KiB.</summary>
     public Lz4BlockSize BlockSize
     {
         get => _blockSize;
