@@ -234,10 +234,7 @@ public sealed partial class ZstdDecompressor
             }
             finally
             {
-                _checksumHelper?.Abandon();
-                _checksumHelper = null;
-                _activeReadAhead?.End();
-                _activeReadAhead = null;
+                EndHelp();
             }
 
             if (status != OperationStatus.Done)
@@ -251,6 +248,40 @@ public sealed partial class ZstdDecompressor
 
         LastError = ZstdError.None;
         return op;
+    }
+
+    /// <summary>
+    /// The threads that helped with a frame stopped, and those at work waited for: they read the source and
+    /// the destination, pinned for the call only, and what the next frame starts them with again. An
+    /// interruption (<see cref="Thread.Interrupt"/>) does not cut the wait short: the thread is interrupted
+    /// again after it, for its next wait to throw. The helpers are let go of first, so that whatever
+    /// happens, the next frame is not taken for this one.
+    /// </summary>
+    private void EndHelp()
+    {
+        ParallelChecksum? checksum = _checksumHelper;
+        ReadAhead? readers = _activeReadAhead;
+        _checksumHelper = null;
+        _activeReadAhead = null;
+        bool interrupted = false;
+        while (true)
+        {
+            try
+            {
+                checksum?.Abandon();
+                readers?.End();
+                break;
+            }
+            catch (ThreadInterruptedException)
+            {
+                interrupted = true;
+            }
+        }
+
+        if (interrupted)
+        {
+            Thread.CurrentThread.Interrupt();
+        }
     }
 
     /// <summary>

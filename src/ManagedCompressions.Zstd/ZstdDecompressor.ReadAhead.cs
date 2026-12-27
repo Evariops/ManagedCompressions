@@ -815,7 +815,7 @@ public sealed unsafe partial class ZstdDecompressor
 
         /// <summary>
         /// The frame is decoded, or refused: stops the readers, and waits for those that run, which then
-        /// no longer read the source.
+        /// no longer read the source. To be called again when the wait is interrupted: it goes on from there.
         /// </summary>
         public void End()
         {
