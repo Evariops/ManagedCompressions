@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Collections.Generic;
 using System.IO;
 using ManagedCompressions.Zlib.Tests.Support;
 using Xunit;
@@ -255,5 +256,69 @@ public sealed class StreamEncoderTests
             expected ??= actual;
             Assert.True(expected.AsSpan().SequenceEqual(actual), $"writes of {piece}: {actual.Length} bytes, {expected.Length} in one write");
         }
+    }
+
+    /// <summary>
+    /// A content that ends as it fills the encoder's buffer, at once (65,802 bytes) or once the buffer has
+    /// moved: the search ran before the end was known, and stopped short of the last bytes for a match to
+    /// come, unless the call that brought them was the final one or a flush came with it.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    [InlineData(7)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void The_stream_does_not_depend_on_the_writes_when_the_content_fills_the_buffer(int level)
+    {
+        int filled = 0;
+        for (int seed = 0; seed < 20; seed++)
+        {
+            byte[] content = DataKinds.Generate(seed % 2 == 0 ? "text" : "json", 200_000, seed);
+            foreach (int length in FillingLengths(level, content))
+            {
+                filled++;
+                byte[] data = content[..length];
+                byte[] whole = new byte[length + 1000];
+                Assert.Equal(OperationStatus.Done, new ZlibStreamEncoder(level).Compress(data, whole, out _, out int expected, isFinalBlock: true));
+                string what = $"level {level}, {length} bytes, seed {seed}";
+                CompressorTests.Verify(whole[..expected], data, ZlibFormat.Zlib, 15, what);
+
+                foreach (int last in new[] { 0, 1, 100, length - 1 })
+                {
+                    var encoder = new ZlibStreamEncoder(level);
+                    var stream = new MemoryStream();
+                    byte[] room = new byte[5000];
+                    Drain(encoder, data.AsSpan(0, length - last), room, stream, final: false, what);
+                    Drain(encoder, data.AsSpan(length - last), room, stream, final: false, what);
+                    Drain(encoder, [], room, stream, final: true, what);
+                    Assert.True(whole.AsSpan(0, expected).SequenceEqual(stream.ToArray()), $"{what}: {stream.Length} bytes in calls of {length - last} and {last}, {expected} in one");
+                }
+            }
+        }
+
+        Assert.True(filled >= 40, $"{filled} contents that fill the buffer");
+    }
+
+    /// <summary>The lengths at which <paramref name="content"/> fills the buffer of an encoder, found a byte at a time.</summary>
+    private static List<int> FillingLengths(int level, byte[] content)
+    {
+        var lengths = new List<int>();
+        var encoder = new ZlibStreamEncoder(level);
+        byte[] room = new byte[1 << 17];
+        for (int at = 0; at < content.Length; at++)
+        {
+            Assert.Equal(OperationStatus.Done, encoder.Compress(content.AsSpan(at, 1), room, out _, out _, isFinalBlock: false));
+            if (encoder.Engine.InputFull)
+            {
+                lengths.Add(at + 1);
+            }
+        }
+
+        return lengths;
     }
 }

@@ -12,12 +12,12 @@ namespace ManagedCompressions.Zlib.Internal;
 /// <remarks>
 /// <para>
 /// The buffer holds the last <c>2^windowLog</c> bytes searched, which the matches reach into, and the
-/// input not searched yet. A search runs once the buffer is full, or for a flush or the end, so that the
-/// stream does not depend on how the writes cut the content; it stops <see cref="Lookahead"/> bytes short
-/// of the input, so that a match there keeps its length, unless the stream is flushed or ended. When the
-/// buffer is full, the bytes
-/// past the window move to its start, after the block being gathered is written if its bytes would go
-/// with them: a block is stored from the buffer when that is its shortest form.
+/// input not searched yet. A search runs once the buffer is full and more input comes, or for a flush or the
+/// end, so that the stream does not depend on how the writes cut the content; it stops
+/// <see cref="Lookahead"/> bytes short of the input, so that a match there keeps its length, unless the stream
+/// is flushed or ended. When the buffer is full, the bytes past the window move to its start, after the block
+/// being gathered is written if its bytes would go with them: a block is stored from the buffer when that is
+/// its shortest form.
 /// </para>
 /// <para>
 /// A block is written whole into the pending buffer, which holds the largest a block can take, its bytes
@@ -77,7 +77,7 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>What a call does once its input is taken.</summary>
     public enum Action
     {
-        /// <summary>Nothing more: compress what has a match's length ahead of it, keep the rest.</summary>
+        /// <summary>Nothing more: what the buffer holds waits for the next call.</summary>
         Run,
 
         /// <summary>A sync flush: everything taken so far, written, ending on a byte.</summary>
@@ -113,6 +113,9 @@ internal sealed unsafe partial class CompressEngine
 
     /// <summary>For the tests: the shift past which a slide brings the positions down.</summary>
     internal int RebaseThreshold => int.MaxValue - (4 * InputCapacity);
+
+    /// <summary>For the tests: whether the input fills its buffer.</summary>
+    internal bool InputFull => _filled == InputCapacity;
 
     /// <summary>For the tests: what the pending buffer can hold.</summary>
     internal int PendingCapacity => InputCapacity + 64;
@@ -231,11 +234,12 @@ internal sealed unsafe partial class CompressEngine
                 _flushed = false;
             }
 
-            // The search runs once the buffer is full, or for a flush or the end: wherever the writes
-            // cut the content, it stops at the same places, and the stream is the same bytes.
+            // The search runs once the buffer is full, for the input it has no room for, or for a flush or
+            // the end: wherever the writes cut the content, it stops at the same places, and the stream is the
+            // same bytes. A write that fills the buffer and no more leaves it for the next call, which may be the end.
             bool taken = consumed == source.Length;
             int stop = action != Action.Run && taken ? _filled : _filled - Lookahead;
-            if (_position < stop && (action != Action.Run || _filled == _input.Length))
+            if (_position < stop && (action != Action.Run || !taken))
             {
                 fixed (byte* input = _input)
                 {
