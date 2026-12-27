@@ -156,11 +156,12 @@ jobs:
 
       # libFuzzer runs every input it starts from before it makes one, on the same clock, and keeps each
       # one that found something once: on 27 December 2026 the 70,000 of stream-decompress, 7.7 GB, took their
-      # night whole, which ended green without a new input. So a night first merges 15,000 inputs of the
+      # night whole, which ended green without a new input. So a night first merges 10,000 inputs of the
       # corpus, drawn at random: of those, libFuzzer keeps enough to reach all that they reach, the others
       # leave the corpus, and the night starts from the ones kept. The rest of the corpus waits for another
-      # night. A merge that fails, or takes too long, removes nothing. The inputs keep their length, the
-      # most a night makes: a shorter -max_len would cut them.
+      # night. Those 10,000 take stream-decompress, the slowest, some 17 minutes. A merge that fails, or
+      # takes too long, removes nothing: the night starts from 3,000 of them. The inputs keep their length,
+      # the most a night makes: a shorter -max_len would cut them.
       - name: Reduce the corpus
         if: github.event_name != 'pull_request'
         env:
@@ -172,7 +173,7 @@ jobs:
           mkdir "$start" "$drawn"
           count() { find "$1" -type f | wc -l; }
           before=$(count "corpus/$TARGET")
-          find "corpus/$TARGET" -type f -print0 | shuf -z -n 15000 | xargs -0 -r mv -t "$drawn"
+          find "corpus/$TARGET" -type f -print0 | shuf -z -n 10000 | xargs -0 -r mv -t "$drawn"
           if timeout 25m tools/native-ref/out/libfuzzer-dotnet \
               --target_path="$RUNNER_TEMP/fuzz/ManagedCompressions.Fuzz" --target_arg="$TARGET" \
               -merge=1 -timeout=20 -rss_limit_mb=4096 -max_len=4194304 "$start" "$drawn" \
@@ -181,7 +182,9 @@ jobs:
           else
             echo "::warning::the merge did not end: the corpus keeps its $before inputs"
             rm -rf "$start"
-            cp -r "$drawn" "$start"
+            mkdir "$start"
+            cp -r "$drawn/." "corpus/$TARGET/"
+            find "$drawn" -type f -print0 | shuf -z -n 3000 | xargs -0 -r mv -t "$start"
           fi
           rm -rf "$drawn"
           cp -r "$start/." "corpus/$TARGET/"
