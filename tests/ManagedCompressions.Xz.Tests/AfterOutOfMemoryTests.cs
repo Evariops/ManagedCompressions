@@ -176,7 +176,7 @@ public sealed class AfterOutOfMemoryTests
     /// <summary>Whether <paramref name="call"/> runs out of memory with some <paramref name="kibibytes"/> of it left; all of it is free again after.</summary>
     private static bool FailsShortOfMemory(int kibibytes, Action call)
     {
-        List<byte[]>? ballast = LimitedHeap.LeaveOnly(kibibytes);
+        List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
         try
         {
             call();
@@ -188,8 +188,8 @@ public sealed class AfterOutOfMemoryTests
         }
         finally
         {
-            GC.KeepAlive(ballast);
-            ballast = null;
+            // Emptied, not only forgotten: in a debug build the variable lives until the method ends.
+            ballast.Clear();
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
         }
     }
