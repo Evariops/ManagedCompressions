@@ -328,12 +328,14 @@ public sealed unsafe partial class ZstdCompressor
     {
         if (blockSize > _store.Capacity)
         {
+            // The store last, whose capacity says that all of them are this large: an allocation that fails
+            // leaves the next call to start over. Each keeps its old size until it has its new buffer.
             int capacity = (int)Math.Min(FrameFormat.MaxBlockSize, BitOperations.RoundUpToPowerOf2((uint)Math.Max(blockSize, MinBlockCapacity)));
-            _blockBufferSize = capacity + BlockBufferMargin;
-            _blockBuffer = GC.AllocateUninitializedArray<byte>(_blockBufferSize, pinned: true);
+            _blockBuffer = GC.AllocateUninitializedArray<byte>(capacity + BlockBufferMargin, pinned: true);
+            _blockBufferSize = _blockBuffer.Length;
             _blockStart = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_blockBuffer));
-            _store.EnsureCapacity(capacity, _parameters.MinMatch);
             _huffmanWorkspace.EnsureCapacity(capacity);
+            _store.EnsureCapacity(capacity, _parameters.MinMatch);
             return;
         }
 
