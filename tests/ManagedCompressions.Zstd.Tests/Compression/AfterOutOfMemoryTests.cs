@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Tests;
 using ManagedCompressions.Zstd.Tests.Support;
@@ -15,46 +14,58 @@ namespace ManagedCompressions.Zstd.Tests.Compression;
 /// </summary>
 public sealed class AfterOutOfMemoryTests
 {
+    /// <summary>
+    /// In one frame, and in the jobs of <see cref="ZstdCompressor.CompressAsync"/>, whose compressors are kept
+    /// from one call to the next: here one after the other on this thread, as the runtime itself ends the
+    /// process when its thread pool has no memory.
+    /// </summary>
     [Theory]
-    [InlineData(1)]
-    [InlineData(3)]
-    [InlineData(6)]
-    [InlineData(16)]
-    public Task A_compressor_whose_buffers_could_not_grow_compresses_the_next_content(int level) =>
+    [InlineData(1, false)]
+    [InlineData(3, false)]
+    [InlineData(6, false)]
+    [InlineData(16, false)]
+    [InlineData(1, true)]
+    [InlineData(3, true)]
+    [InlineData(16, true)]
+    public Task A_compressor_whose_buffers_could_not_grow_compresses_the_next_content(int level, bool jobs) =>
         LimitedHeap.Run(96, () =>
         {
             byte[] small = DataKinds.Generate("json", 1000, 1);
-            byte[] large = DataKinds.Generate("mixed", 128 << 10, 2);
+            byte[] large = DataKinds.Generate("mixed", jobs ? 1_300_000 : 128 << 10, 2);
             byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(large.Length)];
             byte[] decoded = new byte[large.Length];
             var decompressor = new ZstdDecompressor();
             int failures = 0;
             for (int kibibytes = 0; kibibytes < 1600; kibibytes += 32)
             {
-                var compressor = new ZstdCompressor(level);
+                var compressor = new ZstdCompressor(level, jobs ? 18 : 0) { JobSizeOverride = ZstdCompressor.MinJobsSourceSize };
                 Assert.Equal(OperationStatus.Done, compressor.Compress(small, output, out _, out _));
-                List<byte[]>? ballast = LimitedHeap.LeaveOnly(kibibytes);
+                List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
                 try
                 {
-                    compressor.Compress(large, output, out _, out _);
+                    Compress(compressor, large, output, out _);
                 }
                 catch (OutOfMemoryException)
                 {
                     failures++;
                 }
 
-                GC.KeepAlive(ballast);
-                ballast = null;
-                GC.Collect();
+                // Emptied, as a local lives to the end of its method in Debug; and the memory given back, as what
+                // the heap keeps counts against its limit.
+                ballast.Clear();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                 for (int i = 0; i < 2; i++)
                 {
-                    Assert.Equal(OperationStatus.Done, compressor.Compress(large, output, out _, out int written));
+                    Assert.Equal(OperationStatus.Done, Compress(compressor, large, output, out int written));
                     Assert.Equal(OperationStatus.Done, decompressor.Decompress(output.AsSpan(0, written), decoded, out _, out int size));
                     Assert.True(large.AsSpan().SequenceEqual(decoded.AsSpan(0, size)), $"L{level}, {kibibytes} KiB left: another content");
                 }
             }
 
             Assert.True(failures > 5, $"L{level}: {failures} failures");
+
+            OperationStatus Compress(ZstdCompressor compressor, byte[] source, byte[] destination, out int written) =>
+                jobs ? compressor.CompressInJobs(source, destination, out written) : compressor.Compress(source, destination, out _, out written);
         });
 
     /// <summary>
@@ -78,7 +89,7 @@ public sealed class AfterOutOfMemoryTests
             {
                 var encoder = new ZstdEncoder(new ZstdCompressionOptions { Level = level, WindowLog = 18, AppendChecksum = true });
                 Stream(encoder, small, output);
-                List<byte[]>? ballast = LimitedHeap.LeaveOnly(kibibytes);
+                List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
                 bool failed = false;
                 try
                 {
@@ -90,9 +101,10 @@ public sealed class AfterOutOfMemoryTests
                     failures++;
                 }
 
-                GC.KeepAlive(ballast);
-                ballast = null;
-                GC.Collect();
+                // Emptied, as a local lives to the end of its method in Debug; and the memory given back, as what
+                // the heap keeps counts against its limit.
+                ballast.Clear();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                 if (failed)
                 {
                     Assert.Throws<InvalidOperationException>(() => encoder.Compress(large, output, out _, out _, isFinalBlock: false));
@@ -107,46 +119,6 @@ public sealed class AfterOutOfMemoryTests
                     int written = Stream(encoder, large, output);
                     Assert.Equal(OperationStatus.Done, decompressor.Decompress(output.AsSpan(0, written), decoded, out _, out int size));
                     Assert.True(large.AsSpan().SequenceEqual(decoded.AsSpan(0, size)), $"L{level}, {kibibytes} KiB left: another content");
-                }
-            }
-
-            Assert.True(failures > 5, $"L{level}: {failures} failures");
-        });
-
-    /// <summary>The jobs' compressors are kept from one call to the next, one whose allocation failed among them.</summary>
-    [Theory]
-    [InlineData(1)]
-    [InlineData(3)]
-    public Task Jobs_whose_compressors_could_not_grow_leave_the_next_call_right(int level) =>
-        LimitedHeap.Run(96, () =>
-        {
-            byte[] small = DataKinds.Generate("json", 600_000, 1);
-            byte[] large = DataKinds.Generate("mixed", 2_500_000, 2);
-            byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(large.Length)];
-            byte[] decoded = new byte[large.Length];
-            var decompressor = new ZstdDecompressor();
-            int failures = 0;
-            for (int kibibytes = 256; kibibytes < 4096; kibibytes += 128)
-            {
-                var compressor = new ZstdCompressor(level);
-                List<byte[]>? ballast = LimitedHeap.LeaveOnly(kibibytes);
-                try
-                {
-                    Compress(compressor, large, output);
-                }
-                catch (OutOfMemoryException)
-                {
-                    failures++;
-                }
-
-                GC.KeepAlive(ballast);
-                ballast = null;
-                GC.Collect();
-                foreach (byte[] content in (byte[][])[large, small, large])
-                {
-                    int written = Compress(compressor, content, output);
-                    Assert.Equal(OperationStatus.Done, decompressor.Decompress(output.AsSpan(0, written), decoded, out _, out int size));
-                    Assert.True(content.AsSpan().SequenceEqual(decoded.AsSpan(0, size)), $"L{level}, {kibibytes} KiB left: another content");
                 }
             }
 
@@ -168,7 +140,7 @@ public sealed class AfterOutOfMemoryTests
             for (int kibibytes = 0; kibibytes < 2600; kibibytes += 64)
             {
                 var decoder = new ZstdDecoder();
-                List<byte[]>? ballast = LimitedHeap.LeaveOnly(kibibytes);
+                List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
                 bool failed = false;
                 try
                 {
@@ -180,9 +152,10 @@ public sealed class AfterOutOfMemoryTests
                     failures++;
                 }
 
-                GC.KeepAlive(ballast);
-                ballast = null;
-                GC.Collect();
+                // Emptied, as a local lives to the end of its method in Debug; and the memory given back, as what
+                // the heap keeps counts against its limit.
+                ballast.Clear();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
                 if (failed)
                 {
                     Assert.Throws<InvalidOperationException>(() => decoder.Decompress(frame, decoded, out _, out _));
@@ -238,7 +211,4 @@ public sealed class AfterOutOfMemoryTests
             }
         }
     }
-
-    private static int Compress(ZstdCompressor compressor, byte[] content, byte[] output) =>
-        compressor.CompressAsync(content, output, 3, CancellationToken.None).AsTask().GetAwaiter().GetResult();
 }
