@@ -755,18 +755,20 @@ internal static unsafe class LazyMatchFinder
 
     /// <summary>
     /// Whether a match in an attached dictionary may be longer than <paramref name="bestLength"/>, 3 at
-    /// least: its four bytes that end one past it are then the same. A match so close to the dictionary's
-    /// end that it goes on in the prefix is judged by its first four. The best must not reach the source's end.
+    /// least: its four bytes that end one past it are then the same, and its first four, which the callers
+    /// count as equal. A match so close to the dictionary's end that it goes on in the prefix is judged by
+    /// its first four alone. The best must not reach the source's end.
     /// </summary>
     /// <remarks>
-    /// libzstd compares the first four of all, and so measures every match: as the frame's own rows, or its
-    /// chains, were searched before, few are any longer than what was found there.
+    /// libzstd compares the first four only, and so measures every match: as the frame's own rows, or its
+    /// chains, were searched before, few are any longer than what was found there. Neither test stands for
+    /// the other: two contents of the same hash may differ in their first four bytes and go on alike.
     /// </remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool MayBeLonger(byte* ip, byte* match, nuint bestLength, byte* dictionaryEnd)
     {
         nuint last = match + bestLength + 1 <= dictionaryEnd ? bestLength - 3 : 0;
-        return Read32(match + last) == Read32(ip + last);
+        return Read32(match + last) == Read32(ip + last) && Read32(match) == Read32(ip);
     }
 
     /// <summary>libzstd's <c>ZSTD_highbit32</c> of an offset code, as the lazy parser weighs it.</summary>
