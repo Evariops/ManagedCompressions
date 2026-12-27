@@ -77,6 +77,12 @@ public sealed partial class XzCompressor
     /// The largest file <see cref="Compress"/> writes for an input of <paramref name="length"/> bytes:
     /// <c>lzma_stream_buffer_bound</c>.
     /// </summary>
+    /// <remarks>
+    /// The bound of a file of one block, <see cref="Compress"/>'s alone. <see cref="CompressAsync"/> writes
+    /// a header, a check and an index record for each block of <see cref="BlockSize"/>: content that does
+    /// not compress may then take more than this, and be refused. Its bound, and that of an
+    /// <see cref="XzEncoder"/> with a block size, is <see cref="GetMaxCompressedLength(long, long)"/>.
+    /// </remarks>
     /// <exception cref="ArgumentOutOfRangeException">
     /// <paramref name="length"/> is negative, or too large for a bound, where liblzma's is 0: LZMA2's
     /// bound past <c>COMPRESSED_SIZE_MAX</c>, or the file's past <see cref="long.MaxValue"/>.

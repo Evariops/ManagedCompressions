@@ -84,7 +84,8 @@ public sealed partial class XzCompressor
     /// <param name="source">The content.</param>
     /// <param name="destination">
     /// Where the file goes: <see cref="GetMaxCompressedLength(long, long)"/> of the source's length and
-    /// <see cref="BlockSize"/> bytes always hold it.
+    /// <see cref="BlockSize"/> bytes always hold it; those of <see cref="GetMaxCompressedLength(long)"/>,
+    /// the bound of <see cref="Compress"/>, may not.
     /// </param>
     /// <param name="maxDegreeOfParallelism">
     /// The most blocks compressed at once; 0 or less for <see cref="Environment.ProcessorCount"/>, 1 for
