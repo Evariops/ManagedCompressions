@@ -40,7 +40,7 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 75
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -77,7 +77,7 @@ jobs:
           set -euo pipefail
           mkdir -p tools/native-ref/out
           cd "$RUNNER_TEMP"
-          curl -fsSL -o libfuzzer-dotnet.cc \
+          curl -fsSL --retry 5 --retry-all-errors -o libfuzzer-dotnet.cc \
             "https://raw.githubusercontent.com/Metalnem/libfuzzer-dotnet/$LIBFUZZER_DOTNET_COMMIT/libfuzzer-dotnet.cc"
           echo "$LIBFUZZER_DOTNET_SHA256  libfuzzer-dotnet.cc" | sha256sum -c -
           if ! clang -fsanitize=fuzzer libfuzzer-dotnet.cc -o "$GITHUB_WORKSPACE/tools/native-ref/out/libfuzzer-dotnet"; then
@@ -154,15 +154,45 @@ jobs:
           dotnet sharpfuzz "$RUNNER_TEMP/fuzz/ManagedCompressions.Xz.dll"
           dotnet sharpfuzz "$RUNNER_TEMP/fuzz/ManagedCompressions.Zlib.dll"
 
+      # libFuzzer runs every input it starts from before it makes one, on the same clock, and keeps each
+      # one that found something once: on 27 December 2026 the 70,000 of stream-decompress, 7.7 GB, took their
+      # night whole, which ended green without a new input. So a night first merges 15,000 inputs of the
+      # corpus, drawn at random: of those, libFuzzer keeps enough to reach all that they reach, the others
+      # leave the corpus, and the night starts from the ones kept. The rest of the corpus waits for another
+      # night. A merge that fails, or takes too long, removes nothing. The inputs keep their length, the
+      # most a night makes: a shorter -max_len would cut them.
+      - name: Reduce the corpus
+        if: github.event_name != 'pull_request'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          start="$RUNNER_TEMP/start"
+          drawn="$RUNNER_TEMP/drawn"
+          mkdir "$start" "$drawn"
+          count() { find "$1" -type f | wc -l; }
+          before=$(count "corpus/$TARGET")
+          find "corpus/$TARGET" -type f -print0 | shuf -z -n 15000 | xargs -0 -r mv -t "$drawn"
+          if timeout 25m tools/native-ref/out/libfuzzer-dotnet \
+              --target_path="$RUNNER_TEMP/fuzz/ManagedCompressions.Fuzz" --target_arg="$TARGET" \
+              -merge=1 -timeout=20 -rss_limit_mb=4096 -max_len=4194304 "$start" "$drawn" \
+              && [ "$(count "$start")" -gt 0 ]; then
+            echo "$(count "$drawn") inputs of $before drawn, $(count "$start") kept"
+          else
+            echo "::warning::the merge did not end: the corpus keeps its $before inputs"
+            rm -rf "$start"
+            cp -r "$drawn" "$start"
+          fi
+          rm -rf "$drawn"
+          cp -r "$start/." "corpus/$TARGET/"
+
       # Pull requests keep to inputs of 64 KiB, which fuzz fastest. The nightly runs go to 4 MiB, the
       # most a decoding target's source holds, for the paths that take more input than 64 KiB: LZ4
       # blocks stored whole, files of many LZMA2 chunks, the zlib stream encoder's buffer sliding with
       # a block gathered.
       #
-      # libFuzzer runs every input it starts from before it makes one, on the same clock: from the
-      # thousands of 100 KiB and more the nightly runs keep for stream-decompress, a pull request spent
-      # its job reading them and fuzzed nothing. It starts from the inputs of up to 32 KiB; the replay
-      # above ran the others. What it finds joins the corpus.
+      # A pull request starts from the inputs of up to 32 KiB; the replay above ran the others. What a run
+      # finds joins the corpus. A night that made no input of its own fails: it fuzzed nothing.
       - name: Fuzz
         env:
           TARGET: ${{ matrix.target }}
@@ -171,17 +201,27 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p findings
-          start="corpus/$TARGET"
+          start="$RUNNER_TEMP/start"
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            start="$RUNNER_TEMP/start"
             mkdir "$start"
             find "corpus/$TARGET" -type f -size -32769c -exec cp -t "$start" {} +
-            trap 'cp -r "$start/." "corpus/$TARGET/"' EXIT
           fi
+          trap 'cp -r "$start/." "corpus/$TARGET/"' EXIT
           tools/native-ref/out/libfuzzer-dotnet \
             --target_path="$RUNNER_TEMP/fuzz/ManagedCompressions.Fuzz" --target_arg="$TARGET" \
             -max_total_time="$FUZZ_SECONDS" -timeout=20 -rss_limit_mb=4096 -max_len="$MAX_LEN" \
-            -print_final_stats=1 -artifact_prefix=findings/ "$start"
+            -print_final_stats=1 -artifact_prefix=findings/ "$start" 2>&1 | tee "$RUNNER_TEMP/fuzz.log"
+          given=$(sed -nE 's/^#([0-9]+)[[:space:]]+INITED .*/\1/p' "$RUNNER_TEMP/fuzz.log" | tail -n 1)
+          ran=$(sed -nE 's/^stat::number_of_executed_units: +([0-9]+).*/\1/p' "$RUNNER_TEMP/fuzz.log" | tail -n 1)
+          echo "${given:-no} inputs given, ${ran:-no} run"
+          if [ -z "$given" ] || [ -z "$ran" ] || [ "$ran" -le "$given" ]; then
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              echo "::warning::no input made in $FUZZ_SECONDS seconds: the corpus took them all"
+            else
+              echo "::error::no input made in $FUZZ_SECONDS seconds: the corpus took them all"
+              exit 1
+            fi
+          fi
 
       # The corpus grows from run to run: pull requests start from the nightly one.
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
