@@ -1,3 +1,4 @@
+using System;
 using ManagedCompressions.Zstd.Internal;
 
 namespace ManagedCompressions.Zstd;
@@ -66,6 +67,14 @@ public sealed unsafe partial class ZstdCompressor
         {
             OverflowCorrection.Reduce(window.HashTable3, 1 << window.HashLog3, correction, preserveMark: false);
         }
+
+        // Only the entries of this frame's tables moved down: those past them, a larger frame's, may now be
+        // above every index of the next one, which clears them before it uses them (libzstd marks its tables
+        // dirty around the correction, ZSTD_cwksp_mark_tables_dirty, to the same end).
+        bool chains = parameters.Strategy != Strategy.Fast && !parameters.UsesRowMatchFinder;
+        _hashTableValid = Math.Min(_hashTableValid, 1 << parameters.HashLog);
+        _chainTableValid = Math.Min(_chainTableValid, chains ? 1 << parameters.ChainLog : 0);
+        _hashTable3Valid = Math.Min(_hashTable3Valid, window.HashLog3 != 0 ? 1 << window.HashLog3 : 0);
 
         window.NextToUpdate = window.NextToUpdate < correction ? 0 : window.NextToUpdate - correction;
         window.LoadedDictEnd = 0;
