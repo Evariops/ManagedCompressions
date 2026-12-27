@@ -151,23 +151,49 @@ public sealed partial class ZstdDecompressor
         nint sourceAddress = AddressOf(sourcePin);
         nint destinationAddress = AddressOf(destinationPin);
         var tasks = new Task[workers];
-        for (int w = 0; w < workers; w++)
+        int started = 0;
+        try
         {
-            ZstdDecompressor worker = TakeWorker();
-            tasks[w] = Task.Run(() =>
+            for (; started < workers; started++)
             {
-                try
+                WorkerFault?.Invoke(started);
+                ZstdDecompressor worker = TakeWorker();
+                tasks[started] = Task.Run(() =>
                 {
-                    worker.DecompressShared(shared, sourceAddress, source.Length, destinationAddress, cancellationToken);
-                }
-                finally
-                {
-                    ReturnWorker(worker);
-                }
-            }, CancellationToken.None);
-        }
+                    try
+                    {
+                        worker.DecompressShared(shared, sourceAddress, source.Length, destinationAddress, cancellationToken);
+                    }
+                    finally
+                    {
+                        ReturnWorker(worker);
+                    }
+                }, CancellationToken.None);
+            }
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        finally
+        {
+            // When a worker could not start, or failed: those left running would read the source after its
+            // pin, and write the destination after its own, when it may hold something else. Each ends the
+            // frame it is at.
+            shared.Stop();
+            for (int w = 0; w < started; w++)
+            {
+                while (!tasks[w].IsCompleted)
+                {
+                    try
+                    {
+                        await tasks[w].ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        // Its failure is not the one reported; nor is that of the wait itself, begun again.
+                    }
+                }
+            }
+        }
 
         // A frame that failed is decoded again on this thread, and the frames after it: the error, or the
         // contents, are then exactly those of the frames decoded one after the other (a frame decoded into
@@ -338,6 +364,9 @@ public sealed partial class ZstdDecompressor
         }
     }
 
+    /// <summary>For the tests: what starting each worker of frames decoded in parallel runs first, given its number.</summary>
+    internal Action<int>? WorkerFault { get; set; }
+
     private ZstdDecompressor TakeWorker()
     {
         lock (_idleWorkers!)
@@ -385,12 +414,15 @@ public sealed partial class ZstdDecompressor
 
         public void Done() => Interlocked.Increment(ref _decoded);
 
-        /// <summary>The next frame to decode; none once they are all taken, or past a frame that failed.</summary>
+        /// <summary>The next frame to decode; none once they are all taken, past a frame that failed, or after <see cref="Stop"/>.</summary>
         public bool TryTake(out int index)
         {
             index = Interlocked.Increment(ref _next);
             return index < Frames.Count && index < Volatile.Read(ref _firstFailed);
         }
+
+        /// <summary>Leaves no more frame to take: a worker ends after the one it is at.</summary>
+        public void Stop() => Volatile.Write(ref _next, Frames.Count);
 
         public void Fail(int index)
         {

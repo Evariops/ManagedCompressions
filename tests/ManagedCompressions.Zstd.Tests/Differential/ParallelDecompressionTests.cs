@@ -176,6 +176,48 @@ public sealed class ParallelDecompressionTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new ZstdDecompressor().DecompressAsync(source, new byte[content.Length], 4, cancelled.Token).AsTask());
     }
 
+    /// <summary>
+    /// The call throws when a worker cannot start, for want of memory for instance. The ones started before
+    /// read the source and write the destination, which are the caller's again from then on.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task No_worker_writes_after_a_call_whose_last_workers_could_not_start(int started)
+    {
+        byte[] part = DataKinds.Generate("text", 1 << 20, seed: 11);
+        byte[] frame = NativeZstd.Compress(part, new NativeZstdOptions { Quality = 3 });
+        byte[] source = new byte[24 * frame.Length];
+        byte[] destination = new byte[24 * part.Length];
+        for (int i = 0; i < 24; i++)
+        {
+            frame.CopyTo(source, i * frame.Length);
+        }
+
+        var decompressor = new ZstdDecompressor
+        {
+            WorkerFault = worker =>
+            {
+                if (worker == started)
+                {
+                    Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref destination[0]) != 0, 10_000), "no worker writes");
+                    throw new OutOfMemoryException();
+                }
+            },
+        };
+        await Assert.ThrowsAsync<OutOfMemoryException>(() => decompressor.DecompressAsync(source, destination, 6, TestContext.Current.CancellationToken).AsTask());
+        destination.AsSpan().Fill(0xEE);
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Assert.False(destination.AsSpan().ContainsAnyExcept((byte)0xEE), "written to after the call");
+
+        decompressor.WorkerFault = null;
+        Assert.Equal(destination.Length, await decompressor.DecompressAsync(source, destination, 6, TestContext.Current.CancellationToken));
+        for (int i = 0; i < 24; i++)
+        {
+            Assert.True(destination.AsSpan(i * part.Length, part.Length).SequenceEqual(part), $"frame {i}");
+        }
+    }
+
     /// <summary>A source of frames written by libzstd, and the contents they hold, one after the other.</summary>
     private static (byte[] Source, byte[] Content) Build(string name, int seed)
     {
