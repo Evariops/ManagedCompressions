@@ -227,7 +227,9 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
     /// <summary>
     /// On several threads: a block a worker refused, decoded again on the calling thread by
-    /// <see cref="_replayDecoder"/>, for the content and the verdict the calling thread alone gives.
+    /// <see cref="_replayDecoder"/>, for the content and the verdict the calling thread alone gives. That
+    /// decoder, whose window may be as large as this one's, is let go of with the stream: files a worker
+    /// refuses blocks of are few.
     /// </summary>
     private BlockJob? _replay;
     private int _replayPos;
@@ -324,7 +326,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
     public XzError LastError { get; private set; }
 
     /// <summary>The memory the decoder holds on to, its window and buffers, roughly.</summary>
-    internal long RetainedBytes => (long)_window.Length + _chunk.Length;
+    internal long RetainedBytes => (long)_window.Length + _chunk.Length + (_replayDecoder?.RetainedBytes ?? 0);
 
     long IPooledCodec.RetainedBytes => RetainedBytes;
 
@@ -335,6 +337,8 @@ public sealed unsafe class XzDecoder : IPooledCodec
         {
             _window = [];
         }
+
+        ((IPooledCodec?)_replayDecoder)?.Trim(limit);
     }
 
     /// <summary>
@@ -1163,6 +1167,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         _handing = null;
         _replay = null;
+        _replayDecoder = null;
         _gathering = null;
         _inFlight = 0;
         if (interrupted)

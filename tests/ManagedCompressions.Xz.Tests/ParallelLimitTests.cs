@@ -237,6 +237,45 @@ public sealed class ParallelLimitTests
         Assert.True(blocks >= 3, $"{blocks} blocks went to workers");
     }
 
+    /// <summary>
+    /// A block a worker refused is decoded again on the calling thread, in a window of its own:
+    /// counted in what the decoder holds, and let go of with the stream. The pool of the streams' decoders,
+    /// which keeps those that hold little, would otherwise keep it for as long as they serve.
+    /// </summary>
+    [Fact]
+    public void A_decoder_lets_go_of_the_window_of_a_block_it_decoded_again()
+    {
+        const int BlockSize = 4 << 20;
+        byte[] block = Content(BlockSize);
+        byte[] damaged = Blocks([.. block, .. block, .. block], BlockSize);
+
+        // The last byte of the first block, its check's: the second one, the same, starts after it.
+        ReadOnlySpan<byte> header = damaged.AsSpan(12, 12);
+        damaged[24 + damaged.AsSpan(24).IndexOf(header) - 1] ^= 1;
+        var decoder = new XzDecoder(new XzDecompressionOptions { MaxDegreeOfParallelism = 3 });
+        byte[] room = new byte[1 << 16];
+        long most = 0;
+        for (int stream = 0; stream < 2; stream++)
+        {
+            int position = 0;
+            OperationStatus status;
+            do
+            {
+                status = decoder.Decompress(damaged.AsSpan(position), room, out int consumed, out _);
+                position += consumed;
+                most = Math.Max(most, decoder.RetainedBytes);
+            }
+            while (status == OperationStatus.DestinationTooSmall);
+            Assert.Equal(OperationStatus.InvalidData, status);
+            Assert.Equal(XzError.CheckMismatch, decoder.LastError);
+
+            // Preset 1's dictionary, 1 MiB, and room for a chunk after it, 2 MiB.
+            Assert.InRange(most, 3 << 20, BlockSize);
+            decoder.Reset();
+            Assert.InRange(decoder.RetainedBytes, 0, 1 << 20);
+        }
+    }
+
     /// <summary><paramref name="content"/> in blocks of <paramref name="blockSize"/>, both sizes in their headers.</summary>
     private static byte[] Blocks(byte[] content, int blockSize)
     {
