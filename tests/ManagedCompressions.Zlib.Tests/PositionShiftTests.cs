@@ -2,6 +2,8 @@ using System;
 using System.Buffers;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
+using ManagedCompressions.Zlib.Internal;
 using ManagedCompressions.Zlib.Tests.Support;
 using Xunit;
 
@@ -54,6 +56,40 @@ public sealed class PositionShiftTests
 
         Assert.True(shifted.Engine.PositionShift < start, "the positions were not brought down");
         Assert.Equal(expected, actual);
+    }
+
+    /// <summary>
+    /// Sources near 2 GiB whose streams do not fit, then a small one: each moved the positions by its whole
+    /// length, though its search had stopped at the first block, and they overflowed. Levels 2 and 3 then read
+    /// 4 GiB past the next source; and a second one brought the positions back to just after the first one's,
+    /// whose entries levels 6 to 9 took for the small source's, before its start.
+    /// </summary>
+    [Fact]
+    public unsafe void After_sources_near_2_GiB_that_do_not_fit_the_compressor_goes_on_as_new()
+    {
+        // Out of the GC's heap, and never touched past the first block: they take no memory.
+        const int Length = int.MaxValue - 20_000;
+        const int Text = 1 << 20;
+        void* memory = NativeMemory.AllocZeroed(Length + (nuint)Text);
+        try
+        {
+            byte[] text = DataKinds.Generate("text", Text, 5);
+            text.CopyTo(new Span<byte>(memory, Text));
+            for (int level = 0; level <= 9; level++)
+            {
+                var options = new ZlibCompressionOptions { Level = level };
+                var engine = new CompressEngine(options, ZlibFormat.Deflate);
+
+                // The text, then zeros alone, which leave its entries in the tables.
+                Assert.Equal(-1, engine.CompressAll(new ReadOnlySpan<byte>(memory, Length), new byte[16]));
+                Assert.Equal(-1, engine.CompressAll(new ReadOnlySpan<byte>((byte*)memory + Text, Length), new byte[16]));
+                AssertGoesOnAsNew(engine, options, text.AsSpan(0, 50_000), $"level {level}");
+            }
+        }
+        finally
+        {
+            NativeMemory.Free(memory);
+        }
     }
 
     /// <summary>
@@ -131,6 +167,19 @@ public sealed class PositionShiftTests
         Assert.True(new ZlibCompressor(new ZlibCompressionOptions { Level = level, Strategy = strategy }, ZlibFormat.Deflate).TryCompress(small, fresh, out int freshWritten));
         Assert.True(compressor.TryCompress(small, compressed, out written));
         Assert.True(fresh.AsSpan(0, freshWritten).SequenceEqual(compressed.AsSpan(0, written)));
+    }
+
+    /// <summary>The stream of <paramref name="data"/>, at the lower end of its memory, is a new engine's.</summary>
+    private static void AssertGoesOnAsNew(CompressEngine engine, ZlibCompressionOptions options, ReadOnlySpan<byte> data, string what)
+    {
+        using var source = new GuardedBuffer(data.Length);
+        Span<byte> guarded = source.AtStart(data.Length);
+        data.CopyTo(guarded);
+        byte[] expected = new byte[data.Length + (1 << 16)];
+        byte[] actual = new byte[expected.Length];
+        int expectedWritten = new CompressEngine(options, ZlibFormat.Deflate).CompressAll(guarded, expected);
+        int written = engine.CompressAll(guarded, actual);
+        Assert.True(expected.AsSpan(0, expectedWritten).SequenceEqual(actual.AsSpan(0, written)), $"{what}: the stream after differs from a new compressor's");
     }
 
     private static byte[] Encode(ZlibStreamEncoder encoder, byte[] data)

@@ -168,7 +168,9 @@ internal sealed unsafe partial class CompressEngine
             written = Compress(src, source.Length, ref o) ? (int)(o.Next - dst) : -1;
         }
 
-        _base += source.Length + (1 << WindowLog) + 1;
+        // A source near 2 GiB that did not fit was not searched to its end, where the positions would have
+        // been brought down on the way (WriteBlocks): they end past an int, which leaves no room for the next.
+        _base = (int)Math.Min((long)_base + source.Length + (1 << WindowLog) + 1, int.MaxValue);
         GC.KeepAlive(this);
         return written;
     }
