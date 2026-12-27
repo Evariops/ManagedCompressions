@@ -37,7 +37,6 @@ public sealed class FuzzTests
         FuzzCorpus corpus = FuzzCorpus.Instance;
         var random = new Random(seed);
         var mutator = new FrameMutator(random, corpus.Frames.Select(f => f.Frame).ToList());
-        LibzstdOracle? oracle = LibzstdOracle.Instance;
         var decoders = new Dictionary<int, ZstdDecompressor>();
         using var source = new GuardedBuffer(4 << 20);
         using var destination = new GuardedBuffer(4 << 20);
@@ -95,16 +94,11 @@ public sealed class FuzzTests
                 failures.Add(Record(seed, iteration, input, original, $"consumed {consumed} of {input.Length}, wrote {written} of {capacity}"));
             }
 
-            if (oracle is null)
-            {
-                continue;
-            }
-
             nint dictionary = original.DictionaryIndex < 0 ? 0 : corpus.NativeDictionaries[original.DictionaryIndex];
             if (status == OperationStatus.Done)
             {
                 decoded++;
-                int expected = oracle.Decompress(input.AsSpan(0, consumed), oracleOutput, dictionary, out int frameSize);
+                int expected = LibzstdOracle.Decompress(input.AsSpan(0, consumed), oracleOutput, dictionary, out int frameSize);
                 if (expected < 0 || frameSize != consumed || expected != written || !oracleOutput.AsSpan(0, expected).SequenceEqual(dst.Slice(0, written)))
                 {
                     failures.Add(Record(seed, iteration, input, original, $"decoded {written} bytes from {consumed}; libzstd: {expected} from {frameSize}"));
@@ -112,7 +106,7 @@ public sealed class FuzzTests
             }
             else
             {
-                int expected = oracle.Decompress(input, oracleOutput, dictionary, out _);
+                int expected = LibzstdOracle.Decompress(input, oracleOutput, dictionary, out _);
                 bool fits = expected >= 0 && expected <= capacity;
                 if (fits && status != OperationStatus.NeedMoreData)
                 {
@@ -274,7 +268,7 @@ internal sealed class FuzzCorpus
         }
 
         Dictionaries.Add(bytes);
-        NativeDictionaries.Add(LibzstdOracle.Instance?.CreateDictionary(bytes) ?? 0);
+        NativeDictionaries.Add(LibzstdOracle.CreateDictionary(bytes));
         return Dictionaries.Count - 1;
     }
 }
