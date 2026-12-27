@@ -51,16 +51,16 @@ their last read ended.
 
 A decompressing stream (`ZstdStream`, `Lz4Stream`, `BrotliCompressionStream`, `XzStream`, `LzmaStream`,
 `ZlibCompressionStream`) throws `InvalidDataException` when its underlying stream ends in the middle of
-the data. .NET's `GZipStream`, `DeflateStream` and `ZLibStream` end quietly instead. Every read after
-the first failure throws again, with the same message, so a truncated stream is never mistaken for a
-complete one.
+the data. .NET's `GZipStream`, `DeflateStream`, `ZLibStream` and `BrotliStream` end quietly instead.
+Every read after the first failure throws again, with the same message, so a truncated stream is never
+mistaken for a complete one.
 
 An underlying stream with no bytes at all reads as empty, as it does with `GZipStream` and
 `BrotliStream`. The `xz`, `gzip` and `zstd` programs refuse an empty file.
 
 ## A stream used the wrong way
 
-The six streams throw what .NET's streams throw, member by member, on .NET 10 and .NET 11.
+The calls below throw what they throw on .NET's streams, on .NET 10 and .NET 11.
 
 | Call | Throws |
 |:--|:--|
@@ -73,8 +73,28 @@ The six streams throw what .NET's streams throw, member by member, on .NET 10 an
 | `BaseStream` once the stream is disposed of | `ObjectDisposedException` |
 | `Dispose` a second time | nothing |
 
-`CanRead` and `CanWrite` are false once the stream is disposed of. .NET 10's streams return `null` from
-`BaseStream` there; .NET 11's throw.
+`CanRead` and `CanWrite` are false once the stream, or its underlying stream, is disposed of. .NET 10's
+streams return `null` from `BaseStream` there; .NET 11's throw.
+
+The six streams differ from .NET's on these points:
+
+| Call | The six streams | .NET's |
+|:--|:--|:--|
+| `BeginRead` on a stream that compresses, `BeginWrite` on one that decompresses | `NotSupportedException` | `InvalidOperationException` |
+| a second synchronous operation while one runs | `InvalidOperationException` | not detected by `DeflateStream`, `GZipStream` and `ZLibStream` |
+| `Read`, `Write` the wrong way, once the stream is disposed of | `ObjectDisposedException` | `InvalidOperationException` from `DeflateStream`, `BrotliStream` and `ZstandardStream` |
+| `ReadAsync` into an empty buffer | returns 0 at once | waits until there is something to read |
+| a read after the underlying stream returned 0 bytes | the end is final | asks the underlying stream again |
+
+## Cancellation
+
+`ReadAsync`, `WriteAsync` and `FlushAsync` throw `OperationCanceledException` at once when their token is
+cancelled already, whether or not they would have come to the underlying stream, and `CopyToAsync` before
+each piece it copies. Such a call has done nothing: the stream goes on with the next one. A deadline on
+the token of a read loop therefore holds, whatever the content decompresses to. The work of one call on
+the processor, between two calls of the underlying stream, is not interrupted.
+
+A token cancelled while a write of the underlying stream runs is a write that failed: see below.
 
 ## Reading live
 
@@ -95,24 +115,35 @@ first. Over a connection, that read waits for the writer's next bytes, as liblzm
 does under the usual loop; which of the two happens depends on the threads. Read such a connection on one
 thread. `LzmaStream` has nothing to read live: the `.lzma` format has no flush.
 
-## When the underlying stream throws
+## When a call fails in its middle
 
 A compressing stream lets the exception of its underlying stream through, from `Write`, `Flush` or
 `Dispose`, a cancellation included. The bytes that write was given may be in the output in part, or not
-at all, and the content they stood for is missing for good. So the stream never ends that output:
-disposing of the stream writes nothing more, and leaves the output cut short, which every reader
-refuses. Throw it away and start again. (An output that nothing reached is empty, and reads as empty
-content.)
-
-The calls after that exception behave as follows. A flush it interrupted is finished by the next
-`Write` or `Flush`.
+at all, and the content they stood for is missing for good. So the stream never adds to that output, nor
+ends it: every later write and flush throws, and disposing of the stream writes nothing more. Throw the
+output away and start again with a new stream. An encoder that throws, because it could not allocate
+memory, leaves its stream in the same state.
 
 | After a write of the underlying stream threw | Throws |
 |:--|:--|
-| `Write`, `Flush`, the failure passed | nothing |
-| `Write`, `Flush`, the failure lasting | the underlying stream's exception again, when they write to it |
+| `Write`, `Flush`, the failure passed or not | `IOException` |
 | `Dispose` | nothing, unless the underlying stream's own disposal does |
 | `Dispose` a second time | nothing |
+
+A failure of the underlying stream's own `Flush` loses nothing: the next write or flush of the stream goes
+on once the failure has passed. A write refused for its arguments or its content, such as more bytes than
+the length given up front, loses nothing either.
+
+The output left behind is cut short. The six streams, and the `zstd`, `lz4`, `brotli`, `xz` and `gzip`
+programs, refuse it. .NET's `GZipStream`, `DeflateStream`, `ZLibStream` and `BrotliStream` return the
+start of the content and end without an error. An output that nothing reached is empty, and reads as
+empty content.
+
+A read whose underlying stream throws loses nothing: the next one asks it again. A decoder that could not
+allocate memory loses what it was decoding, and every later read throws `IOException`.
+
+An encoder or a decoder of your own, lent to a stream, can go to the next stream as it is, however the
+stream before ended.
 
 Versions up to 0.5.0 ended the output all the same: `Lz4Stream`, `ZstdStream`, `BrotliCompressionStream`,
 `LzmaStream`, and `ZlibCompressionStream` in raw DEFLATE could then write a file that read back without an

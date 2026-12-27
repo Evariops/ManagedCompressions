@@ -5,6 +5,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Threading;
 using System.Threading.Tasks;
+using ManagedCompressions.Internal;
 using ManagedCompressions.Zstd.Internal;
 
 namespace ManagedCompressions.Zstd;
@@ -80,11 +81,14 @@ public sealed class ZstdStream : Stream
     private int _operation;
 
     /// <summary>
-    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
-    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
-    /// end one that lacks some of its bytes.
+    /// Whether a call failed in its middle, for good. Compressing: the underlying stream threw from a write,
+    /// which took its bytes in part or not at all, or the encoder threw, from an allocation. Nothing more is
+    /// written then: the next writes and flushes throw, and the disposal leaves the output without its end,
+    /// which a reader refuses, rather than end one that lacks some of its bytes. Decompressing: the decoder
+    /// threw, and the next reads do, which would otherwise go on without what it had decoded. Set for the
+    /// time of each such call.
     /// </summary>
-    private bool _outputLost;
+    private bool _broken;
 
     /// <summary>
     /// Compresses into <paramref name="stream"/>, at the default level, or decompresses from it; the stream
@@ -159,7 +163,7 @@ public sealed class ZstdStream : Stream
 
     /// <summary>
     /// Compresses into <paramref name="stream"/> with <paramref name="encoder"/>, which the stream uses from
-    /// its current state, and leaves to its owner.
+    /// its current state, and gives back to its owner reset, once disposed of.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="encoder"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
@@ -191,7 +195,7 @@ public sealed class ZstdStream : Stream
 
     /// <summary>
     /// Decompresses <paramref name="stream"/> with <paramref name="decoder"/>, which the stream uses from
-    /// its current state, and leaves to its owner.
+    /// its current state, and gives back to its owner reset, once disposed of.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="decoder"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
@@ -207,10 +211,10 @@ public sealed class ZstdStream : Stream
     public Stream BaseStream => _stream ?? throw new ObjectDisposedException(nameof(ZstdStream));
 
     /// <inheritdoc/>
-    public override bool CanRead => _stream is not null && _decoder is not null;
+    public override bool CanRead => _decoder is not null && _stream is { CanRead: true };
 
     /// <inheritdoc/>
-    public override bool CanWrite => _stream is not null && _encoder is not null;
+    public override bool CanWrite => _encoder is not null && _stream is { CanWrite: true };
 
     /// <inheritdoc/>
     public override bool CanSeek => false;
@@ -271,6 +275,7 @@ public sealed class ZstdStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
                 if (Decode(buffer, out int written))
@@ -307,6 +312,7 @@ public sealed class ZstdStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
                 OperationStatus status = DecodeInWindow(out ReadOnlyMemory<byte> content);
@@ -340,8 +346,10 @@ public sealed class ZstdStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 OperationStatus status = DecodeInWindow(out ReadOnlyMemory<byte> content);
                 if (!content.IsEmpty)
                 {
@@ -380,6 +388,7 @@ public sealed class ZstdStream : Stream
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = Reading();
+        cancellationToken.ThrowIfCancellationRequested();
         if (buffer.IsEmpty)
         {
             return 0;
@@ -388,6 +397,7 @@ public sealed class ZstdStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
                 if (Decode(buffer.Span, out int written))
@@ -422,6 +432,7 @@ public sealed class ZstdStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             while (true)
             {
                 OperationStatus status = Encode(buffer, out int consumed, out int written);
@@ -455,18 +466,19 @@ public sealed class ZstdStream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = Writing();
+        cancellationToken.ThrowIfCancellationRequested();
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             while (true)
             {
                 OperationStatus status = Encode(buffer.Span, out int consumed, out int written);
                 if (written > 0)
                 {
-                    bool lost = _outputLost;
-                    _outputLost = true;
+                    _broken = true;
                     await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                    _outputLost = lost;
+                    _broken = false;
                     ThrowIfDisposed();
                 }
 
@@ -500,10 +512,11 @@ public sealed class ZstdStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             OperationStatus status;
             do
             {
-                status = Checked(_encoder.Flush(OutputBuffer(), out int written));
+                status = EncodeFlush(out int written);
                 WriteOutput(stream, written);
             }
             while (status != OperationStatus.Done);
@@ -521,6 +534,7 @@ public sealed class ZstdStream : Stream
     {
         ThrowIfDisposed();
         EnsureNoOperation();
+        cancellationToken.ThrowIfCancellationRequested();
         if (_encoder is null)
         {
             return;
@@ -530,16 +544,16 @@ public sealed class ZstdStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             OperationStatus status;
             do
             {
-                status = Checked(_encoder.Flush(OutputBuffer(), out int written));
+                status = EncodeFlush(out int written);
                 if (written > 0)
                 {
-                    bool lost = _outputLost;
-                    _outputLost = true;
+                    _broken = true;
                     await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                    _outputLost = lost;
+                    _broken = false;
                     ThrowIfDisposed();
                 }
             }
@@ -581,7 +595,7 @@ public sealed class ZstdStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && !_broken && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -592,7 +606,7 @@ public sealed class ZstdStream : Stream
                 while (status != OperationStatus.Done);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -622,7 +636,7 @@ public sealed class ZstdStream : Stream
         bool ended = false;
         try
         {
-            if (holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (holds && !_broken && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -636,7 +650,7 @@ public sealed class ZstdStream : Stream
                 while (status != OperationStatus.Done);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -772,7 +786,14 @@ public sealed class ZstdStream : Stream
 
         Return(ref _input);
         Return(ref _output);
-        if (ended)
+        if (_pooledEncoder is null && _pooledDecoder is null)
+        {
+            // Its owner's, given back at rest: left in the middle of a frame, by a lost write or a read that
+            // stopped before the end, it would go on with that frame in the next stream.
+            _encoder?.Reset();
+            _decoder?.Reset();
+        }
+        else if (ended)
         {
             if (_pooledEncoder is { } key)
             {
@@ -804,10 +825,9 @@ public sealed class ZstdStream : Stream
     {
         if (written > 0)
         {
-            bool lost = _outputLost;
-            _outputLost = true;
+            _broken = true;
             stream.Write(_output.AsSpan(0, written));
-            _outputLost = lost;
+            _broken = false;
         }
     }
 
@@ -815,12 +835,31 @@ public sealed class ZstdStream : Stream
     private Span<byte> OutputBuffer() => (_output ??= ArrayPool<byte>.Shared.Rent(OutputSize)).AsSpan(0, OutputSize);
 
     /// <summary><see cref="ZstdEncoder.Compress"/>, not final, into the output buffer.</summary>
-    private OperationStatus Encode(ReadOnlySpan<byte> source, out int consumed, out int written) =>
-        Checked(_encoder!.Compress(source, OutputBuffer(), out consumed, out written, isFinalBlock: false));
+    private OperationStatus Encode(ReadOnlySpan<byte> source, out int consumed, out int written)
+    {
+        _broken = true;
+        OperationStatus status = _encoder!.Compress(source, OutputBuffer(), out consumed, out written, isFinalBlock: false);
+        _broken = false;
+        return Checked(status);
+    }
+
+    /// <summary><see cref="ZstdEncoder.Flush"/>, into the output buffer.</summary>
+    private OperationStatus EncodeFlush(out int written)
+    {
+        _broken = true;
+        OperationStatus status = _encoder!.Flush(OutputBuffer(), out written);
+        _broken = false;
+        return Checked(status);
+    }
 
     /// <summary>The final <see cref="ZstdEncoder.Compress"/>, of nothing more, into the output buffer.</summary>
-    private OperationStatus EndFrame(out int written) =>
-        Checked(_encoder!.Compress(default, OutputBuffer(), out _, out written, isFinalBlock: true));
+    private OperationStatus EndFrame(out int written)
+    {
+        _broken = true;
+        OperationStatus status = _encoder!.Compress(default, OutputBuffer(), out _, out written, isFinalBlock: true);
+        _broken = false;
+        return Checked(status);
+    }
 
     /// <summary>The encoder's status, but its refusal of a content that differs from the source length set.</summary>
     private static OperationStatus Checked(OperationStatus status) =>
@@ -840,8 +879,10 @@ public sealed class ZstdStream : Stream
         written = 0;
         while (true)
         {
+            _broken = true;
             OperationStatus status = _decoder!.Decompress(
                 _input.AsSpan(_inputStart, _inputEnd - _inputStart), buffer.Slice(written), out int consumed, out int wrote);
+            _broken = false;
             _inputStart += consumed;
             written += wrote;
             switch (status)
@@ -888,7 +929,9 @@ public sealed class ZstdStream : Stream
     /// </returns>
     private OperationStatus DecodeInWindow(out ReadOnlyMemory<byte> content)
     {
+        _broken = true;
         OperationStatus status = _decoder!.DecompressInWindow(_input.AsSpan(_inputStart, _inputEnd - _inputStart), out int consumed, out content);
+        _broken = false;
         _inputStart += consumed;
         switch (status)
         {

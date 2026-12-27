@@ -78,11 +78,14 @@ public sealed class Lz4Stream : Stream
     private int _operation;
 
     /// <summary>
-    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
-    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
-    /// end one that lacks some of its bytes.
+    /// Whether a call failed in its middle, for good. Compressing: the underlying stream threw from a write,
+    /// which took its bytes in part or not at all, or the encoder threw, from an allocation. Nothing more is
+    /// written then: the next writes and flushes throw, and the disposal leaves the output without its end,
+    /// which a reader refuses, rather than end one that lacks some of its bytes. Decompressing: the decoder
+    /// threw, and the next reads do, which would otherwise go on without what it had decoded. Set for the
+    /// time of each such call.
     /// </summary>
-    private bool _outputLost;
+    private bool _broken;
 
     /// <summary>
     /// Compresses into <paramref name="stream"/>, with lz4frame's default preferences, or decompresses
@@ -155,7 +158,7 @@ public sealed class Lz4Stream : Stream
 
     /// <summary>
     /// Compresses into <paramref name="stream"/> with <paramref name="encoder"/>, which the stream uses from
-    /// its current state, and leaves to its owner.
+    /// its current state, and gives back to its owner reset, once disposed of.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="encoder"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be written.</exception>
@@ -181,7 +184,7 @@ public sealed class Lz4Stream : Stream
 
     /// <summary>
     /// Decompresses <paramref name="stream"/> with <paramref name="decoder"/>, which the stream uses from
-    /// its current state, and leaves to its owner.
+    /// its current state, and gives back to its owner reset, once disposed of.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="stream"/> or <paramref name="decoder"/> is null.</exception>
     /// <exception cref="ArgumentException"><paramref name="stream"/> cannot be read.</exception>
@@ -197,10 +200,10 @@ public sealed class Lz4Stream : Stream
     public Stream BaseStream => _stream ?? throw new ObjectDisposedException(nameof(Lz4Stream));
 
     /// <inheritdoc/>
-    public override bool CanRead => _stream is not null && _decoder is not null;
+    public override bool CanRead => _decoder is not null && _stream is { CanRead: true };
 
     /// <inheritdoc/>
-    public override bool CanWrite => _stream is not null && _encoder is not null;
+    public override bool CanWrite => _encoder is not null && _stream is { CanWrite: true };
 
     /// <inheritdoc/>
     public override bool CanSeek => false;
@@ -261,6 +264,7 @@ public sealed class Lz4Stream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
                 if (Decode(buffer, out int written))
@@ -298,6 +302,7 @@ public sealed class Lz4Stream : Stream
         byte[]? buffer = null;
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             // Rented once the operation has begun, inside the try that ends it.
             buffer = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
@@ -338,10 +343,12 @@ public sealed class Lz4Stream : Stream
         byte[]? buffer = null;
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             // Rented once the operation has begun, inside the try that ends it.
             buffer = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 bool done = Decode(buffer.AsSpan(0, CopySize), out int written);
                 if (written > 0)
                 {
@@ -384,6 +391,7 @@ public sealed class Lz4Stream : Stream
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = Reading();
+        cancellationToken.ThrowIfCancellationRequested();
         if (buffer.IsEmpty)
         {
             return 0;
@@ -392,6 +400,7 @@ public sealed class Lz4Stream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
                 if (Decode(buffer.Span, out int written))
@@ -425,6 +434,7 @@ public sealed class Lz4Stream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             while (!buffer.IsEmpty)
             {
                 ReadOnlySpan<byte> piece = buffer[..Math.Min(buffer.Length, WriteChunk)];
@@ -462,9 +472,11 @@ public sealed class Lz4Stream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         Stream stream = Writing();
+        cancellationToken.ThrowIfCancellationRequested();
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             while (!buffer.IsEmpty)
             {
                 ReadOnlyMemory<byte> piece = buffer[..Math.Min(buffer.Length, WriteChunk)];
@@ -473,10 +485,9 @@ public sealed class Lz4Stream : Stream
                     OperationStatus status = Encode(piece.Span, out int consumed, out int written);
                     if (written > 0)
                     {
-                        bool lost = _outputLost;
-                        _outputLost = true;
+                        _broken = true;
                         await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                        _outputLost = lost;
+                        _broken = false;
                         ThrowIfDisposed();
                     }
 
@@ -512,10 +523,11 @@ public sealed class Lz4Stream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             OperationStatus status;
             do
             {
-                status = Checked(_encoder.Flush(OutputBuffer(), out int written));
+                status = EncodeFlush(out int written);
                 WriteOutput(stream, written);
             }
             while (status != OperationStatus.Done);
@@ -533,6 +545,7 @@ public sealed class Lz4Stream : Stream
     {
         ThrowIfDisposed();
         EnsureNoOperation();
+        cancellationToken.ThrowIfCancellationRequested();
         if (_encoder is null)
         {
             return;
@@ -542,16 +555,16 @@ public sealed class Lz4Stream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             OperationStatus status;
             do
             {
-                status = Checked(_encoder.Flush(OutputBuffer(), out int written));
+                status = EncodeFlush(out int written);
                 if (written > 0)
                 {
-                    bool lost = _outputLost;
-                    _outputLost = true;
+                    _broken = true;
                     await stream.WriteAsync(_output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                    _outputLost = lost;
+                    _broken = false;
                     ThrowIfDisposed();
                 }
             }
@@ -593,7 +606,7 @@ public sealed class Lz4Stream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && !_broken && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -604,7 +617,7 @@ public sealed class Lz4Stream : Stream
                 while (status != OperationStatus.Done);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -634,7 +647,7 @@ public sealed class Lz4Stream : Stream
         bool ended = false;
         try
         {
-            if (holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (holds && !_broken && _stream is { } stream && _encoder is not null)
             {
                 OperationStatus status;
                 do
@@ -648,7 +661,7 @@ public sealed class Lz4Stream : Stream
                 while (status != OperationStatus.Done);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -778,7 +791,14 @@ public sealed class Lz4Stream : Stream
             Return(ref _input);
             Return(ref _output);
 
-            if (ended)
+            if (_pooledEncoder is null && _pooledDecoder is null)
+            {
+                // Its owner's, given back at rest: left in the middle of a frame, by a lost write or a read that
+                // stopped before the end, it would go on with that frame in the next stream.
+                _encoder?.Reset();
+                _decoder?.Reset();
+            }
+            else if (ended)
             {
                 if (_pooledEncoder is { } encoderKey)
                 {
@@ -807,10 +827,9 @@ public sealed class Lz4Stream : Stream
     {
         if (written > 0)
         {
-            bool lost = _outputLost;
-            _outputLost = true;
+            _broken = true;
             stream.Write(_output.AsSpan(0, written));
-            _outputLost = lost;
+            _broken = false;
         }
     }
 
@@ -826,11 +845,32 @@ public sealed class Lz4Stream : Stream
         return _output.AsSpan(0, _outputSize);
     }
 
-    private OperationStatus Encode(ReadOnlySpan<byte> source, out int consumed, out int written) =>
-        Checked(_encoder!.Compress(source, OutputBuffer(), out consumed, out written, isFinalBlock: false));
+    /// <summary><see cref="Lz4FrameEncoder.Compress"/>, not final, into the output buffer.</summary>
+    private OperationStatus Encode(ReadOnlySpan<byte> source, out int consumed, out int written)
+    {
+        _broken = true;
+        OperationStatus status = _encoder!.Compress(source, OutputBuffer(), out consumed, out written, isFinalBlock: false);
+        _broken = false;
+        return Checked(status);
+    }
 
-    private OperationStatus EndFrame(out int written) =>
-        Checked(_encoder!.Compress(default, OutputBuffer(), out _, out written, isFinalBlock: true));
+    /// <summary><see cref="Lz4FrameEncoder.Flush"/>, into the output buffer.</summary>
+    private OperationStatus EncodeFlush(out int written)
+    {
+        _broken = true;
+        OperationStatus status = _encoder!.Flush(OutputBuffer(), out written);
+        _broken = false;
+        return Checked(status);
+    }
+
+    /// <summary>The final <see cref="Lz4FrameEncoder.Compress"/>, of nothing more, into the output buffer.</summary>
+    private OperationStatus EndFrame(out int written)
+    {
+        _broken = true;
+        OperationStatus status = _encoder!.Compress(default, OutputBuffer(), out _, out written, isFinalBlock: true);
+        _broken = false;
+        return Checked(status);
+    }
 
     private static OperationStatus Checked(OperationStatus status) =>
         status != OperationStatus.InvalidData
@@ -847,8 +887,10 @@ public sealed class Lz4Stream : Stream
         written = 0;
         while (true)
         {
+            _broken = true;
             OperationStatus status = _decoder!.Decompress(
                 _input.AsSpan(_inputStart, _inputEnd - _inputStart), buffer[written..], out int consumed, out int wrote);
+            _broken = false;
             _inputStart += consumed;
             written += wrote;
             switch (status)

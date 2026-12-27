@@ -100,12 +100,14 @@ public sealed class ZlibCompressionStream : Stream
     private bool _operation;
 
     /// <summary>
-    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
-    /// good. Nothing is written after it, by a later write or flush either: the output is left cut short,
-    /// which a reader refuses. In raw DEFLATE, which has no checksum, what came after would be read out of
-    /// step, and one time in fifty or so as a last block that ends the content there, without an error.
+    /// Whether a call failed in its middle, for good. Compressing: the underlying stream threw from a write,
+    /// which took its bytes in part or not at all, or the encoder threw, from an allocation. Nothing more is
+    /// written then: the next writes and flushes throw, and the disposal leaves the output without its end,
+    /// which a reader refuses, rather than end one that lacks some of its bytes. Decompressing: the decoder
+    /// threw, and the next reads do, which would otherwise go on without what it had decoded. Set for the
+    /// time of each such call.
     /// </summary>
-    private bool _outputLost;
+    private bool _broken;
 
     /// <summary>
     /// Compresses into <paramref name="stream"/> at the default level, or decompresses from it.
@@ -195,10 +197,10 @@ public sealed class ZlibCompressionStream : Stream
     public ZlibFormat Format => _decoder?.Format ?? _encoder!.Format;
 
     /// <inheritdoc/>
-    public override bool CanRead => _stream is not null && _decoder is not null;
+    public override bool CanRead => _decoder is not null && _stream is { CanRead: true };
 
     /// <inheritdoc/>
-    public override bool CanWrite => _stream is not null && _encoder is not null;
+    public override bool CanWrite => _encoder is not null && _stream is { CanWrite: true };
 
     /// <inheritdoc/>
     public override bool CanSeek => false;
@@ -242,6 +244,7 @@ public sealed class ZlibCompressionStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
                 if (AwaitsInput)
@@ -277,9 +280,11 @@ public sealed class ZlibCompressionStream : Stream
     {
         Stream stream = EnsureOpen();
         ZlibStreamDecoder decoder = _decoder ?? throw new InvalidOperationException("A compression stream cannot be read.");
+        cancellationToken.ThrowIfCancellationRequested();
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             if (buffer.IsEmpty)
             {
                 return 0;
@@ -328,6 +333,7 @@ public sealed class ZlibCompressionStream : Stream
         byte[]? content = null;
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             // Rented once the operation has begun, inside the try that ends it.
             content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
@@ -371,10 +377,12 @@ public sealed class ZlibCompressionStream : Stream
         byte[]? content = null;
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             // Rented once the operation has begun, inside the try that ends it.
             content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (AwaitsInput)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
@@ -426,16 +434,19 @@ public sealed class ZlibCompressionStream : Stream
         Begin();
         try
         {
-            _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            RentOutput();
             while (!buffer.IsEmpty)
             {
+                _broken = true;
                 encoder.Compress(buffer, _buffer.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
+                _broken = false;
                 buffer = buffer[consumed..];
-                if (written > 0 && !_outputLost)
+                if (written > 0)
                 {
-                    _outputLost = true;
+                    _broken = true;
                     stream.Write(_buffer, 0, written);
-                    _outputLost = false;
+                    _broken = false;
                 }
             }
         }
@@ -458,19 +469,23 @@ public sealed class ZlibCompressionStream : Stream
     {
         Stream stream = EnsureOpen();
         ZlibStreamEncoder encoder = _encoder ?? throw new InvalidOperationException("A decompression stream cannot be written.");
+        cancellationToken.ThrowIfCancellationRequested();
         Begin();
         try
         {
-            _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            RentOutput();
             while (!buffer.IsEmpty)
             {
+                _broken = true;
                 encoder.Compress(buffer.Span, _buffer.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
+                _broken = false;
                 buffer = buffer[consumed..];
-                if (written > 0 && !_outputLost)
+                if (written > 0)
                 {
-                    _outputLost = true;
+                    _broken = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                    _outputLost = false;
+                    _broken = false;
                     ThrowIfDisposed();
                 }
             }
@@ -496,16 +511,19 @@ public sealed class ZlibCompressionStream : Stream
         Begin();
         try
         {
-            byte[] buffer = _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            byte[] buffer = RentOutput();
             OperationStatus status;
             do
             {
+                _broken = true;
                 status = encoder.Flush(buffer.AsSpan(0, BufferSize), out int written);
-                if (written > 0 && !_outputLost)
+                _broken = false;
+                if (written > 0)
                 {
-                    _outputLost = true;
+                    _broken = true;
                     stream.Write(buffer, 0, written);
-                    _outputLost = false;
+                    _broken = false;
                 }
             }
             while (status == OperationStatus.DestinationTooSmall);
@@ -522,6 +540,7 @@ public sealed class ZlibCompressionStream : Stream
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
         if (_encoder is null || _stream is not { } stream)
         {
             return;
@@ -530,16 +549,19 @@ public sealed class ZlibCompressionStream : Stream
         Begin();
         try
         {
-            _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            RentOutput();
             OperationStatus status;
             do
             {
+                _broken = true;
                 status = _encoder.Flush(_buffer.AsSpan(0, BufferSize), out int written);
-                if (written > 0 && !_outputLost)
+                _broken = false;
+                if (written > 0)
                 {
-                    _outputLost = true;
+                    _broken = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                    _outputLost = false;
+                    _broken = false;
                     ThrowIfDisposed();
                 }
             }
@@ -569,14 +591,16 @@ public sealed class ZlibCompressionStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && !_broken && _stream is { } stream && _encoder is not null)
             {
                 // The stream's end: its last block and its trailer.
-                _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+                RentOutput();
                 OperationStatus status;
                 do
                 {
+                    _broken = true;
                     status = _encoder.Compress([], _buffer.AsSpan(0, BufferSize), out _, out int written, isFinalBlock: true);
+                    _broken = false;
                     if (written > 0)
                     {
                         stream.Write(_buffer, 0, written);
@@ -585,7 +609,7 @@ public sealed class ZlibCompressionStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -615,13 +639,15 @@ public sealed class ZlibCompressionStream : Stream
         bool ended = false;
         try
         {
-            if (holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (holds && !_broken && _stream is { } stream && _encoder is not null)
             {
-                _buffer ??= ArrayPool<byte>.Shared.Rent(BufferSize);
+                RentOutput();
                 OperationStatus status;
                 do
                 {
+                    _broken = true;
                     status = _encoder.Compress([], _buffer.AsSpan(0, BufferSize), out _, out int written, isFinalBlock: true);
+                    _broken = false;
                     if (written > 0)
                     {
                         await stream.WriteAsync(_buffer.AsMemory(0, written)).ConfigureAwait(false);
@@ -630,7 +656,7 @@ public sealed class ZlibCompressionStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -654,6 +680,20 @@ public sealed class ZlibCompressionStream : Stream
 
             await base.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The output buffer, rented when a write first needs it: a rental that fails loses that write's content.</summary>
+    [MemberNotNull(nameof(_buffer))]
+    private byte[] RentOutput()
+    {
+        if (_buffer is null)
+        {
+            _broken = true;
+            _buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+            _broken = false;
+        }
+
+        return _buffer;
     }
 
     /// <summary>
@@ -865,7 +905,9 @@ public sealed class ZlibCompressionStream : Stream
             _memberEnded = false;
         }
 
+        _broken = true;
         OperationStatus status = decoder.Decompress(_buffer.AsSpan(_inputStart, _inputEnd - _inputStart), buffer, out int consumed, out written);
+        _broken = false;
         if (status == OperationStatus.InvalidData && ahead && written > 0)
         {
             // The input stays: the decoder takes no more of it, and refuses it again at the next read.

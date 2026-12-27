@@ -12,7 +12,7 @@ public sealed class UnderlyingFailureTests
     [Theory]
     [InlineData(CompressionLevel.Fastest, ZlibFormat.Gzip)]
     [InlineData(CompressionLevel.Optimal, ZlibFormat.Zlib)]
-    public Task A_flush_the_underlying_stream_interrupts_is_finished_by_the_next_call(CompressionLevel level, ZlibFormat format) =>
+    public Task A_flush_the_underlying_stream_interrupts_goes_on_only_if_nothing_is_lost(CompressionLevel level, ZlibFormat format) =>
         ManagedCompressions.Tests.UnderlyingFailures.CheckAsync(
             s => new ZlibCompressionStream(s, level, format, leaveOpen: true), s => new ZlibCompressionStream(s, CompressionMode.Decompress, format), $"ZlibCompressionStream, {level}, {format}");
 
@@ -51,14 +51,32 @@ public sealed class UnderlyingFailureTests
         underlying.Fails = false;
         for (int i = 0; i < 5; i++)
         {
-            stream.Write(content);
-            stream.Flush();
+            Assert.Throws<IOException>(() => stream.Write(content));
+            Assert.Throws<IOException>(stream.Flush);
         }
 
         stream.Dispose();
         Assert.True(before > 0);
         Assert.Equal(before, underlying.Length);
     }
+
+    [Fact]
+    public Task A_cancelled_call_throws_and_does_nothing() => ManagedCompressions.Tests.Cancellations.CheckAsync(
+        s => new ZlibCompressionStream(s, CompressionLevel.Optimal, ZlibFormat.Gzip, leaveOpen: true), s => new ZlibCompressionStream(s, CompressionMode.Decompress, ZlibFormat.Gzip));
+
+    [Theory]
+    [InlineData(CompressionLevel.Fastest, ZlibFormat.Deflate)]
+    [InlineData(CompressionLevel.Optimal, ZlibFormat.Deflate)]
+    [InlineData(CompressionLevel.Optimal, ZlibFormat.Gzip)]
+    public Task A_content_that_met_no_memory_is_not_left_out_of_a_whole_file(CompressionLevel level, ZlibFormat format) => ManagedCompressions.Tests.StreamsOutOfMemory.CheckWriterAsync(
+        64,
+        s => new ZlibCompressionStream(s, level, format, leaveOpen: true),
+        s => new ZlibCompressionStream(s, CompressionMode.Decompress, format),
+        kibibytes: 1000);
+
+    [Fact]
+    public void A_stream_over_a_closed_one_neither_reads_nor_writes() => ManagedCompressions.Tests.UnderlyingFailures.CheckClosedUnderlying(
+        s => new ZlibCompressionStream(s, CompressionMode.Compress, ZlibFormat.Zlib), s => new ZlibCompressionStream(s, CompressionMode.Decompress, ZlibFormat.Zlib));
 
     /// <summary>A stream whose writes throw while <see cref="Fails"/>, having taken nothing.</summary>
     private sealed class OneFailure : MemoryStream
