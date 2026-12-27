@@ -65,6 +65,50 @@ public sealed class DecompressorTests
         }
     }
 
+    /// <summary>
+    /// <see cref="ZlibDecompressor.TryDecompress"/> answers as .NET 11's does, but for an empty content into an
+    /// empty destination: it fits, and .NET's looks at no source when it has no room.
+    /// </summary>
+    [Theory]
+    [InlineData(ZlibFormat.Deflate)]
+    [InlineData(ZlibFormat.Zlib)]
+    [InlineData(ZlibFormat.Gzip)]
+    public void TryDecompress_answers_as_dotnets_and_an_empty_content_needs_no_room(ZlibFormat format)
+    {
+        var decompressor = new ZlibDecompressor(format);
+        byte[] empty = NativeZlib.Compress([], 6, format);
+        Assert.True(decompressor.TryDecompress(empty, [], out int written));
+        Assert.Equal(0, written);
+
+#if NET11_0_OR_GREATER
+        foreach (int size in new[] { 0, 1, 3 })
+        {
+            byte[] stream = NativeZlib.Compress(new byte[size], 6, format);
+            foreach (byte[] source in new[] { stream, stream[..^1], [.. stream, 9], [] })
+            {
+                for (int room = 0; room <= size + 1; room++)
+                {
+                    if (room == 0 && source == stream && size == 0)
+                    {
+                        continue;
+                    }
+
+                    byte[] theirs = new byte[room];
+                    bool expected = format switch
+                    {
+                        ZlibFormat.Deflate => System.IO.Compression.DeflateDecoder.TryDecompress(source, theirs, out written),
+                        ZlibFormat.Zlib => System.IO.Compression.ZLibDecoder.TryDecompress(source, theirs, out written),
+                        _ => System.IO.Compression.GZipDecoder.TryDecompress(source, theirs, out written),
+                    };
+                    string what = $"{format}, {size} bytes, a source of {source.Length}, room for {room}";
+                    Assert.True(expected == decompressor.TryDecompress(source, new byte[room], out int ours), what);
+                    Assert.True(written == ours, what);
+                }
+            }
+        }
+#endif
+    }
+
     [Theory]
     [InlineData(ZlibFormat.Deflate)]
     [InlineData(ZlibFormat.Zlib)]

@@ -124,8 +124,9 @@ distance too far back", and so on). It is `ZlibError.None` after a call that ret
 stream breaks several rules, it is the first one in the stream's order, and a code is checked before
 the room it needs, as zlib-ng checks them.
 
-`TryDecompress(source, destination, out written)` is the same call as .NET 11's `TryDecompress`, true when
-the source is one whole stream and it decodes.
+`TryDecompress(source, destination, out written)` answers as .NET 11's `TryDecompress`: true when the source
+is one whole stream and it decodes. They differ on an empty content, which needs no room: it decodes into
+an empty destination, where .NET's returns false whatever the source.
 
 Like .NET's decoders, it takes no preset dictionary (a zlib stream that asks for one is refused with
 `ZlibError.NeedDictionary`), and a gzip stream is one member.

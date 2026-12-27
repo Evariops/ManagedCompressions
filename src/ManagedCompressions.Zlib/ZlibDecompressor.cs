@@ -107,7 +107,8 @@ public sealed class ZlibDecompressor
     /// <summary>
     /// Decompresses <paramref name="source"/>, which must be one whole stream and nothing else, into the
     /// start of <paramref name="destination"/>, as .NET 11's <c>ZLibDecoder.TryDecompress</c> does: false
-    /// when the stream is truncated, invalid, followed by other data, or does not fit.
+    /// when the stream is truncated, invalid, followed by other data, or does not fit. An empty content fits
+    /// in an empty destination, for which .NET's returns false whatever the source.
     /// </summary>
     public bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
     {
