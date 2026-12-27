@@ -68,5 +68,5 @@ pull request has, and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set, 
 | The largest LZMA2 dictionary fed more input than it holds | about 12 GiB |
 | A Zstandard dictionary of 700 MiB, larger than libzstd's chunk, loaded at a high index | about 3 GiB |
 | Zstandard's parallel compression with an overlap of 2 GiB, against libzstd with threads | about 4 GiB |
-| zlib sources of the largest array, compressed in one call at levels 1, 3, 6 and 9 | about 2 GiB |
+| zlib sources of the largest array, compressed in one call at levels 1, 2, 3, 6 and 9 | about 2 GiB |
 | zlib stored blocks of more than 2 GiB, refused without a byte written past the destination | about 4 GiB |

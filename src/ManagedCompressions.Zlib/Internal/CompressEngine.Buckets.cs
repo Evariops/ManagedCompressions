@@ -69,8 +69,9 @@ internal sealed unsafe partial class CompressEngine
         {
             Gathered block = OpenBlock();
 
-            // The position p of the tables is at start + p; those below lowest are of the streams before.
-            var window = new BucketWindow { Start = src - _base, End = src + end, Lowest = (uint)_base, MaxDistance = (uint)_maxDistance };
+            // The position p of the tables is at start + p; those below lowest are of the streams before. Once a
+            // source near 2 GiB has had its positions brought down, its start is below 0, and they are at 0 at least.
+            var window = new BucketWindow { Start = src - _base, End = src + end, Lowest = (uint)Math.Max(_base, 0), MaxDistance = (uint)_maxDistance };
 
             // No earlier than the position: a pointer before an empty input's, null, would be past every other.
             byte* limit = src + Math.Max(position, Math.Min(stop, end - SearchMargin));

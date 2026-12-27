@@ -127,6 +127,7 @@ internal sealed unsafe partial class CompressEngine
         _hashShift = 32 - hashBits;
         _three = Config.ThreeBytes ? new int[1 << ThreeTableBits] : null;
         _maxDistance = (1 << WindowLog) - 1;
+        PositionLimit = int.MaxValue - (2 << WindowLog);
         _base = FirstBase;
         ClearQuick(int.MaxValue);
     }
@@ -148,9 +149,10 @@ internal sealed unsafe partial class CompressEngine
 
     /// <summary>
     /// The bound of the positions in the tables during a one-shot compression: what the stream after adds
-    /// to <see cref="_base"/>, the window and a byte, then still fits in an <see cref="int"/>.
+    /// to <see cref="_base"/>, the window and a byte, then still fits in an <see cref="int"/>. The tests
+    /// lower it, for a source to get there in kilobytes instead of 2 GiB.
     /// </summary>
-    private int PositionLimit => int.MaxValue - (2 << WindowLog);
+    internal int PositionLimit { get; set; }
 
     /// <summary>
     /// Compresses <paramref name="source"/> into one whole stream at the start of
@@ -181,7 +183,7 @@ internal sealed unsafe partial class CompressEngine
     /// </summary>
     private void MakeRoom(int length)
     {
-        if (_base <= int.MaxValue - length - (2 << WindowLog))
+        if (_base <= PositionLimit - length)
         {
             return;
         }
@@ -247,9 +249,10 @@ internal sealed unsafe partial class CompressEngine
             int stop;
             do
             {
-                // A source near int.MaxValue bytes long takes the positions past PositionLimit: they
-                // are brought down on the way, and the block goes on where the search stopped.
-                if ((long)position + _base > PositionLimit)
+                // A source near int.MaxValue bytes long takes the positions to PositionLimit: they are
+                // brought down there, and the block goes on where the search stopped: right at the limit,
+                // or past it by a match.
+                if ((long)position + _base >= PositionLimit)
                 {
                     Rebase(position + _base);
                 }
