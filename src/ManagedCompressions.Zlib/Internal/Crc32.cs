@@ -139,8 +139,9 @@ internal static class Crc32
         Vector128<ulong> x4 = Load128(data, 48);
         int i = 64;
 
+        // Against the start of the last step: near 2 GiB, i and a step are more than an int holds.
         Vector128<ulong> k = Vector128.Create(K512Low, K512High);
-        for (; i + 64 <= data.Length; i += 64)
+        for (; i <= data.Length - 64; i += 64)
         {
             x1 = Fold(x1, k) ^ Load128(data, i);
             x2 = Fold(x2, k) ^ Load128(data, i + 16);
@@ -152,7 +153,7 @@ internal static class Crc32
         x1 = Fold(x1, k) ^ x2;
         x1 = Fold(x1, k) ^ x3;
         x1 = Fold(x1, k) ^ x4;
-        for (; i + 16 <= data.Length; i += 16)
+        for (; i <= data.Length - 16; i += 16)
         {
             x1 = Fold(x1, k) ^ Load128(data, i);
         }
@@ -174,8 +175,9 @@ internal static class Crc32
         Vector512<ulong> x4 = Load512(data, 192);
         int i = 256;
 
+        // Against the start of the last step, as in Fold128.
         Vector512<ulong> k = Vector512.Create(Vector128.Create(K2048Low, K2048High));
-        for (; i + 256 <= data.Length; i += 256)
+        for (; i <= data.Length - 256; i += 256)
         {
             x1 = Fold(x1, k) ^ Load512(data, i);
             x2 = Fold(x2, k) ^ Load512(data, i + 64);
@@ -187,7 +189,7 @@ internal static class Crc32
         x1 = Fold(x1, k) ^ x2;
         x1 = Fold(x1, k) ^ x3;
         x1 = Fold(x1, k) ^ x4;
-        for (; i + 64 <= data.Length; i += 64)
+        for (; i <= data.Length - 64; i += 64)
         {
             x1 = Fold(x1, k) ^ Load512(data, i);
         }
