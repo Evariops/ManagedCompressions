@@ -20,6 +20,10 @@ namespace ManagedCompressions.Lz4.Internal;
 /// work, then reads how many are running. Both writes are full fences, so that one of the two sees the
 /// other: no helper is in the work once <see cref="Close"/> has seen none.
 /// </para>
+/// <para>
+/// Nothing interrupts the waits (<see cref="Uninterrupted"/>): a caller interrupted meanwhile finds it out
+/// at its next wait, once the memory is its own again.
+/// </para>
 /// <para>Nothing is allocated once made.</para>
 /// </remarks>
 internal abstract class SharedWork : IThreadPoolWorkItem
@@ -123,7 +127,7 @@ internal abstract class SharedWork : IThreadPoolWorkItem
             _progress.Reset();
             if (Volatile.Read(ref _states[group]) == Unfinished)
             {
-                _progress.Wait();
+                Uninterrupted.Wait(_progress);
             }
         }
 
@@ -151,7 +155,7 @@ internal abstract class SharedWork : IThreadPoolWorkItem
             _progress.Reset();
             if (Volatile.Read(ref _running) != 0)
             {
-                _progress.Wait();
+                Uninterrupted.Wait(_progress);
             }
         }
     }
@@ -194,14 +198,14 @@ internal abstract class SharedWork : IThreadPoolWorkItem
                 }
 
                 Volatile.Write(ref _states[group], state);
-                _progress.Set();
+                Uninterrupted.Set(_progress);
             }
         }
         finally
         {
             if (Interlocked.Decrement(ref _running) == 0)
             {
-                _progress.Set();
+                Uninterrupted.Set(_progress);
             }
         }
     }
