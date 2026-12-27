@@ -287,6 +287,38 @@ public sealed class JobCompressionTests
         Corpus.AssertSameBytes(expected, output.AsSpan(0, parallel), name + " in parallel");
     }
 
+    /// <summary>
+    /// A dictionary and the long-distance matcher asked for: the first job loads the dictionary with the
+    /// parameters of the frame's window, which the matcher widens, on a worker as on the compressor itself.
+    /// </summary>
+    [Theory]
+    [InlineData("json", "raw", 16)]
+    [InlineData("text", "trained", 16)]
+    [InlineData("mixed", "raw", 18)]
+    [InlineData("text", "raw", 19)]
+    public async Task Compresses_like_libzstd_with_workers_a_dictionary_and_the_long_distance_matcher(string kind, string type, int level)
+    {
+        LibzstdMt? libzstd = LibzstdMt.Instance;
+        Assert.SkipWhen(libzstd is null, "libzstd with threads is not built: tools/native-ref/build.sh mt");
+        byte[] dictionary = Dictionaries.Get(kind, type).Bytes;
+        byte[] data = DataKinds.Generate(kind, 5_000_000);
+        byte[] expected = libzstd!.Compress(data, level, workers: 2, longDistance: true, dictionary: dictionary);
+        string name = $"{kind}/{type}/L{level}";
+
+        var compressor = new ZstdCompressor(new ZstdCompressionOptions { Level = level, Dictionary = dictionary, LongDistanceMatching = true });
+        byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(data.Length)];
+        Assert.Equal(OperationStatus.Done, compressor.CompressInJobs(data, output, out int written));
+        Corpus.AssertSameBytes(expected, output.AsSpan(0, written), name);
+
+        Array.Clear(output);
+        written = await compressor.CompressAsync(data, output, 3, TestContext.Current.CancellationToken);
+        Corpus.AssertSameBytes(expected, output.AsSpan(0, written), name + " in parallel");
+
+        byte[] decoded = new byte[data.Length];
+        Assert.Equal(OperationStatus.Done, new ZstdDecompressor(dictionary).Decompress(output.AsSpan(0, written), decoded, out _, out int size));
+        Corpus.AssertSameBytes(data, decoded.AsSpan(0, size), name);
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(19)]
