@@ -206,7 +206,7 @@ internal sealed unsafe class LzmaSymbolDecoder
         LzmaFlags flags = LzmaFlags.None)
     {
         consumed = 0;
-        SymbolState s = new() { State = _state, Rep0 = _rep0, Rep1 = _rep1, Rep2 = _rep2, Rep3 = _rep3, Position = position };
+        SymbolState s = new() { State = _state, Rep0 = _rep0, Rep1 = _rep1, Rep2 = _rep2, Rep3 = _rep3, Position = position, InputEnd = inputEnd };
         if ((flags & LzmaFlags.Resume) != 0)
         {
             s.Range = _range;
@@ -268,10 +268,16 @@ internal sealed unsafe class LzmaSymbolDecoder
         {
             while (true)
             {
+                // SAFETY: a symbol starts before fastEnd, InputRequired bytes at least from the end of what may
+                // be read, and reads no more than those. Its bits read a byte at a time, going past each: where
+                // they stop is the end of all they read.
+                Bounds.Before(fastEnd - 1, InputRequired, s.InputEnd);
+
                 // All but the first symbol after a dictionary reset and the one past the output's end.
                 if (s.Input < fastEnd && s.Position < fastLimit && s.Position != firstByte)
                 {
                     SymbolStop stop = DecodeSymbols(probs, ref s, fastEnd, fastLimit, limit, origin, dictionarySize, historyStart);
+                    Bounds.Before(s.Input, 0, s.InputEnd);
                     if (inTail && s.Input > realEnd)
                     {
                         // The last symbol read past the input: whatever it decoded to, it does not count.
@@ -316,6 +322,7 @@ internal sealed unsafe class LzmaSymbolDecoder
 
                         switchConsumed = (nint)(s.Input - input);
                         s.Input = tail;
+                        s.InputEnd = tail + _tail.Length;
                         realEnd = tail + Math.Max(left, 0);
                         fastEnd = realEnd + 1;
                         inTail = true;
@@ -370,6 +377,7 @@ internal sealed unsafe class LzmaSymbolDecoder
                     length = (nint)DecodeRepeat(probs, posState, ref s);
                 }
 
+                Bounds.Before(s.Input, 0, s.InputEnd);
                 if (inTail && s.Input > realEnd)
                 {
                     status = LzmaStatus.InputEnd;
@@ -472,6 +480,9 @@ internal sealed unsafe class LzmaSymbolDecoder
 
         /// <summary>Where the last symbol of <see cref="DecodeSymbols"/> starts.</summary>
         public byte* SymbolStart;
+
+        /// <summary>Where the bytes that <see cref="Input"/> may read end, for the assertions: the input's end, or the tail's.</summary>
+        public byte* InputEnd;
     }
 
     /// <summary>
@@ -547,6 +558,7 @@ internal sealed unsafe class LzmaSymbolDecoder
             }
 
             s.Position = pos + length;
+            Bounds.Within(pos, length + CopyExcess, pos, limit);
             CopyMatch(pos, from, length, distance);
         }
         while (s.Input < fastEnd && s.Position < fastLimit);
@@ -575,10 +587,12 @@ internal sealed unsafe class LzmaSymbolDecoder
         byte* end = pos + count;
         if (distance >= 15)
         {
+            Bounds.Before(pos, 32, end + CopyExcess);
             Vector128.Store(Vector128.Load(from), pos);
             Vector128.Store(Vector128.Load(from + 16), pos + 16);
             for (nint i = 32; i < count; i += 16)
             {
+                Bounds.Before(pos + i, 16, end + CopyExcess);
                 Vector128.Store(Vector128.Load(from + i), pos + i);
             }
         }
@@ -586,6 +600,7 @@ internal sealed unsafe class LzmaSymbolDecoder
         {
             do
             {
+                Bounds.Before(pos, 8, end + CopyExcess);
                 Unsafe.WriteUnaligned(pos, Unsafe.ReadUnaligned<ulong>(from));
                 pos += 8;
                 from += 8;
@@ -1033,6 +1048,7 @@ internal sealed unsafe class LzmaSymbolDecoder
                     // The range is normalized again before each bit that finds it low: `bytes` times. The four
                     // bytes read lie within what a symbol may read, InputRequired: at most 15 are read before
                     // them, for 18 bits of at most 6.05 bits of input each and 8 halvings.
+                    Bounds.Before(inp, sizeof(uint), s.InputEnd);
                     int bytes = (direct + BitOperations.LeadingZeroCount((uint)range) - 1) >> 3;
                     ulong next = BinaryPrimitives.ReverseEndianness(Unsafe.ReadUnaligned<uint>(inp));
                     ulong value = (code << (8 * bytes)) | (next >> (32 - (8 * bytes)));
