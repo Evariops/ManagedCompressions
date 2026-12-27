@@ -87,7 +87,7 @@ internal static unsafe class ZstdTargets
     private static readonly ZstdDecompressor PlainReadAhead = new() { ForcedReaders = 0 };
     private static readonly ZstdDecompressor PreparedReadAhead = new(Dictionary) { ForcedReaders = 0 };
     private static readonly ZSTD_DDict_s* NativeDictionary = Native.ZstdDecompressionDictionary(Dictionary);
-    private static readonly Dictionary<(int Level, bool Dictionary), ZstdCompressor> Compressors = [];
+    private static readonly Dictionary<(int Level, bool Dictionary, bool Variant), ZstdCompressor> Compressors = [];
     private static readonly Dictionary<int, nint> NativeCompressionDictionaries = [];
 
     /// <summary>The window limit of the streaming decoders that bit 5 of the stream target's flags picks.</summary>
@@ -486,9 +486,15 @@ internal static unsafe class ZstdTargets
 
     /// <summary>
     /// <c>[level][flags][content]</c>. The level is <c>level % 30 - 7</c>, from -7 to 22. Flags: bit 0,
-    /// a checksum; bit 1, the dictionary. The frame must be libzstd's, byte for byte, and decode back.
-    /// The compressors are reused from input to input, as an application reuses them.
+    /// a checksum; bit 1, the dictionary; bit 2, with the dictionary, one prepared once and shared
+    /// (<see cref="ZstdDictionary"/>), without it, long distance matching; bits 4 to 7 all set, a longer
+    /// content cut into jobs as well (<see cref="Jobs"/>). The frame must be libzstd's, byte for byte, and
+    /// decode back. The compressors are reused from input to input, as an application reuses them.
     /// </summary>
+    /// <remarks>
+    /// Long distance matching is refused where it is not implemented, at the levels whose parser is not an
+    /// optimal one for the content's size: nothing to compare then.
+    /// </remarks>
     public static void Compress(ReadOnlySpan<byte> input)
     {
         if (input.Length < 2)
@@ -499,15 +505,45 @@ internal static unsafe class ZstdTargets
         int level = (input[0] % 30) - 7;
         bool checksum = (input[1] & 1) != 0;
         bool dictionary = (input[1] & 2) != 0;
+        bool variant = (input[1] & 4) != 0;
+        bool longDistance = variant && !dictionary;
         ReadOnlySpan<byte> content = input[2..];
 
-        if (!Compressors.TryGetValue((level, dictionary), out ZstdCompressor? compressor))
+        if (!Compressors.TryGetValue((level, dictionary, variant), out ZstdCompressor? compressor))
         {
-            compressor = dictionary ? new ZstdCompressor(level, Dictionary) : new ZstdCompressor(level);
-            Compressors.Add((level, dictionary), compressor);
+            compressor = CreateCompressor(level, dictionary, variant);
+            Compressors.Add((level, dictionary, variant), compressor);
         }
 
         compressor.AppendChecksum = checksum;
+        try
+        {
+            CompressAlone(content, level, checksum, dictionary, longDistance, compressor);
+            if (input[1] >> 4 == 15)
+            {
+                // Its own compressor: each of the threads holds tables for the longer content, which the
+                // compressors kept for every level and flag would add up past libFuzzer's memory limit.
+                ZstdCompressor inJobs = CreateCompressor(level, dictionary, variant);
+                inJobs.AppendChecksum = checksum;
+                Jobs(content, level, dictionary, inJobs);
+            }
+        }
+        catch (NotSupportedException) when (longDistance)
+        {
+        }
+    }
+
+    private static ZstdCompressor CreateCompressor(int level, bool dictionary, bool variant) => (dictionary, variant) switch
+    {
+        (true, true) => new(new ZstdCompressionOptions { PreparedDictionary = ZstdDictionary.Create(Dictionary, level) }),
+        (true, false) => new(level, Dictionary),
+        (false, true) => new(new ZstdCompressionOptions { Level = level, LongDistanceMatching = true }),
+        _ => new(level),
+    };
+
+    /// <summary>The content into one frame, libzstd's.</summary>
+    private static void CompressAlone(ReadOnlySpan<byte> content, int level, bool checksum, bool dictionary, bool longDistance, ZstdCompressor compressor)
+    {
         Span<byte> src = Source.AtEnd(content.Length);
         content.CopyTo(src);
         Span<byte> dst = Destination.AtEnd(ZstdCompressor.GetMaxCompressedLength(content.Length));
@@ -517,10 +553,10 @@ internal static unsafe class ZstdTargets
         }
 
         byte[] frame = dst[..written].ToArray();
-        byte[] expected = Native.ZstdCompress(content, level, checksum, dictionary ? NativeCompressionDictionary(level) : null);
+        byte[] expected = Native.ZstdCompress(content, level, checksum, dictionary ? NativeCompressionDictionary(level) : null, longDistance: longDistance);
         if (!expected.AsSpan().SequenceEqual(frame))
         {
-            throw new FuzzFailure($"level {level}, checksum {checksum}, dictionary {dictionary}: {frame.Length} bytes where libzstd writes {expected.Length}");
+            throw new FuzzFailure($"level {level}, checksum {checksum}, dictionary {dictionary}, long distance {longDistance}: {frame.Length} bytes where libzstd writes {expected.Length}");
         }
 
         Span<byte> back = Destination.AtEnd(content.Length);
@@ -529,6 +565,39 @@ internal static unsafe class ZstdTargets
             || consumed != frame.Length || written != content.Length || !back.SequenceEqual(content))
         {
             throw new FuzzFailure($"level {level}: the frame does not decode back ({decoder.LastError})");
+        }
+    }
+
+    /// <summary>
+    /// The content stretched to 1.2 MiB, over the least that is cut into jobs, in jobs of 512 KiB which
+    /// overlap by an eighth of the window at every level: first on this thread, whose coverage libFuzzer
+    /// follows, then on three, which must write the same frame. libzstd decodes it to the content; the one
+    /// without threads that these targets are compared with writes no such frame, so the bytes are left to
+    /// the tests of the jobs.
+    /// </summary>
+    private static void Jobs(ReadOnlySpan<byte> content, int level, bool dictionary, ZstdCompressor compressor)
+    {
+        byte[] whole = Stretched.Create(content, 1_200 << 10);
+        byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(whole.Length)];
+        byte[] shared = new byte[output.Length];
+        compressor.JobSizeOverride = 512 << 10;
+        compressor.OverlapLogOverride = 6;
+        if (compressor.CompressInJobs(whole, output, out int written) != OperationStatus.Done)
+        {
+            throw new FuzzFailure($"level {level}, in jobs: over the bound");
+        }
+
+        ReadOnlySpan<byte> frame = output.AsSpan(0, written);
+        int decoded = Native.ZstdDecompress(frame, Expected, dictionary ? NativeDictionary : null, out int frameSize);
+        if (decoded != whole.Length || frameSize != written || !whole.AsSpan().SequenceEqual(Expected.AsSpan(0, decoded)))
+        {
+            throw new FuzzFailure($"level {level}, in jobs: libzstd decodes {decoded} bytes from {frameSize} of {written}, or other ones");
+        }
+
+        int size = compressor.CompressAsync(whole, shared, 3).AsTask().GetAwaiter().GetResult();
+        if (!frame.SequenceEqual(shared.AsSpan(0, size)))
+        {
+            throw new FuzzFailure($"level {level}, in jobs: {size} bytes on three threads, {written} on one, or other ones");
         }
     }
 
@@ -805,6 +874,13 @@ internal static unsafe class ZstdTargets
                 yield return [(byte)(level + 7), (byte)(seed & 3), .. content];
                 seed++;
             }
+
+            // The prepared dictionary, long distance matching, and each in jobs.
+            byte[] small = DataKinds.Generate(kind, 5000, seed);
+            yield return [(byte)(levels[seed % levels.Length] + 7), 6, .. small];
+            yield return [19 + 7, 4, .. small];
+            yield return [(byte)(levels[seed % levels.Length] + 7), (byte)(0xF0 | (seed & 3)), .. small];
+            yield return [19 + 7, 0xF4, .. small];
         }
     }
 
