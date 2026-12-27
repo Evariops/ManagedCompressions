@@ -66,6 +66,7 @@ pull request has, and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set, 
 | LZ4 frames of linked blocks past 2 GiB, past the positions the high levels count, against lz4 | little, but a minute |
 | Brotli streams of 5 GiB, past the positions the encoder counts on 32 bits, against brotli | little, but some minutes |
 | The largest LZMA2 dictionary fed more input than it holds | about 12 GiB |
+| An XZ stream of more than 4 GiB in one block, past the positions the match finders count on 32 bits | little, but some minutes |
 | A Zstandard dictionary of 700 MiB, larger than libzstd's chunk, loaded at a high index | about 3 GiB |
 | Zstandard's parallel compression with an overlap of 2 GiB, against libzstd with threads | about 4 GiB |
 | zlib sources of the largest array, compressed in one call at levels 1, 3, 6 and 9 | about 2 GiB |

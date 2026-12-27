@@ -145,7 +145,9 @@ internal sealed unsafe partial class LzWindow
         fixed (ulong* nodes = _aheadNodes)
         fixed (TreeWalk* walks = _treeWalks)
         {
-            byte* window = buffer - Offset;
+            // Where position 0 would be. Not buffer - Offset: past 4 GiB of input the positions have been
+            // brought back (Normalize), and Offset with them, below zero: it wraps around in its 32 bits.
+            byte* window = buffer + ReadPos - start;
             HashAhead(window + start, tried, hash, hashes);
             count = BeginWalks(window, start, tried, hash, hashes, son, matches, nodes, walks);
             WalkTrees(window, start - CyclicPos, count, son, walks);
