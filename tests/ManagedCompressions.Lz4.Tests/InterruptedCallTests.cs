@@ -97,6 +97,62 @@ public sealed class InterruptedCallTests
         }
     });
 
+    /// <summary>
+    /// The content checksum on another thread, of linked blocks, which nothing else shares: a call that
+    /// leaves the frame in its middle, then one that ends it; and a decoder reset after either reads a valid
+    /// frame.
+    /// </summary>
+    [Fact]
+    public void An_interrupted_decoder_waits_for_the_content_checksum() => OnItsOwnThread(() =>
+    {
+        byte[] data = Lz4FrameEncoderTests.Record(new Random(83_000), 12 << 20);
+        var compressor = new Lz4FrameCompressor(new Lz4FrameCompressionOptions { BlockSize = Lz4BlockSize.Max1MB, ContentChecksum = true });
+        byte[] frame = new byte[compressor.GetMaxCompressedLength(data.Length)];
+        frame = frame[..compressor.Compress(data, frame)];
+        var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { MaxDegreeOfParallelism = 2 });
+        byte[] back = new byte[data.Length];
+        for (int call = 0; call < 30; call++)
+        {
+            int room = call % 2 == 0 ? 5 << 20 : back.Length;
+            Thread.CurrentThread.Interrupt();
+            Exception? thrown = Record.Exception(() => Assert.Equal(
+                room < back.Length ? OperationStatus.DestinationTooSmall : OperationStatus.Done,
+                decoder.Decompress(frame, back.AsSpan(0, room), out _, out _)));
+            bool interrupted = TakeInterruption();
+
+            decoder.Reset();
+            OperationStatus status = decoder.Decompress(frame, back, out _, out int written);
+            Assert.True(status == OperationStatus.Done, $"call {call}: a valid frame is refused, {status} {decoder.LastError}");
+            Assert.True(data.AsSpan().SequenceEqual(back.AsSpan(0, written)), $"call {call}: another content");
+            Assert.Null(thrown);
+            Assert.True(interrupted, $"call {call}: the interruption is lost");
+        }
+    });
+
+    /// <summary>The same of a compressor, whose helper hashes the source: a frame, and one that does not fit, given up half-way.</summary>
+    [Fact]
+    public void An_interrupted_compressor_waits_for_the_content_checksum() => OnItsOwnThread(() =>
+    {
+        byte[] data = Lz4FrameEncoderTests.Record(new Random(84_000), 12 << 20);
+        Lz4FrameCompressionOptions Options(int degree) => new() { Level = -20, BlockSize = Lz4BlockSize.Max1MB, ContentChecksum = true, MaxDegreeOfParallelism = degree };
+        var one = new Lz4FrameCompressor(Options(1));
+        byte[] expected = new byte[one.GetMaxCompressedLength(data.Length)];
+        int length = one.Compress(data, expected);
+        var compressor = new Lz4FrameCompressor(Options(2));
+        byte[] frame = new byte[expected.Length];
+        for (int call = 0; call < 20; call++)
+        {
+            Thread.CurrentThread.Interrupt();
+            Assert.False(compressor.TryCompress(data, frame.AsSpan(0, 1000), out _));
+            Assert.True(TakeInterruption(), $"call {call}: the interruption is lost");
+
+            Thread.CurrentThread.Interrupt();
+            Assert.True(compressor.TryCompress(data, frame, out int written));
+            Assert.True(expected.AsSpan(0, length).SequenceEqual(frame.AsSpan(0, written)), $"call {call}: another frame");
+            Assert.True(TakeInterruption(), $"call {call}: the interruption is lost");
+        }
+    });
+
     /// <summary>Whether the thread was interrupted and has not been told yet; it is told here.</summary>
     private static bool TakeInterruption()
     {
