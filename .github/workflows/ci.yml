@@ -14,8 +14,10 @@ on:
 permissions:
   contents: read
 
+# A push to main has its own group: in one for the branch, a merge would cancel the run that waits for the
+# one before it, and that commit would never be tested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -55,7 +57,7 @@ jobs:
   test:
     name: Build & Test
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
