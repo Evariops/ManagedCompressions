@@ -28,7 +28,9 @@ public sealed class BusyPoolTests
             Assert.Equal(OperationStatus.Done, new XzEncoder(options).Compress(content, file, out _, out int length, isFinalBlock: true));
             byte[] expected = file[..length];
 
-            using var free = new ManualResetEventSlim();
+            // Not disposed of: this test may itself hold a thread of the pool, and the last of the waits below
+            // then begins once it has ended.
+            var free = new ManualResetEventSlim();
             ThreadPool.GetMinThreads(out int threads, out int ports);
             Assert.True(ThreadPool.SetMaxThreads(threads, ports));
             for (int i = 0; i < threads; i++)
