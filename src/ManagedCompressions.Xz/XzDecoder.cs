@@ -3,6 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
+using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
@@ -593,11 +594,12 @@ public sealed unsafe class XzDecoder : IPooledCodec
                         return OperationStatus.NeedMoreData;
                     }
 
+                    // In the queue before it starts, for AbandonJobs to find it there whatever throws.
+                    _jobs.Enqueue(job);
                     _gathering = null;
                     job.Task = InlineJobs
                         ? Task.FromResult(job.Decode())
                         : _slots!.RunAsync(static state => ((BlockJob)state!).Decode(), job);
-                    _jobs.Enqueue(job);
                     _index.AppendBlock((ulong)job.HeaderSize + job.Header.CompressedSize + (ulong)XzFormat.CheckSizes[job.Check], job.Header.UncompressedSize);
                     _stage = Stage.BlockStart;
                     break;
@@ -975,21 +977,8 @@ public sealed unsafe class XzDecoder : IPooledCodec
                 wait = Wait.None;
             }
 
+            XzError result = ResultOf(head);
             _jobs.Dequeue();
-            XzError result;
-            try
-            {
-                result = head.Task!.GetAwaiter().GetResult();
-            }
-            catch (Exception e)
-            {
-                // Not a verdict, which a worker returns: out of memory on its thread, or a bug. Decoded
-                // again here, alone, the block gives its content and its verdict all the same; a bug
-                // does not hide from the tests, which run checked builds too.
-                WorkerThrew(e);
-                result = XzError.CorruptData;
-            }
-
             if (result == XzError.None)
             {
                 _handing = head;
@@ -1027,18 +1016,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         foreach (BlockJob job in _jobs)
         {
-            XzError result;
-            try
-            {
-                result = job.Task!.GetAwaiter().GetResult();
-            }
-            catch (Exception e)
-            {
-                WorkerThrew(e);
-                result = XzError.CorruptData;
-            }
-
-            if (result != XzError.None)
+            if (ResultOf(job) != XzError.None)
             {
                 XzError error = VerdictOf(job, job.Length, whole: true);
                 if (error != XzError.None)
@@ -1058,6 +1036,27 @@ public sealed unsafe class XzDecoder : IPooledCodec
         return _stage != Stage.Drain ? XzError.None
             : _afterDrain == AfterDrain.Refuse ? _deferred
             : XzError.Truncated;
+    }
+
+    /// <summary>
+    /// What a worker made of <paramref name="job"/>, waited for. The job stays in the queue until it is
+    /// done: an interruption of the wait, the calling thread's affair, comes out and leaves it there, for
+    /// <see cref="AbandonJobs"/> to give its buffers back once its worker is through with them.
+    /// </summary>
+    private static XzError ResultOf(BlockJob job)
+    {
+        Task<XzError> task = job.Task!;
+        WorkerSlots.WaitFor(task);
+        if (task.Exception is { } thrown)
+        {
+            // Not a verdict, which a worker returns: out of memory on its thread, or a bug. Decoded
+            // again here, alone, the block gives its content and its verdict all the same; a bug
+            // does not hide from the tests, which run checked builds too.
+            WorkerThrew(thrown.InnerException!);
+            return XzError.CorruptData;
+        }
+
+        return task.Result;
     }
 
     /// <summary>A worker's exception: out of memory, the one a worker may meet; any other, a bug of the library.</summary>
@@ -1127,21 +1126,23 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// <summary>Whether the decoder stands between two blocks: a block begun by <see cref="BeginBlock"/> is done.</summary>
     private bool BetweenBlocks => _stage == Stage.BlockStart;
 
-    /// <summary>The blocks in flight waited for and forgotten, their buffers given back.</summary>
+    /// <summary>
+    /// The blocks in flight waited for and forgotten, their failures with them, their buffers given back.
+    /// An interruption waits for the end: the thread is interrupted again then.
+    /// </summary>
     private void AbandonJobs()
     {
+        bool interrupted = false;
         while (_jobs.Count > 0)
         {
-            BlockJob job = _jobs.Dequeue();
-            try
+            BlockJob job = _jobs.Peek();
+            if (job.Task is { } task)
             {
-                job.Task!.Wait();
-            }
-            catch (AggregateException)
-            {
-                // Abandoned: its failure is not reported.
+                // None when it could not be started.
+                interrupted |= WorkerSlots.WaitThrough(task);
             }
 
+            _jobs.Dequeue();
             ReturnJob(job);
         }
 
@@ -1164,6 +1165,10 @@ public sealed unsafe class XzDecoder : IPooledCodec
         _replay = null;
         _gathering = null;
         _inFlight = 0;
+        if (interrupted)
+        {
+            Thread.CurrentThread.Interrupt();
+        }
     }
 
     private void ReturnJob(BlockJob job)

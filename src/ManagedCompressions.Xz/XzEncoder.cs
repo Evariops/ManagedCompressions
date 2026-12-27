@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
@@ -722,40 +723,37 @@ public sealed class XzEncoder : IPooledCodec
     /// <summary>The oldest block, waited for if it is still compressing, handed out next.</summary>
     private void HandOutOldest()
     {
-        BlockJob job = _jobs.Dequeue();
-        int size;
-        try
-        {
-            size = job.Task!.GetAwaiter().GetResult();
-        }
-        finally
-        {
-            _freeInputs.Push(job.Input);
-        }
-
+        // In the queue until it is done: were the wait interrupted, or the block lost, AbandonJobs would
+        // find it there, and take its buffers back only once its worker is through with them.
+        BlockJob job = _jobs.Peek();
+        WorkerSlots.WaitFor(job.Task!);
+        int size = job.Task!.GetAwaiter().GetResult();
         _records.Add(job.Record);
+        _jobs.Dequeue();
+        _freeInputs.Push(job.Input);
         _handing = job;
         _pendingPos = 0;
         _pendingLength = size;
         _stage = Stage.BlockOut;
     }
 
-    /// <summary>The blocks in flight waited for and forgotten, their buffers kept for the next stream.</summary>
+    /// <summary>
+    /// The blocks in flight waited for and forgotten, their failures with them, their buffers kept for the
+    /// next stream. An interruption waits for the end: the thread is interrupted again then.
+    /// </summary>
     private void AbandonJobs()
     {
+        bool interrupted = false;
         while (_jobs.Count > 0)
         {
-            BlockJob job = _jobs.Dequeue();
-            try
+            BlockJob job = _jobs.Peek();
+            if (job.Task is { } task)
             {
                 // None when it could not be started.
-                job.Task?.Wait();
-            }
-            catch (AggregateException)
-            {
-                // The stream is abandoned: its failure is not reported.
+                interrupted |= WorkerSlots.WaitThrough(task);
             }
 
+            _jobs.Dequeue();
             _freeInputs.Push(job.Input);
             _freeOutputs.Push(job.Output);
         }
@@ -764,6 +762,11 @@ public sealed class XzEncoder : IPooledCodec
         {
             _freeOutputs.Push(_handing.Output);
             _handing = null;
+        }
+
+        if (interrupted)
+        {
+            Thread.CurrentThread.Interrupt();
         }
     }
 

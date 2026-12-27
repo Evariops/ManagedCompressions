@@ -33,4 +33,31 @@ internal sealed class WorkerSlots(int degree)
             _slots.Release();
         }
     }
+
+    /// <summary>
+    /// Waits for <paramref name="block"/> to end, whatever it came to. What the wait itself throws, an
+    /// interruption of the calling thread, comes out: the block goes on, and its buffers are still its own.
+    /// </summary>
+    public static void WaitFor(Task block) => block.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing).GetAwaiter().GetResult();
+
+    /// <summary>
+    /// Waits for <paramref name="block"/> to end, whatever interrupts the wait: whether something did, for
+    /// the caller to give back to its thread once it has let go of its blocks.
+    /// </summary>
+    public static bool WaitThrough(Task block)
+    {
+        bool interrupted = false;
+        while (true)
+        {
+            try
+            {
+                WaitFor(block);
+                return interrupted;
+            }
+            catch (ThreadInterruptedException)
+            {
+                interrupted = true;
+            }
+        }
+    }
 }

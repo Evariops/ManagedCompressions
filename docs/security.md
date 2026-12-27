@@ -160,6 +160,10 @@ the file it was writing without its end, so the decoders refuse a file a failure
 read it as complete. An `XzDecoder`, `LzmaDecoder` or `LzmaRawDecoder` whose call throws, out of memory,
 does the same: the content that call had decoded is lost, and the decoder does not go on past it.
 
+A thread interrupted (`Thread.Interrupt`) while an `XzEncoder` or an `XzDecoder` waits for its workers
+gets the `ThreadInterruptedException` out of that call, which counts as one that threw. The codec first
+waits for the workers to end. `Reset` waits for them too, does its work, and leaves the thread interrupted.
+
 ## Platforms
 
 The libraries run in 64-bit processes on little-endian processors, and throw
