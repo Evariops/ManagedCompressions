@@ -698,15 +698,25 @@ public sealed class XzEncoder : IPooledCodec
         int capacity = (int)XzCompressor.BlockCapacity(_gathered, _blockSize);
         byte[] output = _freeOutputs.TryPop(out byte[]? free) && free.Length >= capacity ? free : GC.AllocateUninitializedArray<byte>(capacity);
         var job = new BlockJob(_blockCompressor!, _blockInput, _gathered, output, _blockSize, BlockFault);
-        job.Task = _slots!.RunAsync(static state => ((BlockJob)state!).Compress(), job);
         _jobs.Enqueue(job);
+
+        // The buffer is the job's from here on, whatever fails below: let go of before anything can. Kept
+        // as the encoder's too, it would come back twice after a reset, for two blocks at once.
+        bool whole = _gathered == _blockSize;
+        _blockInput = [];
+        _gathered = 0;
+        job.Task = _slots!.RunAsync(static state => ((BlockJob)state!).Compress(), job);
 
         // After a whole block, the next ones most likely are too: a block's room at once, rather than
         // grown by doubling. A flush's short block leaves the next to grow as the first did.
-        _blockInput = _freeInputs.TryPop(out byte[]? next) ? next
-            : _gathered == _blockSize ? GC.AllocateUninitializedArray<byte>((int)_blockSize)
-            : [];
-        _gathered = 0;
+        if (_freeInputs.TryPop(out byte[]? next))
+        {
+            _blockInput = next;
+        }
+        else if (whole)
+        {
+            _blockInput = GC.AllocateUninitializedArray<byte>((int)_blockSize);
+        }
     }
 
     /// <summary>The oldest block, waited for if it is still compressing, handed out next.</summary>
@@ -738,7 +748,8 @@ public sealed class XzEncoder : IPooledCodec
             BlockJob job = _jobs.Dequeue();
             try
             {
-                job.Task!.Wait();
+                // None when it could not be started.
+                job.Task?.Wait();
             }
             catch (AggregateException)
             {
