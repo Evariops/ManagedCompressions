@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
+using ManagedCompressions.Xz.Internal;
 using Xunit;
 using static ManagedCompressions.Xz.Tests.NativeLzma;
 
@@ -95,6 +97,59 @@ public sealed class Lzma2StoredChunkTests
             Assert.Equal(OperationStatus.Done, status);
             Lzma2EncoderTests.AssertSame(expected, output.ToArray(), $"destinations of at most {most} bytes");
         }
+    }
+
+    /// <summary>Dictionaries around the size from which they alone keep what a stored chunk copies.</summary>
+    public static TheoryData<uint> SmallDictionaries => [4096, 1 << 15, 60 << 10, 1 << 16, 69_632, 69_633, 1 << 20];
+
+    /// <summary>
+    /// A stored chunk is copied from the window, which may move between two pieces of the copy: with a small
+    /// dictionary, the window keeps more than the dictionary before its position: a chunk and the longest
+    /// read-ahead. The size itself is checked, since no content is known that needs the last bytes of it:
+    /// those of <see cref="Make"/> take a dictionary of megabytes.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(SmallDictionaries))]
+    public void The_window_keeps_a_chunk_and_the_read_ahead(uint dictionary)
+    {
+        OptionsLzma options = Preset(6);
+        options.DictSize = dictionary;
+        var encoder = new Lzma2Encoder();
+        Assert.True(encoder.Start(Lzma2EncoderTests.ToManaged(options), uint.MaxValue));
+        var window = (LzWindow)typeof(Lzma2Encoder).GetField("_mf", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(encoder)!;
+        Assert.InRange(window.KeepSizeBefore, (uint)(LzmaSymbolEncoder.ChunkMax + LzmaSymbolEncoder.LoopInputMax), uint.MaxValue);
+    }
+
+    /// <summary>Stored chunks copied a few bytes at a time, while the window moves twice under them.</summary>
+    [Theory]
+    [MemberData(nameof(SmallDictionaries))]
+    public void Small_dictionaries_and_destinations_write_liblzmas_bytes(uint dictionary)
+    {
+        var random = new Random((int)dictionary);
+        byte[] data = new byte[1_500_000];
+        random.NextBytes(data);
+        OptionsLzma native = Preset(1);
+        native.DictSize = dictionary;
+        byte[] expected = RawEncode(data, native);
+
+        LzmaOptions options = LzmaOptions.FromPreset(1);
+        options.DictionarySize = (int)dictionary;
+        var encoder = new LzmaRawEncoder(LzmaRawFormat.Lzma2, options);
+        byte[] output = new byte[expected.Length + 16];
+        int read = 0;
+        int length = 0;
+        OperationStatus status;
+        do
+        {
+            int room = Math.Min(random.Next(1, 8), output.Length - length);
+            status = encoder.Compress(data.AsSpan(read), output.AsSpan(length, room), out int consumed, out int written, isFinalBlock: true);
+            read += consumed;
+            length += written;
+        }
+        while (status == OperationStatus.DestinationTooSmall && length < output.Length);
+
+        Assert.Equal(OperationStatus.Done, status);
+        Lzma2EncoderTests.AssertSame(expected, output.AsSpan(0, length).ToArray(), $"a dictionary of {dictionary} bytes");
     }
 
     private static void AssertReadsBack(byte[] data, ReadOnlySpan<byte> file, string because)
