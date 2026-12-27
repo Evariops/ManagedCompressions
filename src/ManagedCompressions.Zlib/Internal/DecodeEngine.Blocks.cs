@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zlib.Internal;
 
@@ -209,9 +210,11 @@ internal sealed unsafe partial class DecodeEngine
             count -= consumed;
             previous = DecodeTable.RepeatedLength(entry, previous);
             Vector128<byte> repeated = Vector128.Create((byte)previous);
+            Bounds.Range(have, Vector128<byte>.Count, total + RoomForARun);
             repeated.Store(lengths + have);
             for (int i = Vector128<byte>.Count; i < run; i += Vector128<byte>.Count)
             {
+                Bounds.Range(have + i, Vector128<byte>.Count, total + RoomForARun);
                 repeated.Store(lengths + have + i);
             }
 

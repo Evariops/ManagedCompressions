@@ -64,6 +64,26 @@ public sealed class BlockHeaderTests
         }
     }
 
+    /// <summary>
+    /// The longest repeat, 138 zeros, from each of the last symbols of the largest codes: refused, once its
+    /// lengths are written, whole vectors of them, into the room kept past the last symbol. The Debug build
+    /// asserts that they stay there.
+    /// </summary>
+    [Fact]
+    public void The_longest_repeat_past_the_last_symbol_is_refused()
+    {
+        const int Literals = 286;
+        const int Distances = 30;
+        var random = new Random(7);
+        var decompressor = new ZlibDecompressor(ZlibFormat.Deflate);
+        for (int before = Literals + Distances - 137; before < Literals + Distances; before++)
+        {
+            List<(int Code, int Extra)> codes = [.. Enumerable.Repeat((8, 0), before), (18, 127)];
+            HeaderTests.Check(decompressor, Block(Literals, Distances, codes, random), 1 << 16, ZlibFormat.Deflate, $"after {before} lengths");
+            Assert.Equal(ZlibError.InvalidBitLengthRepeat, decompressor.LastError);
+        }
+    }
+
     /// <summary>Every room there can be for a content, the last matches of which end near its end or at it.</summary>
     [Theory]
     [InlineData("text")]
