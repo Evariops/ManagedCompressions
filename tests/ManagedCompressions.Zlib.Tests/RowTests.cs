@@ -51,6 +51,57 @@ public sealed class RowTests
     }
 
     /// <summary>
+    /// Four bytes whose hash has the row of those a source starts with, and a tag <paramref name="turns"/>
+    /// more, <paramref name="turns"/> times 2^24 positions before it: their entry is the word that stands for
+    /// the source's first position, which was taken for a match with itself, at a distance of 0, and threw.
+    /// </summary>
+    [Theory]
+    [InlineData(4, 1)]
+    [InlineData(5, 1)]
+    [InlineData(6, 1)]
+    [InlineData(6, 3)]
+    [InlineData(7, 1)]
+    [InlineData(8, 1)]
+    [InlineData(9, 1)]
+    public void An_entry_exactly_2_to_the_24_positions_old_is_not_the_position_itself(int level, int turns)
+    {
+        // The rows' hash: a product whose top 12 bits are the row and the next 8 the tag.
+        const uint Multiplier = 2654435761;
+        const int Shift = 12;
+        uint inverse = Multiplier;
+        for (int i = 0; i < 5; i++)
+        {
+            inverse *= 2 - (Multiplier * inverse);
+        }
+
+        byte[] data = DataKinds.Generate("json", 20_000, level);
+        uint hash = (BitConverter.ToUInt32(data) * Multiplier) >> Shift;
+        uint twin = (((hash & ~0xFFu) | ((hash + (uint)turns) & 0xFF)) << Shift) * inverse;
+
+        // Within the first positions, every one of which is searched.
+        const int At = 40;
+        byte[] earlier = new byte[1000];
+        new Random(level).NextBytes(earlier);
+        Assert.True(BitConverter.TryWriteBytes(earlier.AsSpan(At), twin));
+
+        byte[] expected = new byte[1 << 16];
+        Assert.True(new ZlibCompressor(level, ZlibFormat.Deflate).TryCompress(data, expected, out int expectedWritten));
+
+        var compressor = new ZlibCompressor(level, ZlibFormat.Deflate);
+        byte[] compressed = new byte[1 << 16];
+        Assert.True(compressor.TryCompress(earlier, compressed, out _));
+
+        // Each source moves the positions by its length, the window and one, even one whose stream does not
+        // fit: its search stops at the first block, and nothing looks at the entries on the way.
+        const int Between = (1 << 15) + 1;
+        byte[] zeros = new byte[(turns << 24) + At - earlier.Length - (2 * Between)];
+        Assert.False(compressor.TryCompress(zeros, [], out _));
+
+        Assert.True(compressor.TryCompress(data, compressed, out int written));
+        Assert.True(expected.AsSpan(0, expectedWritten).SequenceEqual(compressed.AsSpan(0, written)), "the stream differs from a new compressor's");
+    }
+
+    /// <summary>
     /// Level 9 does without its rows of seven bytes up to 8 KiB in one call: a compressor that goes from one
     /// size to the other writes what a new one writes, and what it writes is read back.
     /// </summary>

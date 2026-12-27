@@ -242,8 +242,9 @@ internal sealed unsafe partial class CompressEngine
     {
         foreach (ref uint entry in entries)
         {
+            // Every entry is before at: one whose age reads 0 is 2^24 positions old, or a multiple of it.
             uint age = (at - entry) & ((1u << RowTagShift) - 1);
-            if (age > farthest)
+            if (age - 1 >= farthest)
             {
                 entry = past;
             }
