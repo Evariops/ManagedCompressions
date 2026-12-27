@@ -24,7 +24,7 @@ else
   if [[ ! -d "$brotli_src" ]]; then
     tarball="$out/brotli-$brotli_version.tar.gz"
     if [[ ! -f "$tarball" ]]; then
-      curl -fsSL -o "$tarball" "https://github.com/google/brotli/archive/refs/tags/v$brotli_version.tar.gz"
+      curl -fsSL --retry 5 --retry-all-errors -o "$tarball" "https://github.com/google/brotli/archive/refs/tags/v$brotli_version.tar.gz"
     fi
     if [[ "$(sha256_of "$tarball")" != "$brotli_sha256" ]]; then
       echo "$tarball does not have the SHA-256 of brotli $brotli_version" >&2

@@ -31,7 +31,7 @@ else
   if [[ ! -d "$src" ]]; then
     tarball="$out/zstd-$zstd_version.tar.gz"
     if [[ ! -f "$tarball" ]]; then
-      curl -fsSL -o "$tarball" "https://github.com/facebook/zstd/releases/download/v$zstd_version/zstd-$zstd_version.tar.gz"
+      curl -fsSL --retry 5 --retry-all-errors -o "$tarball" "https://github.com/facebook/zstd/releases/download/v$zstd_version/zstd-$zstd_version.tar.gz"
     fi
     if [[ "$(sha256_of "$tarball")" != "$zstd_sha256" ]]; then
       echo "$tarball does not have the SHA-256 of zstd $zstd_version" >&2
