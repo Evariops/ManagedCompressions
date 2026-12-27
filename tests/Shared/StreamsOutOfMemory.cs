@@ -60,7 +60,7 @@ internal static class StreamsOutOfMemory
 
             // Emptied, not let go of: without optimizations, the local lives to the end of the method.
             ballast.Clear();
-            GC.Collect();
+            Collect();
             if (failed)
             {
                 failures++;
@@ -144,7 +144,7 @@ internal static class StreamsOutOfMemory
 
             // Emptied, not let go of: without optimizations, the local lives to the end of the method.
             ballast.Clear();
-            GC.Collect();
+            Collect();
             Assert.True(content.AsSpan(0, length).SequenceEqual(back.AsSpan(0, length)), $"{free} KiB left: another content");
             if (failed)
             {
@@ -210,8 +210,14 @@ internal static class StreamsOutOfMemory
 
         for (int i = 0; i < 4; i++)
         {
-            GC.Collect();
+            Collect();
             GC.WaitForPendingFinalizers();
         }
     }
+
+    /// <summary>
+    /// Gives the memory of the dead arrays back to the system. A plain collection may keep it for arrays of
+    /// their kind: it counts in the heap's limit, and the next step, of others, would meet no memory.
+    /// </summary>
+    private static void Collect() => GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 }
