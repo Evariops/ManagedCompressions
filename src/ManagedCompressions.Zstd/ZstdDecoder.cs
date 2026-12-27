@@ -157,6 +157,11 @@ public sealed class ZstdDecoder
 
         /// <summary>The frame is decoded: once its content is out, the call returns.</summary>
         FrameEnd,
+
+        /// <summary>The stream is not valid Zstandard.</summary>
+        Refused,
+
+        /// <summary>A call threw anything else: what it took and what it wrote are lost, and the frame goes no further.</summary>
         Failed,
     }
 
@@ -189,8 +194,17 @@ public sealed class ZstdDecoder
     /// Zstandard (see <see cref="LastError"/>): from then on, until <see cref="Reset"/>, the decoder
     /// refuses every call.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, an <see cref="OutOfMemoryException"/> for one, which left the frame cut
+    /// short: <see cref="Reset"/> begins another.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
+        if (_stage == Stage.Failed)
+        {
+            throw new InvalidOperationException("A call threw while decompressing: the frame is cut short, and goes no further until a reset.");
+        }
+
         int consumed = 0;
         int written = 0;
         OperationStatus status;
@@ -200,9 +214,16 @@ public sealed class ZstdDecoder
         }
         catch (ZstdException e)
         {
-            _stage = Stage.Failed;
+            _stage = Stage.Refused;
             LastError = e.Error;
             status = OperationStatus.InvalidData;
+        }
+        catch
+        {
+            // What the call took and wrote is unknown to the caller: the bytes given next would be read as
+            // what they are not, and content already decoded would be missing.
+            _stage = Stage.Failed;
+            throw;
         }
 
         // The window and the decompressor's tables, read through pointers, are arrays only the decoder
@@ -233,7 +254,7 @@ public sealed class ZstdDecoder
 
     /// <summary>
     /// Forgets the frame in progress and any refusal: the next call starts a new stream. The buffers
-    /// and the dictionary are kept.
+    /// and the dictionary are kept. The one way on for a decoder a call threw from.
     /// </summary>
     public void Reset()
     {
@@ -248,7 +269,7 @@ public sealed class ZstdDecoder
 
     private OperationStatus Run(ReadOnlySpan<byte> source, Span<byte> destination, ref int consumed, ref int written)
     {
-        if (_stage == Stage.Failed)
+        if (_stage == Stage.Refused)
         {
             return OperationStatus.InvalidData;
         }

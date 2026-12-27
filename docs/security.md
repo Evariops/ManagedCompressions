@@ -159,6 +159,10 @@ An `XzEncoder` whose call throws refuses every call after it until `Reset`. An `
 the file it was writing without its end, so the decoders refuse a file a failure cut short rather than
 read it as complete.
 
+A `ZstdEncoder` or a `ZstdDecoder` whose call throws, for want of memory for example, refuses every call
+after it until `Reset` as well: what the call took and wrote is lost, and a frame that went on without it
+would read as complete.
+
 ## Platforms
 
 The libraries run in 64-bit processes on little-endian processors, and throw
