@@ -99,7 +99,7 @@ What each decoder holds, at most:
 
 | Decoder | Memory |
 |:--|:--|
-| `ZstdDecompressor` | a block's literals and sequences, under 2 MiB, and a copy of a dictionary passed as bytes; the destination is its window. `DecompressAsync` on several threads holds as much for each frame decoded at once, and 15 MiB at most for a frame decoded on several |
+| `ZstdDecompressor` | a block's literals and sequences, under 2 MiB, and a copy of a dictionary passed as bytes; the destination is its window. `DecompressAsync` on several threads holds as much for each frame decoded at once, 15 MiB at most for a frame decoded on several, and the places of the frames, under 1% of the source and the destination, however many there are |
 | `ZstdDecoder` | the same, a block, and the frame's window, up to `ZstdDecompressionOptions.MaxWindowLog` (128 MiB by default), allocated as soon as the header is read, as libzstd does: a frame of ten bytes may declare the largest |
 | `BrotliDecompressor` | its prefix codes: at most 256 of each kind, a few megabytes whatever the stream's size; the destination is its window |
 | `BrotliStreamDecoder` | the same, a few pieces of 64 KiB of input, and a history that grows with the content: at most 64 MiB for the largest window (16 MiB), 32 MiB for the others. The meta-block being read has its room at once, up to 32 MiB for the 16 MiB of input it may declare. RFC 7932 has no larger window, and no option lowers this |
@@ -166,6 +166,10 @@ an `LzmaEncoder` or an `LzmaRawEncoder`, which would otherwise write some of the
 A thread interrupted (`Thread.Interrupt`) while an `XzEncoder` or an `XzDecoder` waits for its workers
 gets the `ThreadInterruptedException` out of that call, which counts as one that threw. The codec first
 waits for the workers to end. `Reset` waits for them too, does its work, and leaves the thread interrupted.
+
+A `ZstdEncoder` or a `ZstdDecoder` whose call throws, for want of memory for example, refuses every call
+after it until `Reset` as well: what the call took and wrote is lost, and a frame that went on without it
+would read as complete.
 
 ## Platforms
 

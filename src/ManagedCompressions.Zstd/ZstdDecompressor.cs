@@ -245,7 +245,10 @@ public sealed partial class ZstdDecompressor
     /// </remarks>
     /// <param name="source">A zstd frame, possibly followed by other data, which is left alone.</param>
     /// <param name="destination">Where the start of the frame's content is written.</param>
-    /// <param name="dictionary">A dictionary as <see cref="Decompress(ReadOnlySpan{byte}, Span{byte}, ReadOnlySpan{byte}, out int, out int)"/> takes it; empty for none.</param>
+    /// <param name="dictionary">
+    /// A dictionary as <see cref="Decompress(ReadOnlySpan{byte}, Span{byte}, ReadOnlySpan{byte}, out int, out int)"/> takes it,
+    /// in place of the one the decompressor was created with, if any: empty for none, even then.
+    /// </param>
     /// <param name="bytesWritten">The bytes written: the destination's length, unless the content is shorter.</param>
     /// <returns>
     /// <see cref="OperationStatus.Done"/> once the destination is full or the frame decoded; otherwise
@@ -610,10 +613,6 @@ public sealed partial class ZstdDecompressor
                     else
                     {
                         op += DecodeCompressedBlock(source, ip, blockSize, destination, op, header.BlockSizeMax, history);
-                        if (_prefix && op == destination.Length)
-                        {
-                            return op;
-                        }
                     }
 
                     ip = next;
@@ -621,6 +620,12 @@ public sealed partial class ZstdDecompressor
 
                 default:
                     return Fail(ZstdError.ReservedBlockType);
+            }
+
+            if (_prefix && op == destination.Length)
+            {
+                // The destination ends with this block, whatever its type, or within it: the call is done.
+                return op;
             }
 
             _checksumHelper?.Publish(op);

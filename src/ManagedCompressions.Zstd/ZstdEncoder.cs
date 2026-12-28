@@ -77,7 +77,9 @@ public sealed unsafe class ZstdEncoder
 
     private int _blockSizeMax;
     private bool _frameEnded;
-    private bool _failed;
+
+    /// <summary>Whether the content differs from the size pledged: every call is refused until <see cref="Reset"/>.</summary>
+    private bool _refused;
 
     /// <summary>Creates an encoder at <see cref="ZstdCompressor.DefaultLevel"/>.</summary>
     public ZstdEncoder()
@@ -151,6 +153,9 @@ public sealed unsafe class ZstdEncoder
 
         /// <summary>Handing out a compressed block that did not fit.</summary>
         Flush,
+
+        /// <summary>A call threw: what it took and what it wrote are lost, and the frame goes no further.</summary>
+        Failed,
     }
 
     private enum Directive
@@ -202,12 +207,12 @@ public sealed unsafe class ZstdEncoder
     /// <summary>
     /// Abandons the frame in progress and any refusal, as <c>ZSTD_CCtx_reset</c> does with
     /// <c>ZSTD_reset_session_only</c>: the next call begins a new frame, of unknown size. The options,
-    /// the tables and the buffers are kept.
+    /// the tables and the buffers are kept. The one way on for an encoder a call threw from.
     /// </summary>
     public void Reset()
     {
         EndSession();
-        _failed = false;
+        _refused = false;
     }
 
     /// <summary>
@@ -237,26 +242,12 @@ public sealed unsafe class ZstdEncoder
     /// size pledged, or the first call's when it is final, decides the window and the strategy.
     /// </exception>
     /// <exception cref="InvalidOperationException">
-    /// A block took more than the bound libzstd gives it, which libzstd refuses as <c>dstSize_tooSmall</c>:
-    /// every call is then refused until <see cref="Reset"/>.
+    /// A block took more than the bound libzstd gives it, which libzstd refuses as <c>dstSize_tooSmall</c>;
+    /// or an earlier call threw, whatever it threw, an <see cref="OutOfMemoryException"/> for one, which
+    /// left the frame cut short: <see cref="Reset"/> begins another.
     /// </exception>
-    public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock)
-    {
-        if (source.IsEmpty && !isFinalBlock)
-        {
-            // As System.IO.Compression's encoder: nothing to gather, nothing handed out.
-            bytesConsumed = 0;
-            bytesWritten = 0;
-            return _failed ? OperationStatus.InvalidData : OperationStatus.Done;
-        }
-
-        OperationStatus status = Run(source, destination, isFinalBlock ? Directive.End : Directive.Continue, out bytesConsumed, out bytesWritten);
-
-        // The buffers, read through pointers, are pinned arrays only the encoder holds: it stays alive
-        // until the call is done, whatever the code after the loops uses of it.
-        GC.KeepAlive(this);
-        return status;
-    }
+    public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock) =>
+        Code(source, destination, isFinalBlock ? Directive.End : Directive.Continue, out bytesConsumed, out bytesWritten);
 
     /// <summary>
     /// Compresses what has been gathered, a block of its own, and hands out what waits:
@@ -268,9 +259,47 @@ public sealed unsafe class ZstdEncoder
     /// </returns>
     /// <exception cref="NotSupportedException">As for <see cref="Compress"/>.</exception>
     /// <exception cref="InvalidOperationException">As for <see cref="Compress"/>.</exception>
-    public OperationStatus Flush(Span<byte> destination, out int bytesWritten)
+    public OperationStatus Flush(Span<byte> destination, out int bytesWritten) =>
+        Code(default, destination, Directive.Flush, out _, out bytesWritten);
+
+    /// <summary>
+    /// <see cref="Run"/>, once an earlier call neither threw nor refused the content. An exception leaves
+    /// what the call took and wrote unknown to the caller, who may repeat it or end the frame: the frame
+    /// would be valid, with some of the content missing, or twice in it.
+    /// </summary>
+    private OperationStatus Code(ReadOnlySpan<byte> source, Span<byte> destination, Directive directive, out int bytesConsumed, out int bytesWritten)
     {
-        OperationStatus status = Run(default, destination, Directive.Flush, out _, out bytesWritten);
+        bytesConsumed = 0;
+        bytesWritten = 0;
+        if (_stage == Stage.Failed)
+        {
+            throw new InvalidOperationException("A call threw while compressing: the frame is cut short, and goes no further until a reset.");
+        }
+
+        if (_refused)
+        {
+            return OperationStatus.InvalidData;
+        }
+
+        if (source.IsEmpty && directive == Directive.Continue)
+        {
+            // As System.IO.Compression's encoder: nothing to gather, nothing handed out.
+            return OperationStatus.Done;
+        }
+
+        OperationStatus status;
+        try
+        {
+            status = Run(source, destination, directive, out bytesConsumed, out bytesWritten);
+        }
+        catch
+        {
+            _stage = Stage.Failed;
+            throw;
+        }
+
+        // The buffers, read through pointers, are pinned arrays only the encoder holds: it stays alive
+        // until the call is done, whatever the code after the loops uses of it.
         GC.KeepAlive(this);
         return status;
     }
@@ -280,11 +309,6 @@ public sealed unsafe class ZstdEncoder
     {
         bytesConsumed = 0;
         bytesWritten = 0;
-        if (_failed)
-        {
-            return OperationStatus.InvalidData;
-        }
-
         int ip = 0;
         int op = 0;
         fixed (byte* src = source)
@@ -304,14 +328,11 @@ public sealed unsafe class ZstdEncoder
                         && destination.Length - op >= Bound(source.Length - ip)
                         && _inputPosition == 0)
                     {
-                        // The shortcut: the rest of the source compressed straight into the destination. Failed
-                        // until the chunk returns, so that an exception leaves the encoder refusing its calls.
-                        _failed = true;
+                        // The shortcut: the rest of the source compressed straight into the destination.
                         int size = _compressor.CompressStreamChunk(src + ip, source.Length - ip, last: true, dst + op, destination.Length - op);
-                        _failed = false;
                         if (size < 0)
                         {
-                            return Fail();
+                            return Refuse();
                         }
 
                         ip = source.Length;
@@ -347,17 +368,15 @@ public sealed unsafe class ZstdEncoder
                         _outputStart = (byte*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_output));
                     }
 
-                    _failed = true;
                     int compressed = _compressor.CompressStreamChunk(
                         _inputStart + _inputToCompress,
                         chunk,
                         lastBlock,
                         direct ? dst + op : _outputStart,
                         direct ? destination.Length - op : _output.Length);
-                    _failed = false;
                     if (compressed < 0)
                     {
-                        return Fail();
+                        return Refuse();
                     }
 
                     _frameEnded = lastBlock;
@@ -485,9 +504,9 @@ public sealed unsafe class ZstdEncoder
     }
 
     /// <summary>The content differs from the size pledged: libzstd's <c>srcSize_wrong</c>, which sticks until <see cref="Reset"/>.</summary>
-    private OperationStatus Fail()
+    private OperationStatus Refuse()
     {
-        _failed = true;
+        _refused = true;
         return OperationStatus.InvalidData;
     }
 }

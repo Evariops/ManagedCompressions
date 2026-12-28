@@ -1,0 +1,217 @@
+using System;
+using System.Buffers;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+using ManagedCompressions.Tests;
+using ManagedCompressions.Zstd.Tests.Support;
+using Xunit;
+
+namespace ManagedCompressions.Zstd.Tests.Compression;
+
+/// <summary>
+/// A compressor or an encoder one of whose allocations failed, used again once there is memory: its
+/// buffers grow with the contents, and none may be thought larger than it is.
+/// </summary>
+public sealed class AfterOutOfMemoryTests
+{
+    /// <summary>
+    /// In one frame, and in the jobs of <see cref="ZstdCompressor.CompressAsync"/>, whose compressors are kept
+    /// from one call to the next: here one after the other on this thread, as the runtime itself ends the
+    /// process when its thread pool has no memory.
+    /// </summary>
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(3, false)]
+    [InlineData(6, false)]
+    [InlineData(16, false)]
+    [InlineData(1, true)]
+    [InlineData(3, true)]
+    [InlineData(16, true)]
+    public Task A_compressor_whose_buffers_could_not_grow_compresses_the_next_content(int level, bool jobs) =>
+        Run(() =>
+        {
+            byte[] small = DataKinds.Generate("json", 1000, 1);
+            byte[] large = DataKinds.Generate("mixed", jobs ? 1_300_000 : 128 << 10, 2);
+            byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(large.Length)];
+            byte[] decoded = new byte[large.Length];
+            var decompressor = new ZstdDecompressor();
+            int failures = 0;
+            for (int kibibytes = 0; kibibytes < 1600; kibibytes += 32)
+            {
+                var compressor = new ZstdCompressor(level, jobs ? 18 : 0) { JobSizeOverride = ZstdCompressor.MinJobsSourceSize };
+                Assert.Equal(OperationStatus.Done, compressor.Compress(small, output, out _, out _));
+                List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
+                try
+                {
+                    Compress(compressor, large, output, out _);
+                }
+                catch (OutOfMemoryException)
+                {
+                    failures++;
+                }
+
+                // Emptied, as a local lives to the end of its method in Debug; and the memory given back, as what
+                // the heap keeps counts against its limit.
+                ballast.Clear();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                for (int i = 0; i < 2; i++)
+                {
+                    Assert.Equal(OperationStatus.Done, Compress(compressor, large, output, out int written));
+                    Assert.Equal(OperationStatus.Done, decompressor.Decompress(output.AsSpan(0, written), decoded, out _, out int size));
+                    Assert.True(large.AsSpan().SequenceEqual(decoded.AsSpan(0, size)), $"L{level}, {kibibytes} KiB left: another content");
+                }
+            }
+
+            Assert.True(failures > 5, $"L{level}: {failures} failures");
+
+            OperationStatus Compress(ZstdCompressor compressor, byte[] source, byte[] destination, out int written) =>
+                jobs ? compressor.CompressInJobs(source, destination, out written) : compressor.Compress(source, destination, out _, out written);
+        });
+
+    /// <summary>
+    /// What the encoder gathered, or wrote, before an allocation failed is lost to its caller: a frame that
+    /// went on without it would lack it, or hold it twice, and be reported done.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(16)]
+    public Task An_encoder_that_ran_out_of_memory_refuses_to_go_on_until_Reset(int level) =>
+        Run(() =>
+        {
+            byte[] small = DataKinds.Generate("json", 1000, 1);
+            byte[] large = DataKinds.Generate("mixed", 400_000, 2);
+            byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(large.Length)];
+            byte[] decoded = new byte[large.Length];
+            var decompressor = new ZstdDecompressor();
+            int failures = 0;
+            for (int kibibytes = 0; kibibytes < 3200; kibibytes += 64)
+            {
+                var encoder = new ZstdEncoder(new ZstdCompressionOptions { Level = level, WindowLog = 18, AppendChecksum = true });
+                Stream(encoder, small, output);
+                List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
+                bool failed = false;
+                try
+                {
+                    Stream(encoder, large, output);
+                }
+                catch (OutOfMemoryException)
+                {
+                    failed = true;
+                    failures++;
+                }
+
+                // Emptied, as a local lives to the end of its method in Debug; and the memory given back, as what
+                // the heap keeps counts against its limit.
+                ballast.Clear();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                if (failed)
+                {
+                    Assert.Throws<InvalidOperationException>(() => encoder.Compress(large, output, out _, out _, isFinalBlock: false));
+                    Assert.Throws<InvalidOperationException>(() => encoder.Compress([], output, out _, out _, isFinalBlock: false));
+                    Assert.Throws<InvalidOperationException>(() => encoder.Compress([], output, out _, out _, isFinalBlock: true));
+                    Assert.Throws<InvalidOperationException>(() => encoder.Flush(output, out _));
+                    encoder.Reset();
+                }
+
+                for (int i = 0; i < 2; i++)
+                {
+                    int written = Stream(encoder, large, output);
+                    Assert.Equal(OperationStatus.Done, decompressor.Decompress(output.AsSpan(0, written), decoded, out _, out int size));
+                    Assert.True(large.AsSpan().SequenceEqual(decoded.AsSpan(0, size)), $"L{level}, {kibibytes} KiB left: another content");
+                }
+            }
+
+            Assert.True(failures > 5, $"L{level}: {failures} failures");
+        });
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(700)]
+    [InlineData(1 << 20)]
+    public Task A_decoder_that_ran_out_of_memory_refuses_to_go_on_until_Reset(int pieces) =>
+        Run(() =>
+        {
+            byte[] content = DataKinds.Generate("mixed", 400_000, 3);
+            byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(content.Length)];
+            byte[] frame = output.AsSpan(0, Stream(new ZstdEncoder(new ZstdCompressionOptions { Level = 3, AppendChecksum = true }), content, output)).ToArray();
+            byte[] decoded = new byte[content.Length];
+            int failures = 0;
+            for (int kibibytes = 0; kibibytes < 2600; kibibytes += 64)
+            {
+                var decoder = new ZstdDecoder();
+                List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
+                bool failed = false;
+                try
+                {
+                    Decode(decoder, frame, decoded, pieces);
+                }
+                catch (OutOfMemoryException)
+                {
+                    failed = true;
+                    failures++;
+                }
+
+                // Emptied, as a local lives to the end of its method in Debug; and the memory given back, as what
+                // the heap keeps counts against its limit.
+                ballast.Clear();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                if (failed)
+                {
+                    Assert.Throws<InvalidOperationException>(() => decoder.Decompress(frame, decoded, out _, out _));
+                    Assert.Throws<InvalidOperationException>(() => decoder.Decompress([], decoded, out _, out _));
+                    decoder.Reset();
+                }
+
+                Assert.Equal(content.Length, Decode(decoder, frame, decoded, pieces));
+                Assert.True(content.AsSpan().SequenceEqual(decoded), $"{kibibytes} KiB left: another content");
+            }
+
+            Assert.True(failures > 5, $"{failures} failures");
+        });
+
+    /// <summary>The test in a limited heap: 64 MiB of pinned objects, which the codecs' buffers and tables are, and 32 of others of each size.</summary>
+    private static Task Run(Action body) => LimitedHeap.Run(small: 32, large: 32, pinned: 64, body);
+
+    /// <summary>
+    /// The frame of <paramref name="content"/>, in pieces, most of its blocks too large for the room each call
+    /// gives. Allocates nothing of its own: what throws is the encoder.
+    /// </summary>
+    private static int Stream(ZstdEncoder encoder, byte[] content, byte[] output)
+    {
+        int written = 0;
+        int read = 0;
+        while (true)
+        {
+            int size = Math.Min(70_000, content.Length - read);
+            bool final = read + size == content.Length;
+            OperationStatus status = encoder.Compress(
+                content.AsSpan(read, size), output.AsSpan(written, Math.Min(30_000, output.Length - written)), out int consumed, out int count, final);
+            Assert.True(status is OperationStatus.Done or OperationStatus.DestinationTooSmall);
+            read += consumed;
+            written += count;
+            if (final && status == OperationStatus.Done)
+            {
+                return written;
+            }
+        }
+    }
+
+    private static int Decode(ZstdDecoder decoder, byte[] frame, byte[] output, int pieces)
+    {
+        int read = 0;
+        int written = 0;
+        while (true)
+        {
+            OperationStatus status = decoder.Decompress(
+                frame.AsSpan(read, Math.Min(pieces, frame.Length - read)), output.AsSpan(written), out int consumed, out int count);
+            Assert.True(status is OperationStatus.Done or OperationStatus.NeedMoreData);
+            read += consumed;
+            written += count;
+            if (status == OperationStatus.Done)
+            {
+                return written;
+            }
+        }
+    }
+}

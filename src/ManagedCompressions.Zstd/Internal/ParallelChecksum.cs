@@ -80,7 +80,8 @@ internal sealed unsafe class ParallelChecksum : IThreadPoolWorkItem
 
     /// <summary>
     /// The frame failed before its checksum: stops the helper and waits until it no longer reads the
-    /// content. Nothing happens once <see cref="Finish"/> has returned.
+    /// content. Nothing happens once <see cref="Finish"/> has returned. To be called again when the wait is
+    /// interrupted.
     /// </summary>
     public void Abandon()
     {

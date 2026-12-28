@@ -77,8 +77,9 @@ public sealed unsafe partial class ZstdCompressor
         int prefixes = (_store.Capacity / 3) + 2;
         if (_literalPrefix.Length < prefixes)
         {
-            _literalPrefix = GC.AllocateArray<uint>(prefixes, pinned: true);
+            // The one tested last: were it allocated and not the other, the next block would go without.
             _sourcePrefix = GC.AllocateArray<uint>(prefixes, pinned: true);
+            _literalPrefix = GC.AllocateArray<uint>(prefixes, pinned: true);
         }
 
         uint literalTotal = 0;

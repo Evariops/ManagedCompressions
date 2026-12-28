@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -73,8 +74,7 @@ public sealed class IndependentJobFramesTests
             frames = destination.AsSpan(0, size).ToArray();
 
             // Frame by frame: the section it declares, compressed by libzstd in one shot.
-            List<FrameSpan> found = FrameScan.Scan(frames, out bool complete);
-            Assert.True(complete);
+            List<FrameSpan> found = Scan(frames);
             // A job is never smaller than the overlap libzstd would load before it (the whole window at
             // level 19), independent or not: the fast levels' small jobs make several frames.
             if (content.Length <= ZstdCompressor.MinJobsSourceSize)
@@ -109,6 +109,51 @@ public sealed class IndependentJobFramesTests
         }
     }
 
+    /// <summary>
+    /// What reads a single frame stops after the first job's section, reported done: the content is read by
+    /// going on after the bytes consumed.
+    /// </summary>
+    [Fact]
+    public async Task Decompress_reads_a_section_a_call()
+    {
+        byte[] content = DataKinds.Generate("text", 1_500_000, seed: 6);
+        var compressor = new ZstdCompressor(3) { JobFrames = ZstdJobFrames.Independent, JobSizeOverride = 512 << 10 };
+        byte[] frames = new byte[ZstdCompressor.GetMaxCompressedLength(content.Length) + 4096];
+        int size = await compressor.CompressAsync(content, frames, 3, TestContext.Current.CancellationToken);
+
+        Assert.True(ZstdDecompressor.TryGetFrameContentSize(frames.AsSpan(0, size), out ulong declared));
+        Assert.Equal(512UL << 10, declared);
+        byte[] decoded = new byte[content.Length];
+        var decompressor = new ZstdDecompressor();
+        int calls = 0;
+        int read = 0;
+        int written = 0;
+        while (read < size)
+        {
+            Assert.Equal(OperationStatus.Done, decompressor.Decompress(frames.AsSpan(read, size - read), decoded.AsSpan(written), out int consumed, out int count));
+            Assert.Equal(Math.Min(512 << 10, content.Length - written), count);
+            read += consumed;
+            written += count;
+            calls++;
+        }
+
+        Assert.Equal(3, calls);
+        Assert.True(decoded.AsSpan().SequenceEqual(content));
+    }
+
+    /// <summary>Every frame of <paramref name="source"/>, which holds nothing else.</summary>
+    private static List<FrameSpan> Scan(ReadOnlySpan<byte> source)
+    {
+        var frames = new List<FrameSpan>();
+        for (int at = 0; at < source.Length; at += frames[^1].Length)
+        {
+            Assert.True(FrameScan.TryNext(source, at, out FrameSpan frame), $"no frame at {at}");
+            frames.Add(frame);
+        }
+
+        return frames;
+    }
+
     /// <summary>One job at a time, a few, and the default degree (-1).</summary>
     private static readonly int[] Degrees = [1, 3, -1];
 
@@ -120,7 +165,6 @@ public sealed class IndependentJobFramesTests
         Assert.Equal(ZstdJobFrames.Single, compressor.JobFrames);
         byte[] destination = new byte[ZstdCompressor.GetMaxCompressedLength(content.Length)];
         int size = await compressor.CompressAsync(content, destination, 4, TestContext.Current.CancellationToken);
-        Assert.Single(FrameScan.Scan(destination.AsSpan(0, size), out bool complete));
-        Assert.True(complete);
+        Assert.Single(Scan(destination.AsSpan(0, size)));
     }
 }

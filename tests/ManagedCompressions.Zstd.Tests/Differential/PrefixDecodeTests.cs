@@ -2,6 +2,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
+using ManagedCompressions.Zstd.Internal;
 using ManagedCompressions.Zstd.Tests.Support;
 using Xunit;
 
@@ -56,6 +57,46 @@ public sealed class PrefixDecodeTests
         Assert.True(data.AsSpan(0, prefix.Length).SequenceEqual(prefix));
 
         Assert.Equal(OperationStatus.InvalidData, decompressor.DecompressPrefix(frame, new byte[data.Length], default, out _));
+    }
+
+    /// <summary>
+    /// A prefix that ends with a raw block, or a run: the block after it, a compressed one, has nothing to
+    /// add, and is not decoded, nor asked for of a source cut there.
+    /// </summary>
+    [Theory]
+    [InlineData("incompressible", 3)]
+    [InlineData("incompressible", 19)]
+    [InlineData("zeros", 3)]
+    [InlineData("zeros", 19)]
+    public void A_prefix_may_end_where_a_block_that_is_not_compressed_does(string kind, int level)
+    {
+        const int Block = 128 << 10;
+        byte[] data = [.. DataKinds.Generate(kind, 2 * Block), .. DataKinds.Generate("text", 2 * Block)];
+        byte[] frame = NativeZstd.Compress(data, new NativeZstdOptions { Quality = level });
+        CheckPrefixes(data, new NativeZstdOptions { Quality = level }, default);
+        var decompressor = new ZstdDecompressor();
+        foreach (int length in (int[])[Block - 1, Block, Block + 1, (2 * Block) - 1, 2 * Block, (2 * Block) + 1])
+        {
+            byte[] prefix = new byte[length];
+            Assert.Equal(OperationStatus.Done, decompressor.DecompressPrefix(frame, prefix, default, out int written));
+            Assert.Equal(length, written);
+            Assert.True(data.AsSpan(0, length).SequenceEqual(prefix), $"a prefix of {length} bytes");
+        }
+
+        // The source cut after its second block, raw or a run: all that a prefix of two blocks reads.
+        Assert.Equal(ZstdError.None, FrameHeader.Parse(frame, out FrameHeader header));
+        int at = header.HeaderSize;
+        int type = 0;
+        for (int i = 0; i < 2; i++)
+        {
+            int blockHeader = frame[at] | (frame[at + 1] << 8) | (frame[at + 2] << 16);
+            type = (blockHeader >> 1) & 3;
+            at += FrameFormat.BlockHeaderSize + (type == 1 ? 1 : blockHeader >> 3);
+        }
+
+        Assert.InRange(type, 0, 1);
+        Assert.Equal(OperationStatus.Done, decompressor.DecompressPrefix(frame.AsSpan(0, at), new byte[2 * Block], default, out _));
+        Assert.NotEqual(OperationStatus.Done, decompressor.DecompressPrefix(frame.AsSpan(0, at - 1), new byte[2 * Block], default, out _));
     }
 
     /// <summary>

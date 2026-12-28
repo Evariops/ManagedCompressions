@@ -71,7 +71,8 @@ public sealed partial class ZstdDecompressor
     /// When every frame declares its content size, as libzstd's and this library's one-shot frames do,
     /// each one's place in the destination is known and the frames are decoded at once, each by a
     /// decompressor of its own, into its place: a source of several frames decodes as many times faster
-    /// as there are threads and frames to share, up to what the memory can carry.
+    /// as there are threads and frames to share, up to what the memory can carry. Small frames that follow
+    /// one another go to a decompressor together.
     /// </para>
     /// <para>
     /// A single frame of 512 KiB of content or more, as <see cref="ZstdCompressor.Compress"/> or
@@ -105,25 +106,12 @@ public sealed partial class ZstdDecompressor
     {
         cancellationToken.ThrowIfCancellationRequested();
         int degree = maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount;
-        List<FrameSpan> frames = FrameScan.Scan(source.Span, out bool complete);
-        int zstdFrames = 0;
-        int sized = 0;
-        long total = 0;
-        foreach (FrameSpan frame in frames)
-        {
-            if (!frame.Skippable)
-            {
-                zstdFrames++;
-                sized += frame.ContentSize >= 0 ? 1 : 0;
-                total += Math.Max(frame.ContentSize, 0);
-            }
-        }
 
-        // In parallel when the scan found every frame, every zstd frame declares its size, and there are
-        // two of them at least; otherwise one after the other, which finds and reports any error in order.
-        // A source whose contents do not fit goes one frame after the other too, which reports the first
-        // error in the source's order, whatever it is.
-        if (degree < 2 || !complete || zstdFrames < 2 || sized != zstdFrames || total > destination.Length)
+        // In parallel when every frame holds together and declares its size, when their contents fit, and
+        // when there is work for two workers at least; otherwise one after the other, which finds and
+        // reports the first error in the source's order, whatever it is.
+        List<FrameGroup>? groups = degree < 2 ? null : FrameScan.Group(source.Span, destination.Length);
+        if (groups is null || groups.Count < 2)
         {
             return DecompressInOrder(source, destination, degree, cancellationToken);
         }
@@ -132,59 +120,80 @@ public sealed partial class ZstdDecompressor
         // only read it.
         _dictionary?.Entropy?.Huffman.BuildDoubleForSharing();
         _idleWorkers ??= new Stack<ZstdDecompressor>();
-        int workers = Math.Min(degree, zstdFrames);
-        var places = new long[frames.Count];
-        long place = 0;
-        for (int i = 0; i < frames.Count; i++)
-        {
-            places[i] = place;
-            place += frames[i].Skippable ? 0 : frames[i].ContentSize;
-        }
+        int workers = Math.Min(degree, groups.Count);
+        int total = groups[^1].Place + groups[^1].ContentSize;
 
         // What the workers rely on to decode a frame into its place without a check: the places end with
         // the destination's room or before it.
-        Debug.Assert(place == total && total <= destination.Length, "the frames' places within the destination");
+        Debug.Assert(total <= destination.Length, "the frames' places within the destination");
 
-        var shared = new SharedFrames(frames, places);
+        var shared = new SharedFrames(groups);
         using MemoryHandle sourcePin = source.Pin();
         using MemoryHandle destinationPin = destination.Pin();
         nint sourceAddress = AddressOf(sourcePin);
         nint destinationAddress = AddressOf(destinationPin);
         var tasks = new Task[workers];
-        for (int w = 0; w < workers; w++)
+        int started = 0;
+        try
         {
-            ZstdDecompressor worker = TakeWorker();
-            tasks[w] = Task.Run(() =>
+            for (; started < workers; started++)
             {
-                try
+                WorkerFault?.Invoke(started);
+                ZstdDecompressor worker = TakeWorker();
+                tasks[started] = Task.Run(() =>
                 {
-                    worker.DecompressShared(shared, sourceAddress, source.Length, destinationAddress, cancellationToken);
-                }
-                finally
+                    try
+                    {
+                        worker.DecompressShared(shared, sourceAddress, source.Length, destinationAddress, cancellationToken);
+                    }
+                    finally
+                    {
+                        ReturnWorker(worker);
+                    }
+                }, CancellationToken.None);
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        finally
+        {
+            // When a worker could not start, or failed: those left running would read the source after its
+            // pin, and write the destination after its own, when it may hold something else. Each ends the
+            // frames it is at.
+            shared.Stop();
+            for (int w = 0; w < started; w++)
+            {
+                while (!tasks[w].IsCompleted)
                 {
-                    ReturnWorker(worker);
+                    try
+                    {
+                        await tasks[w].ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        // Its failure is not the one reported; nor is that of the wait itself, begun again.
+                    }
                 }
-            }, CancellationToken.None);
+            }
         }
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
-
-        // A frame that failed is decoded again on this thread, and the frames after it: the error, or the
-        // contents, are then exactly those of the frames decoded one after the other (a frame decoded into
-        // a place of the size it declares fails otherwise than with the whole rest of the destination).
+        // A group with a frame that failed is decoded again on this thread, and the frames after it: the
+        // error, or the contents, are then exactly those of the frames decoded one after the other (a frame
+        // decoded into a place of the size it declares fails otherwise than with the whole rest of the
+        // destination).
         if (shared.FirstFailed is int failed)
         {
-            int done = (int)places[failed];
-            return done + DecompressInOrder(source.Slice(frames[failed].Offset), destination.Slice(done), degree: 1, cancellationToken);
+            int done = groups[failed].Place;
+            return done + DecompressInOrder(source.Slice(groups[failed].Offset), destination.Slice(done), degree: 1, cancellationToken);
         }
 
-        if (shared.Decoded < zstdFrames)
+        if (shared.Decoded < groups.Count)
         {
             cancellationToken.ThrowIfCancellationRequested();
         }
 
         LastError = ZstdError.None;
-        return (int)total;
+        return total;
     }
 
     /// <summary>
@@ -234,10 +243,7 @@ public sealed partial class ZstdDecompressor
             }
             finally
             {
-                _checksumHelper?.Abandon();
-                _checksumHelper = null;
-                _activeReadAhead?.End();
-                _activeReadAhead = null;
+                EndHelp();
             }
 
             if (status != OperationStatus.Done)
@@ -251,6 +257,40 @@ public sealed partial class ZstdDecompressor
 
         LastError = ZstdError.None;
         return op;
+    }
+
+    /// <summary>
+    /// The threads that helped with a frame stopped, and those at work waited for: they read the source and
+    /// the destination, pinned for the call only, and what the next frame starts them with again. An
+    /// interruption (<see cref="Thread.Interrupt"/>) does not cut the wait short: the thread is interrupted
+    /// again after it, for its next wait to throw. The helpers are let go of first, so that whatever
+    /// happens, the next frame is not taken for this one.
+    /// </summary>
+    private void EndHelp()
+    {
+        ParallelChecksum? checksum = _checksumHelper;
+        ReadAhead? readers = _activeReadAhead;
+        _checksumHelper = null;
+        _activeReadAhead = null;
+        bool interrupted = false;
+        while (true)
+        {
+            try
+            {
+                checksum?.Abandon();
+                readers?.End();
+                break;
+            }
+            catch (ThreadInterruptedException)
+            {
+                interrupted = true;
+            }
+        }
+
+        if (interrupted)
+        {
+            Thread.CurrentThread.Interrupt();
+        }
     }
 
     /// <summary>
@@ -274,38 +314,46 @@ public sealed partial class ZstdDecompressor
     /// <summary>The address of pinned memory, for the workers (an async method takes no pointer).</summary>
     private static unsafe nint AddressOf(in MemoryHandle pin) => (nint)pin.Pointer;
 
-    /// <summary>A worker's part of a parallel call: the frames it takes, one at a time, until none is left.</summary>
+    /// <summary>A worker's part of a parallel call: the groups of frames it takes, one at a time, until none is left.</summary>
     private unsafe void DecompressShared(SharedFrames shared, nint source, int sourceLength, nint destination, CancellationToken cancellationToken)
     {
         while (shared.TryTake(out int index))
         {
-            if (cancellationToken.IsCancellationRequested)
+            // SAFETY: the scan found every frame within the source, and placed the contents within the
+            // destination, as the sizes the frames declare add up.
+            FrameGroup group = shared.Groups[index];
+            Bounds.Within((byte*)source + group.Offset, group.Length, (byte*)source, (byte*)source + sourceLength);
+            var input = new ReadOnlySpan<byte>((byte*)source + group.Offset, group.Length);
+            var output = new Span<byte>((byte*)destination + group.Place, group.ContentSize);
+            while (!input.IsEmpty)
             {
-                return;
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                if (Decompress(input, output, out int consumed, out int written) != OperationStatus.Done)
+                {
+                    break;
+                }
+
+                input = input.Slice(consumed);
+                output = output.Slice(written);
             }
 
-            FrameSpan frame = shared.Frames[index];
-            if (frame.Skippable)
-            {
-                continue;
-            }
-
-            // SAFETY: the scan found every frame within the source, and the caller placed the contents
-            // within the destination, as the sizes the frames declare add up.
-            Bounds.Within((byte*)source + frame.Offset, frame.Length, (byte*)source, (byte*)source + sourceLength);
-            var input = new ReadOnlySpan<byte>((byte*)source + frame.Offset, frame.Length);
-            var output = new Span<byte>((byte*)destination + shared.Places[index], (int)frame.ContentSize);
-            if (Decompress(input, output, out int consumed, out int written) != OperationStatus.Done
-                || consumed != frame.Length || written != frame.ContentSize)
-            {
-                shared.Fail(index);
-            }
-            else
+            if (input.IsEmpty && output.IsEmpty)
             {
                 shared.Done();
             }
+            else
+            {
+                shared.Fail(index);
+            }
         }
     }
+
+    /// <summary>For the tests: what starting each worker of frames decoded in parallel runs first, given its number.</summary>
+    internal Action<int>? WorkerFault { get; set; }
 
     private ZstdDecompressor TakeWorker()
     {
@@ -335,31 +383,32 @@ public sealed partial class ZstdDecompressor
     }
 
     /// <summary>The frames of a parallel call, handed out one at a time, and the first error in their order.</summary>
-    private sealed class SharedFrames(List<FrameSpan> frames, long[] places)
+    private sealed class SharedFrames(List<FrameGroup> groups)
     {
         private readonly Lock _lock = new();
         private int _next = -1;
         private int _firstFailed = int.MaxValue;
         private int _decoded;
 
-        public List<FrameSpan> Frames { get; } = frames;
+        public List<FrameGroup> Groups { get; } = groups;
 
-        public long[] Places { get; } = places;
-
-        /// <summary>The first frame in the source that failed; null when none did.</summary>
+        /// <summary>The first group in the source with a frame that failed; null when there is none.</summary>
         public int? FirstFailed => _firstFailed == int.MaxValue ? null : _firstFailed;
 
-        /// <summary>The frames decoded without an error.</summary>
+        /// <summary>The groups decoded without an error.</summary>
         public int Decoded => Volatile.Read(ref _decoded);
 
         public void Done() => Interlocked.Increment(ref _decoded);
 
-        /// <summary>The next frame to decode; none once they are all taken, or past a frame that failed.</summary>
+        /// <summary>The next group to decode; none once they are all taken, past one that failed, or after <see cref="Stop"/>.</summary>
         public bool TryTake(out int index)
         {
             index = Interlocked.Increment(ref _next);
-            return index < Frames.Count && index < Volatile.Read(ref _firstFailed);
+            return index < Groups.Count && index < Volatile.Read(ref _firstFailed);
         }
+
+        /// <summary>Leaves no more group to take: a worker ends after the one it is at.</summary>
+        public void Stop() => Volatile.Write(ref _next, Groups.Count);
 
         public void Fail(int index)
         {

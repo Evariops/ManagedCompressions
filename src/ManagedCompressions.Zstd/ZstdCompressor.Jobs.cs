@@ -235,6 +235,8 @@ public sealed unsafe partial class ZstdCompressor
         ZstdCompressor worker = RentWorker();
         try
         {
+            // The matcher widens the window, which the first job loads the dictionary with.
+            worker.LongDistanceMatching = LongDistanceMatching;
             int written;
             fixed (byte* rented = buffer)
             fixed (RawSequence* jobSequences = sequences)
@@ -244,7 +246,6 @@ public sealed unsafe partial class ZstdCompressor
                 {
                     // The job's section alone, the frame Compress writes of it.
                     worker.AppendChecksum = AppendChecksum;
-                    worker.LongDistanceMatching = LongDistanceMatching;
                     written = worker.Compress(new ReadOnlySpan<byte>((byte*)source + plan.Start(job), size), new Span<byte>(destination, capacity), out _, out int frame)
                         == OperationStatus.Done ? frame : -1;
                 }
