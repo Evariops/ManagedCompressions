@@ -39,7 +39,8 @@ namespace ManagedCompressions.Brotli;
 /// and lets go of those no stream took between two gen 2 collections. It keeps at most 48 MiB
 /// of an encoder, and one at the default quality and window holds 10 to 45 MiB: one that holds more,
 /// after some 4 MiB of content at quality 9 for one, lets go of its tables, which its next stream builds
-/// again. The buffer between the codec and the underlying stream is rented from the shared array pool.
+/// again. In a process with little memory, under 6 GiB with 16 processors and 1.5 GiB with 4, it keeps at
+/// most 24 MiB of one. The buffer between the codec and the underlying stream is rented from the shared array pool.
 /// </para>
 /// <para>
 /// Not thread-safe, as streams are not: one operation at a time, synchronous or asynchronous. Another

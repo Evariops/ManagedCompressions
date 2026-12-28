@@ -155,6 +155,10 @@ a call leaves that call its codec and buffers, which then never go back to the p
 A parallel codec given up half-way, by a reset, a refusal or the disposal of its stream, waits for its
 workers before it returns their buffers to the shared array pool.
 
+A `BrotliStreamEncoder` or a `BrotliStreamDecoder` whose call throws, for want of memory, throws
+`InvalidOperationException` from every call after it until `Reset`. What that call took and wrote is lost:
+the same bytes given again would be in the content twice.
+
 An `XzEncoder` whose call throws refuses every call after it until `Reset`. An `XzStream` then leaves
 the file it was writing without its end, so the decoders refuse a file a failure cut short rather than
 read it as complete.
