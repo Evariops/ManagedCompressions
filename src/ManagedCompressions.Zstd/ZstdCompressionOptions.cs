@@ -74,6 +74,11 @@ public sealed class ZstdCompressionOptions
     /// it is implemented for the optimal parsers only, levels 16 and up on large sources: elsewhere
     /// <see cref="ZstdCompressor.Compress"/> throws <see cref="NotSupportedException"/>.
     /// </summary>
+    /// <remarks>
+    /// The parser depends on the size of the source as well as on the level, so nothing is refused when the
+    /// compressor is created: <see cref="ZstdCompressor.Compress"/>, <see cref="ZstdCompressor.CompressAsync"/>
+    /// and the first call of a frame of <see cref="ZstdEncoder"/> are what throws.
+    /// </remarks>
     public bool? LongDistanceMatching { get; set; }
 
     /// <summary>
