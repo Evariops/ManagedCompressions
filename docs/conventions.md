@@ -16,7 +16,8 @@ method.
 | `Lz4FrameDecoder` | the first frame | left alone |
 | `ZlibDecompressor.TryDecompress` | one stream | not allowed, as in .NET 11's `ZLibDecoder.TryDecompress` |
 | `XzDecompressor`, `LzmaDecompressor` | a whole file, every stream of an `.xz` file and its padding | not allowed |
-| `Lz4Block` | one block | **read as more of the block** |
+| `Lz4Block.Decompress`, `Lz4Block.TryDecompress` | one block | **read as more of the block** |
+| `Lz4Block.TryDecompressPartial` | a block, until the destination is full | left alone if the destination is no longer than the content; **read as more of the block** otherwise |
 
 The first four behave like .NET's `BrotliDecoder.TryDecompress`: you can hand them a buffer larger than
 the data.
@@ -24,7 +25,8 @@ the data.
 An LZ4 block is the exception to watch. It records neither its length nor an end mark, so
 `Lz4Block.Decompress` and `Lz4Block.TryDecompress` read to the end of their source, as lz4's
 `LZ4_decompress_safe` does. Store the block's length beside it and slice the source to that length, or
-write an LZ4 frame, which marks its own end.
+write an LZ4 frame, which marks its own end. If only the content's length is known,
+`Lz4Block.TryDecompressPartial` with a destination of exactly that length stops at the end of the block.
 
 A decompressing stream reads its underlying stream to the end, so what matters is what it accepts
 after the data:

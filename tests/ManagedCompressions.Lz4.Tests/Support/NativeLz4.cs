@@ -28,6 +28,8 @@ internal static unsafe class NativeLz4
         (delegate* unmanaged<void*, byte*, byte*, int, int, int, int>)Export("LZ4_compress_HC_extStateHC");
     private static readonly delegate* unmanaged<byte*, byte*, int, int, int> DecompressSafeFn =
         (delegate* unmanaged<byte*, byte*, int, int, int>)Export("LZ4_decompress_safe");
+    private static readonly delegate* unmanaged<byte*, byte*, int, int, int, int> DecompressSafePartialFn =
+        (delegate* unmanaged<byte*, byte*, int, int, int, int>)Export("LZ4_decompress_safe_partial");
 
     /// <summary><c>LZ4_versionNumber</c>: major * 10000 + minor * 100 + release.</summary>
     public static int VersionNumber => VersionNumberFn();
@@ -79,6 +81,20 @@ internal static unsafe class NativeLz4
         fixed (byte* dst = destination)
         {
             return DecompressSafeFn(src == null ? &dummy : src, dst == null ? &dummy : dst, block.Length, destination.Length);
+        }
+    }
+
+    /// <summary>
+    /// <c>LZ4_decompress_safe_partial</c>, its target and its capacity both <paramref name="destination"/>'s
+    /// length: the bytes decoded, or a negative value when lz4 refuses what it read.
+    /// </summary>
+    public static int DecompressPartial(ReadOnlySpan<byte> block, Span<byte> destination)
+    {
+        byte dummy = 0;
+        fixed (byte* src = block)
+        fixed (byte* dst = destination)
+        {
+            return DecompressSafePartialFn(src == null ? &dummy : src, dst == null ? &dummy : dst, block.Length, destination.Length, destination.Length);
         }
     }
 
