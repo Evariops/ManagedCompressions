@@ -108,6 +108,73 @@ public sealed class TreeAheadTests
     }
 
     /// <summary>
+    /// Long repetitions between stretches of ordinary content: the batches stop in the ones, for longer and
+    /// longer, and are back in the others, from wherever they had stopped.
+    /// </summary>
+    [Theory]
+    [InlineData(4, 0)]
+    [InlineData(6, 0)]
+    [InlineData(6, 1)]
+    [InlineData(9, 0)]
+    public void LongRepetitionsWriteLiblzmasBytes(int preset, int pieces)
+    {
+        OptionsLzma native = Options(preset, 18, 0, 0);
+        var random = new Random((10 * preset) + pieces);
+        byte[] data = Repetitions(random, 1_500_000);
+        if (pieces == 0)
+        {
+            Lzma2EncoderTests.AssertSame(RawEncode(data, native), Encode(new Lzma2Encoder(), Lzma2EncoderTests.ToManaged(native), data, 0), "repetitions");
+            return;
+        }
+
+        var steps = new int[300];
+        for (int i = 0; i < steps.Length; i++)
+        {
+            steps[i] = random.Next(1, 8000);
+        }
+
+        var options = LzmaOptions.FromPreset(preset);
+        options.DictionarySize = (int)native.DictSize;
+        byte[] expected = RawEncodeInSteps(data, native, true, true, steps, NativeLzma.Action.Run);
+        var encoder = new LzmaRawEncoder((LzmaRawFormat)1, options, true);
+        Lzma2EncoderTests.AssertSame(expected, LzmaRawTests.Encode(encoder, data, steps, 0, random), "repetitions in pieces");
+    }
+
+    /// <summary>
+    /// Runs of a byte, patterns shorter and longer than the nice lengths, lines that are nearly all zeros, and
+    /// ordinary content between them.
+    /// </summary>
+    private static byte[] Repetitions(Random random, int length)
+    {
+        byte[] data = Chains(random, length, 60);
+        ReadOnlySpan<int> periods = [1, 1, 2, 3, 4, 7, 12, 40, 101, 300, 4095];
+        for (int position = random.Next(20_000); position < length;)
+        {
+            int count = Math.Min(length - position, random.Next(3) == 0 ? random.Next(200) : random.Next(60_000));
+            Span<byte> part = data.AsSpan(position, count);
+            if (random.Next(4) == 0)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    part[i] = i % 64 == 63 ? (byte)'\n' : i % 2 == 1 ? (byte)',' : random.Next(200) == 0 ? (byte)'7' : (byte)'0';
+                }
+            }
+            else
+            {
+                int period = periods[random.Next(periods.Length)];
+                for (int i = period; i < count; i++)
+                {
+                    part[i] = part[i - period];
+                }
+            }
+
+            position += count + (random.Next(3) == 0 ? random.Next(100) : random.Next(30_000));
+        }
+
+        return data;
+    }
+
+    /// <summary>
     /// Input that comes in pieces, flushed or not: the positions too near its end to be searched wait for more,
     /// and those searched ahead stand whatever comes. LZMA1 has no flush.
     /// </summary>
