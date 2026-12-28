@@ -1,7 +1,6 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Threading.Tasks;
 using ManagedCompressions.Tests;
 using Xunit;
@@ -207,29 +206,8 @@ public sealed class AfterOutOfMemoryTests
             Assert.True(failures > 5, $"{failures} failures");
         });
 
-    /// <summary>
-    /// The test in a limited heap, with a limit for each of the runtime's three: small objects, large ones,
-    /// and pinned ones, which the tables are. Under a single limit, what fills the last two leaves nothing
-    /// to the first: the runtime ends the process when a collection, or a thread of the pool, finds no
-    /// memory there. These limits take the place of the single one.
-    /// </summary>
-    private static Task InALimitedHeap(Action body)
-    {
-        (string Heap, int Mebibytes)[] limits = [("SOH", 32), ("LOH", 32), ("POH", 64)];
-        foreach ((string heap, int mebibytes) in limits)
-        {
-            Environment.SetEnvironmentVariable("DOTNET_GCHeapHardLimit" + heap, (mebibytes << 20).ToString("X", CultureInfo.InvariantCulture));
-        }
-
-        // The process has started, with them, once this returns: they are not for those of other tests.
-        Task run = LimitedHeap.Run(128, body);
-        foreach ((string heap, _) in limits)
-        {
-            Environment.SetEnvironmentVariable("DOTNET_GCHeapHardLimit" + heap, null);
-        }
-
-        return run;
-    }
+    /// <summary>The test in a limited heap: 64 MiB of pinned objects, which the codecs' buffers and tables are, and 32 of others of each size.</summary>
+    private static Task InALimitedHeap(Action body) => LimitedHeap.Run(small: 32, large: 32, pinned: 64, body);
 
     /// <summary>
     /// Whether <paramref name="body"/> runs out of memory when some <paramref name="kibibytes"/> are left to
