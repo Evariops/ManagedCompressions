@@ -18,9 +18,9 @@ namespace ManagedCompressions.Brotli;
 /// and a meta-block besides, so that it moves the window once per window of content at most. It reads
 /// each byte of input once, whatever pieces the stream comes in: of the input, it keeps the part of a
 /// meta-block's header it has yet to read whole (a prefix code, a few hundred bytes at most), and once the
-/// commands start, the last 64 bytes, or the command the input ends inside; an uncompressed meta-block's
-/// bytes are content as they arrive. It accepts and refuses the streams <see cref="BrotliDecompressor"/>
-/// does, with the same <see cref="LastError"/>.
+/// commands start, the last 64 bytes, or the part of a command the input ends inside, a thousand literals
+/// or so at most; an uncompressed meta-block's bytes are content as they arrive. It accepts and refuses the
+/// streams <see cref="BrotliDecompressor"/> does, with the same <see cref="LastError"/>.
 /// </para>
 /// <para>
 /// A call that throws, for want of memory, loses what it had taken of its source: the decoder refuses every
@@ -69,6 +69,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 
     /// <summary>For the tests: the bytes of source copied into the input buffer since the decoder was made.</summary>
     internal long CopiedInput { get; private set; }
+
+    /// <summary>For the tests: the bytes of content decoded more than once since the decoder was made.</summary>
+    internal long DecodedAgain => _decoder.StreamDroppedContent;
 
     /// <summary>The bytes the decoder holds: its tables, and the buffers it rented.</summary>
     internal long RetainedBytes => (long)_input.Length + _history.Length + _decoder.RetainedBytes;
