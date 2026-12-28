@@ -74,12 +74,49 @@ public sealed class AllocationTests
     public void A_warm_compressor_allocates_nothing(string kind, int size, int quality)
     {
         Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
-        byte[] data = DataKinds.Generate(kind, size);
+        AssertAllocatesNothing(DataKinds.Generate(kind, size), quality, kind);
+    }
+
+    /// <summary>
+    /// Random content of a few symbols, a genome's letters for one, or whose symbols change every 1,000 bytes:
+    /// qualities 10 and 11 find many matches at each position of the first, and many kinds of block in the
+    /// second, for which their buffers grow in the middle of a block.
+    /// </summary>
+    [Theory]
+    [InlineData(2, false, 10)]
+    [InlineData(2, false, 11)]
+    [InlineData(4, false, 10)]
+    [InlineData(4, false, 11)]
+    [InlineData(16, true, 10)]
+    [InlineData(16, true, 11)]
+    public void A_warm_compressor_allocates_nothing_whatever_the_alphabet(int symbols, bool changing, int quality)
+    {
+        Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");
+        byte[] data = new byte[200_000];
+        var random = new Random(1);
+        int first = 0;
+        for (int i = 0; i < data.Length; i++)
+        {
+            if (changing && i % 1000 == 0)
+            {
+                first = random.Next(256);
+            }
+
+            data[i] = (byte)(first + random.Next(symbols));
+        }
+
+        AssertAllocatesNothing(data, quality, $"{symbols} symbols{(changing ? ", changing" : "")}");
+    }
+
+    private static void AssertAllocatesNothing(byte[] data, int quality, string content)
+    {
         var compressor = new BrotliCompressor(quality);
-        byte[] output = new byte[BrotliCompressor.GetMaxCompressedLength(size)];
+        byte[] output = new byte[BrotliCompressor.GetMaxCompressedLength(data.Length)];
+        byte[] expected = NativeBrotli.Compress(data, quality, 22);
         for (int i = 0; i < 3; i++)
         {
-            Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out _));
+            Assert.Equal(OperationStatus.Done, compressor.Compress(data, output, out _, out int written));
+            Assert.True(expected.AsSpan().SequenceEqual(output.AsSpan(0, written)), $"{content} q{quality}: not brotli's bytes");
         }
 
         int streams = quality >= 10 ? 2 : 10;
@@ -95,6 +132,6 @@ public sealed class AllocationTests
             perStream = Math.Min(perStream, (GC.GetAllocatedBytesForCurrentThread() - before) / streams);
         }
 
-        Assert.True(perStream <= MaxBytesPerStream, $"{kind} q{quality}: {perStream} bytes allocated per stream");
+        Assert.True(perStream <= MaxBytesPerStream, $"{content} q{quality}: {perStream} bytes allocated per stream");
     }
 }
