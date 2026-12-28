@@ -84,11 +84,13 @@ public sealed class XzDecompressionOptions
     /// out (up to the power of two above each), at most <see cref="MaxParallelMemory"/> for all of them:
     /// a call waits for the oldest before a block would take more, or once twice the degree of them are
     /// in flight, and a block too large for that memory alone is decoded on the calling thread, as
-    /// liblzma's <c>memlimit_threading</c> has it.
+    /// liblzma's <c>memlimit_threading</c> has it. A degree over 16,384, the most threads liblzma takes,
+    /// counts as 16,384.
     /// </para>
     /// <para>
     /// A call that waits for a block blocks its thread, that of <see cref="XzStream.ReadAsync(Memory{byte}, System.Threading.CancellationToken)"/>
     /// included, as liblzma's <c>lzma_code</c> blocks its own; the blocks themselves go on on the pool.
+    /// A block no thread of the pool has begun by then is decoded by the calling thread.
     /// </para>
     /// </remarks>
     public int MaxDegreeOfParallelism { get; set; } = 1;
@@ -110,6 +112,6 @@ public sealed class XzDecompressionOptions
         set => _maxParallelMemory = value >= 0 ? value : throw new ArgumentOutOfRangeException(nameof(value), value, "The memory is not negative.");
     }
 
-    /// <summary>The degree the decoder runs at: <see cref="MaxDegreeOfParallelism"/>, or the processors for 0 and less.</summary>
-    internal int Degree => MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount;
+    /// <summary>The degree the decoder runs at.</summary>
+    internal int Degree => Internal.WorkerSlots.DegreeOf(MaxDegreeOfParallelism);
 }

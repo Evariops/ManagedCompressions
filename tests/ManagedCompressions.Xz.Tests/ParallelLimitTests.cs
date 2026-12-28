@@ -91,6 +91,28 @@ public sealed class ParallelLimitTests
         Assert.InRange(decoder.IdleWorkerCount, 1, degree);
     }
 
+    /// <summary>As the fuzzing has it: the blocks left to workers decoded on the calling thread, one after the other.</summary>
+    [Fact]
+    public void A_decoder_decodes_its_blocks_in_line_when_asked_to()
+    {
+        byte[] content = Content(2 << 20);
+        byte[] file = Blocks(content, 128 << 10);
+        int caller = Environment.CurrentManagedThreadId;
+        int blocks = 0;
+        var decoder = new XzDecoder(new XzDecompressionOptions { MaxDegreeOfParallelism = 2 })
+        {
+            InlineJobs = true,
+            BlockFault = () =>
+            {
+                Assert.Equal(caller, Environment.CurrentManagedThreadId);
+                blocks++;
+            },
+        };
+        Assert.Equal(content, Decode(decoder, file));
+        Assert.Equal(16, blocks);
+        Assert.Equal(1, decoder.IdleWorkerCount);
+    }
+
     /// <summary>
     /// Blocks of 100,000 bytes, whose content the pool hands out in 131,072 bytes, and their compressed
     /// bytes, some 21,000, in 32,768: 163,840 a block. Two of them fit in 400,000, three do not; one
@@ -116,6 +138,41 @@ public sealed class ParallelLimitTests
             Assert.Equal(0, decoder.MostInFlight);
             Assert.Equal(0, decoder.IdleWorkerCount);
         }
+    }
+
+    /// <summary>
+    /// The largest degree a caller can ask for, whose double, the blocks in flight, no <see cref="int"/>
+    /// holds: the same bytes as at any other, and more than one block decoding at once.
+    /// </summary>
+    [Fact]
+    public void The_largest_degree_runs_as_any_other()
+    {
+        const int BlockSize = 128 << 10;
+        byte[] content = Content(8 * BlockSize);
+        byte[] expected = Blocks(content, BlockSize);
+        var encoder = new XzEncoder(new XzCompressionOptions { Preset = 1, BlockSize = BlockSize, MaxDegreeOfParallelism = int.MaxValue });
+        var file = new MemoryStream();
+        Write(encoder, content, file);
+        Finish(encoder, file);
+        Assert.Equal(expected, file.ToArray());
+
+        using var two = new CountdownEvent(2);
+        int blocks = 0;
+        bool together = true;
+        var decoder = new XzDecoder(new XzDecompressionOptions { MaxDegreeOfParallelism = int.MaxValue })
+        {
+            BlockFault = () =>
+            {
+                // The first block waits for the second one to begin.
+                if (Interlocked.Increment(ref blocks) <= 2)
+                {
+                    two.Signal();
+                    together &= two.Wait(TimeSpan.FromSeconds(20));
+                }
+            },
+        };
+        Assert.Equal(content, Decode(decoder, expected));
+        Assert.True(together, "one block at a time");
     }
 
     /// <summary>
@@ -235,6 +292,45 @@ public sealed class ParallelLimitTests
 
         Assert.Equal(content, Decode(decoder, file));
         Assert.True(blocks >= 3, $"{blocks} blocks went to workers");
+    }
+
+    /// <summary>
+    /// A block a worker refused is decoded again on the calling thread, in a window of its own:
+    /// counted in what the decoder holds, and let go of with the stream. The pool of the streams' decoders,
+    /// which keeps those that hold little, would otherwise keep it for as long as they serve.
+    /// </summary>
+    [Fact]
+    public void A_decoder_lets_go_of_the_window_of_a_block_it_decoded_again()
+    {
+        const int BlockSize = 4 << 20;
+        byte[] block = Content(BlockSize);
+        byte[] damaged = Blocks([.. block, .. block, .. block], BlockSize);
+
+        // The last byte of the first block, its check's: the second one, the same, starts after it.
+        ReadOnlySpan<byte> header = damaged.AsSpan(12, 12);
+        damaged[24 + damaged.AsSpan(24).IndexOf(header) - 1] ^= 1;
+        var decoder = new XzDecoder(new XzDecompressionOptions { MaxDegreeOfParallelism = 3 });
+        byte[] room = new byte[1 << 16];
+        long most = 0;
+        for (int stream = 0; stream < 2; stream++)
+        {
+            int position = 0;
+            OperationStatus status;
+            do
+            {
+                status = decoder.Decompress(damaged.AsSpan(position), room, out int consumed, out _);
+                position += consumed;
+                most = Math.Max(most, decoder.RetainedBytes);
+            }
+            while (status == OperationStatus.DestinationTooSmall);
+            Assert.Equal(OperationStatus.InvalidData, status);
+            Assert.Equal(XzError.CheckMismatch, decoder.LastError);
+
+            // Preset 1's dictionary, 1 MiB, and room for a chunk after it, 2 MiB.
+            Assert.InRange(most, 3 << 20, BlockSize);
+            decoder.Reset();
+            Assert.InRange(decoder.RetainedBytes, 0, 1 << 20);
+        }
     }
 
     /// <summary><paramref name="content"/> in blocks of <paramref name="blockSize"/>, both sizes in their headers.</summary>

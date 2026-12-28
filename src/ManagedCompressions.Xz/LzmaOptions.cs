@@ -321,7 +321,8 @@ public sealed class XzCompressionOptions
     /// and each block in flight its content and its output: up to twice the degree of them, as
     /// <c>xz -T</c> keeps its output queue, the degree of them compressing at once. A call blocks its
     /// thread once that many are in flight, that of <see cref="XzStream.WriteAsync(ReadOnlyMemory{byte}, System.Threading.CancellationToken)"/>
-    /// included, until the oldest one is done. <see cref="XzCompressor.CompressAsync"/> takes its degree
+    /// included, until the oldest one is done, and compresses that one itself if no thread of the pool has
+    /// begun it. <see cref="XzCompressor.CompressAsync"/> takes its degree
     /// as an argument instead, and waits without blocking.
     /// </para>
     /// <para>
@@ -329,12 +330,13 @@ public sealed class XzCompressionOptions
     /// some 1.5 GiB at preset 6 on 8 threads (blocks of 24 MiB). The degree is what bounds it, as in
     /// <c>lzma_stream_encoder_mt</c>: no option caps it otherwise, where <see cref="XzDecompressionOptions.MaxParallelMemory"/>
     /// caps the decoder's. With 0 or less, the degree is the machine's processors, and so is the memory.
+    /// A degree over 16,384, the most threads liblzma takes, counts as 16,384.
     /// </para>
     /// </remarks>
     public int MaxDegreeOfParallelism { get; set; } = 1;
 
-    /// <summary>The degree the encoder runs at: <see cref="MaxDegreeOfParallelism"/>, or the processors for 0 and less.</summary>
-    internal int Degree => MaxDegreeOfParallelism > 0 ? MaxDegreeOfParallelism : Environment.ProcessorCount;
+    /// <summary>The degree the encoder runs at.</summary>
+    internal int Degree => Internal.WorkerSlots.DegreeOf(MaxDegreeOfParallelism);
 
     internal Internal.LzmaEncoderOptions EncoderOptions() =>
         Lzma2 is null && !Extreme ? LzmaOptions.PresetOptions(_preset) : (Lzma2 ?? LzmaOptions.FromPreset(_preset, extreme: true)).ToEncoderOptions();

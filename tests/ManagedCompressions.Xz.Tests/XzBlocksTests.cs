@@ -56,6 +56,25 @@ public sealed class XzBlocksTests
         await Assert.ThrowsAsync<ArgumentException>(async () => await compressor.CompressAsync(data, output.AsMemory(0, expected.Length - 1), degree, TestContext.Current.CancellationToken));
     }
 
+    /// <summary>
+    /// Noise in four blocks, of the preset's own size: more than the bound of a file of one block, which is
+    /// <see cref="XzCompressor.Compress"/>'s, and within the bound that takes the block size.
+    /// </summary>
+    [Fact]
+    public async Task TheBoundOfOneBlockIsNotThatOfSeveral()
+    {
+        byte[] data = Shapes.Make(new Random(9), 4 << 20, 0);
+        var compressor = new XzCompressor(preset: 0);
+        Assert.Equal(1 << 20, compressor.BlockSize);
+        long one = XzCompressor.GetMaxCompressedLength(data.Length);
+        long several = XzCompressor.GetMaxCompressedLength(data.Length, compressor.BlockSize);
+        Assert.InRange(one, 0, several - 1);
+
+        Assert.Equal(OperationStatus.Done, compressor.Compress(data, new byte[one], out _, out _));
+        await Assert.ThrowsAsync<ArgumentException>(async () => await compressor.CompressAsync(data, new byte[one], cancellationToken: TestContext.Current.CancellationToken));
+        Assert.InRange(await compressor.CompressAsync(data, new byte[several], cancellationToken: TestContext.Current.CancellationToken), one + 1, several);
+    }
+
     [Theory]
     [MemberData(nameof(Cases))]
     public void TheEncoderWritesLiblzmasBlocks(int preset, int dictLog, int checkIndex, int length, int shape, int blockSize, int degree, int filterIndex)

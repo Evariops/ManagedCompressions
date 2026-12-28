@@ -22,6 +22,9 @@ public sealed partial class XzDecompressor
     /// </summary>
     internal bool InlineJobs { get; set; }
 
+    /// <summary>For the tests: what <see cref="DecompressAsync"/> runs on the calling thread before it starts each worker.</summary>
+    internal Action? WorkerFault { get; set; }
+
     /// <summary>
     /// Decompresses the <c>.xz</c> file <paramref name="source"/> into the start of
     /// <paramref name="destination"/>, its blocks on up to <paramref name="maxDegreeOfParallelism"/> threads.
@@ -30,9 +33,12 @@ public sealed partial class XzDecompressor
     /// <param name="destination">Where the content is written, the streams' one after the other.</param>
     /// <param name="maxDegreeOfParallelism">
     /// The most threads the call uses at once; 0 or less for <see cref="Environment.ProcessorCount"/>, 1
-    /// for the calling thread alone.
+    /// for the calling thread alone. Over 16,384, it counts as 16,384.
     /// </param>
-    /// <param name="cancellationToken">Stops the blocks not started yet.</param>
+    /// <param name="cancellationToken">
+    /// Stops the blocks not started yet, on the calling thread too; those being decoded run to their end,
+    /// which the call waits for, since they write into the destination.
+    /// </param>
     /// <returns>The size of the content.</returns>
     /// <remarks>
     /// <para>
@@ -74,6 +80,10 @@ public sealed partial class XzDecompressor
         {
             return Start(source, destination, maxDegreeOfParallelism, cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<int>(cancellationToken);
+        }
         catch (Exception e)
         {
             // In the task, as an async method has it: a refusal on the calling thread too.
@@ -87,27 +97,28 @@ public sealed partial class XzDecompressor
     /// </summary>
     private ValueTask<int> Start(ReadOnlyMemory<byte> source, Memory<byte> destination, int maxDegreeOfParallelism, CancellationToken cancellationToken)
     {
-        int degree = maxDegreeOfParallelism > 0 ? maxDegreeOfParallelism : Environment.ProcessorCount;
+        int degree = WorkerSlots.DegreeOf(maxDegreeOfParallelism);
         if (degree < 2)
         {
-            return new ValueTask<int>(DecompressInOrder(source.Span, destination.Span));
+            return new ValueTask<int>(DecompressInOrder(source.Span, destination.Span, cancellationToken));
         }
 
         var jobs = new List<BlockJob>();
-        XzError error = DecodeFile(source.Span, destination.Span, out int written, jobs);
+        XzError error = DecodeFile(source.Span, destination.Span, out int written, jobs, cancellationToken);
         if (error != XzError.None)
         {
             // With no block left to the workers, the file went as Decompress goes: its error is that one.
-            return new ValueTask<int>(jobs.Count == 0 ? Refuse(error) : DecompressInOrder(source.Span, destination.Span));
+            return new ValueTask<int>(jobs.Count == 0 ? Refuse(error) : DecompressInOrder(source.Span, destination.Span, cancellationToken));
         }
 
         if (jobs.Count == 1 || InlineJobs)
         {
             foreach (BlockJob job in jobs)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (DecodeJob(job, source.Span, destination.Span) != XzError.None)
                 {
-                    return new ValueTask<int>(DecompressInOrder(source.Span, destination.Span));
+                    return new ValueTask<int>(DecompressInOrder(source.Span, destination.Span, cancellationToken));
                 }
             }
 
@@ -125,28 +136,47 @@ public sealed partial class XzDecompressor
         _idleWorkers ??= new Stack<XzDecompressor>();
         var shared = new SharedBlocks(jobs);
         var tasks = new Task[workers];
-        for (int w = 0; w < workers; w++)
+        int started = 0;
+        try
         {
-            XzDecompressor worker = TakeWorker();
-            tasks[w] = Task.Run(
-                () =>
-                {
-                    try
+            while (started < workers)
+            {
+                WorkerFault?.Invoke();
+                XzDecompressor worker = TakeWorker();
+                tasks[started] = Task.Run(
+                    () =>
                     {
-                        worker.DecodeShared(shared, source, destination, cancellationToken);
-                    }
-                    finally
-                    {
-                        ReturnWorker(worker);
-                    }
-                },
-                CancellationToken.None);
+                        try
+                        {
+                            worker.DecodeShared(shared, source, destination, cancellationToken);
+                        }
+                        finally
+                        {
+                            ReturnWorker(worker);
+                        }
+                    },
+                    CancellationToken.None);
+                started++;
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Short of memory for the next worker, most likely. Those at work would write into the
+            // destination after the call: they take no other block, and are waited for.
+            shared.Stop();
+            for (int w = 0; w < started; w++)
+            {
+                await tasks[w].ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+
+            throw;
         }
 
-        await Task.WhenAll(tasks).ConfigureAwait(false);
         if (shared.FirstFailed is not null)
         {
-            return DecompressInOrder(source.Span, destination.Span);
+            return DecompressInOrder(source.Span, destination.Span, cancellationToken);
         }
 
         if (shared.Decoded < jobs.Count)
@@ -224,10 +254,10 @@ public sealed partial class XzDecompressor
         return true;
     }
 
-    /// <summary>The file on the calling thread, as <see cref="Decompress"/> decodes it.</summary>
-    private int DecompressInOrder(ReadOnlySpan<byte> source, Span<byte> destination)
+    /// <summary>The file on one thread, as <see cref="Decompress"/> decodes it, unless it is cancelled between two blocks.</summary>
+    private int DecompressInOrder(ReadOnlySpan<byte> source, Span<byte> destination, CancellationToken cancellationToken)
     {
-        XzError error = DecodeFile(source, destination, out int written, null);
+        XzError error = DecodeFile(source, destination, out int written, null, cancellationToken);
         return error == XzError.None ? Accept(written) : Refuse(error);
     }
 
@@ -317,6 +347,9 @@ public sealed partial class XzDecompressor
             index = Interlocked.Increment(ref _next);
             return index < Jobs.Count && index < Volatile.Read(ref _firstFailed);
         }
+
+        /// <summary>Hands out no block any more.</summary>
+        public void Stop() => Fail(-1);
 
         public void Fail(int index)
         {

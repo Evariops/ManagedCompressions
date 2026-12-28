@@ -35,6 +35,11 @@ public enum LzmaRawFormat
 /// not to (<c>LZMA_FILTER_LZMA1EXT</c> without <c>LZMA_LZMA1EXT_ALLOW_EOPM</c>), its reader then
 /// knowing its size; LZMA2 ends with a zero.
 /// </para>
+/// <para>
+/// A call that throws, out of memory, leaves the data cut short: the next calls throw
+/// <see cref="InvalidOperationException"/> until <see cref="Reset"/>, rather than write some of the
+/// content twice.
+/// </para>
 /// <para>An encoder keeps its buffers from one stream to the next: once warm, it allocates nothing. It is not thread-safe.</para>
 /// </remarks>
 public sealed class LzmaRawEncoder
@@ -46,6 +51,9 @@ public sealed class LzmaRawEncoder
     private readonly Lzma2Encoder? _lzma2;
     private readonly byte[] _properties;
     private bool _started;
+
+    /// <summary>A call threw: what it had taken and written, its caller does not know.</summary>
+    private bool _failed;
 
     /// <summary>The action in progress, other than <c>LZMA_RUN</c>: the calls must repeat it until it is done.</summary>
     private int _action = LzWindow.ActionRun;
@@ -88,10 +96,11 @@ public sealed class LzmaRawEncoder
     /// <summary>The memory the encoder holds on to, roughly.</summary>
     internal long RetainedBytes => _lzma1?.RetainedBytes ?? _lzma2!.RetainedBytes;
 
-    /// <summary>Forgets the data in progress: the next call begins new data.</summary>
+    /// <summary>Forgets the data in progress: the next call begins new data. The one way on for an encoder a call threw from.</summary>
     public void Reset()
     {
         _started = false;
+        _failed = false;
         _action = LzWindow.ActionRun;
     }
 
@@ -106,7 +115,10 @@ public sealed class LzmaRawEncoder
     /// <see cref="OperationStatus.DestinationTooSmall"/> when the destination filled first: call again
     /// with the rest of the source.
     /// </returns>
-    /// <exception cref="InvalidOperationException">A flush is in progress, which must end first.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// A flush is in progress, which must end first; or an earlier call threw, which left the data cut
+    /// short: <see cref="Reset"/> begins new data.
+    /// </exception>
     public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock) =>
         Code(source, destination, out bytesConsumed, out bytesWritten, isFinalBlock ? LzWindow.ActionFinish : LzWindow.ActionRun);
 
@@ -118,32 +130,39 @@ public sealed class LzmaRawEncoder
     /// when the destination filled first: flush again.
     /// </returns>
     /// <exception cref="NotSupportedException">The format is LZMA1, which has no flush.</exception>
-    /// <exception cref="InvalidOperationException">Another action is in progress, which must end first.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Another action is in progress, which must end first; or an earlier call threw: <see cref="Reset"/>
+    /// begins new data.
+    /// </exception>
     public OperationStatus Flush(Span<byte> destination, out int bytesWritten) => _format == LzmaRawFormat.Lzma1
         ? throw new NotSupportedException("LZMA1 has no flush.")
         : Code([], destination, out _, out bytesWritten, LzWindow.ActionSyncFlush);
 
     private OperationStatus Code(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, int action)
     {
+        if (_failed)
+        {
+            throw new InvalidOperationException("A call threw while compressing: the data is cut short, and goes no further until a reset.");
+        }
+
         if (_action != LzWindow.ActionRun && action != _action)
         {
             throw new InvalidOperationException("An action is in progress: repeat it until it is done.");
         }
 
-        if (!_started)
-        {
-            bool valid = _lzma1?.Start(_options, uint.MaxValue, _endMarker) ?? _lzma2!.Start(_options, uint.MaxValue);
-            if (!valid)
-            {
-                throw new ArgumentException("The LZMA options are invalid.");
-            }
-
-            _started = true;
-        }
-
         int inPos = 0;
         int outPos = 0;
-        bool done = _lzma1?.Code(source, ref inPos, destination, ref outPos, action) ?? _lzma2!.Code(source, ref inPos, destination, ref outPos, action);
+        bool done;
+        try
+        {
+            done = Run(source, ref inPos, destination, ref outPos, action);
+        }
+        catch
+        {
+            _failed = true;
+            throw;
+        }
+
         bytesConsumed = inPos;
         bytesWritten = outPos;
         if (action == LzWindow.ActionRun)
@@ -165,6 +184,23 @@ public sealed class LzmaRawEncoder
 
         return OperationStatus.Done;
     }
+
+    /// <summary>The data, started if need be: true once an action other than <c>LZMA_RUN</c> is done.</summary>
+    private bool Run(ReadOnlySpan<byte> source, ref int inPos, Span<byte> destination, ref int outPos, int action)
+    {
+        if (!_started)
+        {
+            bool valid = _lzma1?.Start(_options, uint.MaxValue, _endMarker) ?? _lzma2!.Start(_options, uint.MaxValue);
+            if (!valid)
+            {
+                throw new ArgumentException("The LZMA options are invalid.");
+            }
+
+            _started = true;
+        }
+
+        return _lzma1?.Code(source, ref inPos, destination, ref outPos, action) ?? _lzma2!.Code(source, ref inPos, destination, ref outPos, action);
+    }
 }
 
 /// <summary>
@@ -184,6 +220,10 @@ public sealed class LzmaRawEncoder
 /// <see cref="XzDecompressionOptions.MaxDictionarySize"/>, beyond which every call is refused
 /// (<see cref="XzError.DictionaryTooLarge"/>). A decoder serves one stream at a time, and is not
 /// thread-safe. Once warm, it allocates nothing.
+/// </para>
+/// <para>
+/// A call that throws, out of memory, loses the content it had decoded: the next calls throw
+/// <see cref="InvalidOperationException"/> until <see cref="Reset"/>, rather than go on past it.
 /// </para>
 /// </remarks>
 public sealed class LzmaRawDecoder
@@ -253,11 +293,17 @@ public sealed class LzmaRawDecoder
     /// data is corrupt (see <see cref="LastError"/>): from then on, until <see cref="Reset"/>, the
     /// decoder refuses every call.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, which lost the content it had decoded: <see cref="Reset"/> begins new data.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten) => _lzma1 is not null
         ? _lzma1.Decompress(source, destination, out bytesConsumed, out bytesWritten)
         : _lzma2!.Decompress(source, destination, out bytesConsumed, out bytesWritten);
 
-    /// <summary>Forgets the data in progress and any refusal: the next call starts new data, with the same properties.</summary>
+    /// <summary>
+    /// Forgets the data in progress and any refusal: the next call starts new data, with the same
+    /// properties. The one way on for a decoder a call threw from.
+    /// </summary>
     public void Reset()
     {
         _lzma1?.Reset();

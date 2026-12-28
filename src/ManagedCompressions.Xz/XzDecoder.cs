@@ -3,7 +3,7 @@ using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Numerics;
-using System.Threading.Tasks;
+using System.Threading;
 using ManagedCompressions.Internal;
 using ManagedCompressions.Xz.Internal;
 
@@ -34,13 +34,20 @@ namespace ManagedCompressions.Xz;
 /// next ones arrive, its content then given out in its order; a block without sizes is decoded here,
 /// once the blocks before it are out. A call may return <see cref="OperationStatus.NeedMoreData"/>
 /// while blocks are still decoding: their content comes out in the next calls, and the end of a stream
-/// waits for them. The verdict on invalid data is the one a decoder on one thread gives, a block that
+/// waits for them. A block no thread of the pool has begun when the decoder can go no further without it
+/// is decoded by the calling thread: a pool whose threads are all taken delays a call, and never holds
+/// it. The verdict on invalid data is the one a decoder on one thread gives, a block that
 /// fails being decoded again here; the content before it is all given out, but at an end of input that
 /// cuts the stream short.
 /// </para>
 /// <para>
+/// A call that throws, out of memory, loses the content it had decoded: the next calls throw
+/// <see cref="InvalidOperationException"/> until <see cref="Reset"/>, rather than go on past it to an end
+/// that nothing would tell from the content's.
+/// </para>
+/// <para>
 /// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing (on
-/// several threads, but for the tasks of its blocks; their buffers come from <see cref="ArrayPool{T}.Shared"/>).
+/// several threads, but for its blocks' own objects; their buffers come from <see cref="ArrayPool{T}.Shared"/>).
 /// </para>
 /// </remarks>
 public sealed unsafe class XzDecoder : IPooledCodec
@@ -66,6 +73,9 @@ public sealed unsafe class XzDecoder : IPooledCodec
         /// <summary>Raw LZMA2: its end reached; what follows is left untaken.</summary>
         RawEnd,
         Failed,
+
+        /// <summary>A call threw: the stream cannot go on, short of the content it lost.</summary>
+        Broken,
 
         /// <summary>On several threads: a block with both sizes, its bytes gathered whole for a worker.</summary>
         ParallelGather,
@@ -218,7 +228,9 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
     /// <summary>
     /// On several threads: a block a worker refused, decoded again on the calling thread by
-    /// <see cref="_replayDecoder"/>, for the content and the verdict the calling thread alone gives.
+    /// <see cref="_replayDecoder"/>, for the content and the verdict the calling thread alone gives. That
+    /// decoder, whose window may be as large as this one's, is let go of with the stream: files a worker
+    /// refuses blocks of are few.
     /// </summary>
     private BlockJob? _replay;
     private int _replayPos;
@@ -236,7 +248,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// </summary>
     internal bool InlineJobs { get; set; }
 
-    /// <summary>For the tests: what each block's decoding on a worker runs first.</summary>
+    /// <summary>For the tests: what each block's decoding runs first, on whichever thread does it.</summary>
     internal Action? BlockFault { get; set; }
 
     /// <summary>
@@ -315,7 +327,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
     public XzError LastError { get; private set; }
 
     /// <summary>The memory the decoder holds on to, its window and buffers, roughly.</summary>
-    internal long RetainedBytes => (long)_window.Length + _chunk.Length;
+    internal long RetainedBytes => (long)_window.Length + _chunk.Length + (_replayDecoder?.RetainedBytes ?? 0);
 
     long IPooledCodec.RetainedBytes => RetainedBytes;
 
@@ -326,6 +338,8 @@ public sealed unsafe class XzDecoder : IPooledCodec
         {
             _window = [];
         }
+
+        ((IPooledCodec?)_replayDecoder)?.Trim(limit);
     }
 
     /// <summary>
@@ -346,11 +360,25 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// the stream is not valid <c>.xz</c> (see <see cref="LastError"/>): from then on, until
     /// <see cref="Reset"/>, the decoder refuses every call.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, which lost the content it had decoded: <see cref="Reset"/> begins another stream.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
+        ThrowIfBroken();
         int inPos = 0;
         int outPos = 0;
-        OperationStatus status = Run(source, ref inPos, destination, ref outPos);
+        OperationStatus status;
+        try
+        {
+            status = Run(source, ref inPos, destination, ref outPos);
+        }
+        catch
+        {
+            Break();
+            throw;
+        }
+
         _taken += inPos;
         bytesConsumed = inPos;
         bytesWritten = outPos;
@@ -358,8 +386,27 @@ public sealed unsafe class XzDecoder : IPooledCodec
     }
 
     /// <summary>
+    /// After an exception: what the call had decoded, and counted as given out, never reached the caller. A
+    /// decoder that went on would leave it out without a word, so this one refuses to until a reset.
+    /// </summary>
+    private void Break()
+    {
+        _stage = Stage.Broken;
+        ReleaseHashes();
+        AbandonJobs();
+    }
+
+    private void ThrowIfBroken()
+    {
+        if (_stage == Stage.Broken)
+        {
+            throw new InvalidOperationException("A call threw while decompressing: some of the content is lost, and the decoder goes no further until a reset.");
+        }
+    }
+
+    /// <summary>
     /// Forgets the stream in progress and any refusal: the next call starts a new stream, whose first
-    /// bytes must be a stream header. The buffers are kept.
+    /// bytes must be a stream header. The buffers are kept. The one way on for a decoder a call threw from.
     /// </summary>
     public void Reset()
     {
@@ -405,12 +452,23 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// </remarks>
     internal XzError EndOfInput()
     {
+        ThrowIfBroken();
         if (_stage == Stage.Failed)
         {
             return LastError;
         }
 
-        XzError error = EndOfInputVerdict();
+        XzError error;
+        try
+        {
+            error = EndOfInputVerdict();
+        }
+        catch
+        {
+            Break();
+            throw;
+        }
+
         if (error != XzError.None)
         {
             AbandonJobs();
@@ -541,11 +599,19 @@ public sealed unsafe class XzDecoder : IPooledCodec
                         return OperationStatus.NeedMoreData;
                     }
 
-                    _gathering = null;
-                    job.Task = InlineJobs
-                        ? Task.FromResult(job.Decode())
-                        : _slots!.RunAsync(static state => ((BlockJob)state!).Decode(), job);
+                    // In the queue before it starts, for AbandonJobs to find it there whatever throws.
                     _jobs.Enqueue(job);
+                    _gathering = null;
+                    if (InlineJobs)
+                    {
+                        _slots!.RunHere(job);
+                        job.ThrowIfFailed();
+                    }
+                    else
+                    {
+                        _slots!.Start(job);
+                    }
+
                     _index.AppendBlock((ulong)job.HeaderSize + job.Header.CompressedSize + (ulong)XzFormat.CheckSizes[job.Check], job.Header.UncompressedSize);
                     _stage = Stage.BlockStart;
                     break;
@@ -826,7 +892,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
             return false;
         }
 
-        _gathering = new BlockJob(this)
+        _gathering = new BlockJob(_slots!, this)
         {
             Header = _block,
             HeaderSize = _need,
@@ -913,7 +979,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
             }
 
             BlockJob head = _jobs.Peek();
-            if (wait == Wait.None && !head.Task!.IsCompleted)
+            if (wait == Wait.None && !head.IsDone)
             {
                 return Served.Out;
             }
@@ -923,21 +989,8 @@ public sealed unsafe class XzDecoder : IPooledCodec
                 wait = Wait.None;
             }
 
+            XzError result = ResultOf(head);
             _jobs.Dequeue();
-            XzError result;
-            try
-            {
-                result = head.Task!.GetAwaiter().GetResult();
-            }
-            catch (Exception e)
-            {
-                // Not a verdict, which a worker returns: out of memory on its thread, or a bug. Decoded
-                // again here, alone, the block gives its content and its verdict all the same; a bug
-                // does not hide from the tests, which run checked builds too.
-                WorkerThrew(e);
-                result = XzError.CorruptData;
-            }
-
             if (result == XzError.None)
             {
                 _handing = head;
@@ -975,18 +1028,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         foreach (BlockJob job in _jobs)
         {
-            XzError result;
-            try
-            {
-                result = job.Task!.GetAwaiter().GetResult();
-            }
-            catch (Exception e)
-            {
-                WorkerThrew(e);
-                result = XzError.CorruptData;
-            }
-
-            if (result != XzError.None)
+            if (ResultOf(job) != XzError.None)
             {
                 XzError error = VerdictOf(job, job.Length, whole: true);
                 if (error != XzError.None)
@@ -1006,6 +1048,27 @@ public sealed unsafe class XzDecoder : IPooledCodec
         return _stage != Stage.Drain ? XzError.None
             : _afterDrain == AfterDrain.Refuse ? _deferred
             : XzError.Truncated;
+    }
+
+    /// <summary>
+    /// What a worker made of <paramref name="job"/>, waited for, or the calling thread when no worker has
+    /// begun it. The job stays in the queue until it is done: an interruption of the wait, the calling
+    /// thread's affair, comes out and leaves it there, for <see cref="AbandonJobs"/> to give its buffers
+    /// back once its worker is through with them.
+    /// </summary>
+    private static XzError ResultOf(BlockJob job)
+    {
+        job.Finish();
+        if (job.Failure is { } thrown)
+        {
+            // Not a verdict, which a worker returns: out of memory on its thread, or a bug. Decoded
+            // again here, alone, the block gives its content and its verdict all the same; a bug
+            // does not hide from the tests, which run checked builds too.
+            WorkerThrew(thrown);
+            return XzError.CorruptData;
+        }
+
+        return job.Verdict;
     }
 
     /// <summary>A worker's exception: out of memory, the one a worker may meet; any other, a bug of the library.</summary>
@@ -1075,23 +1138,28 @@ public sealed unsafe class XzDecoder : IPooledCodec
     /// <summary>Whether the decoder stands between two blocks: a block begun by <see cref="BeginBlock"/> is done.</summary>
     private bool BetweenBlocks => _stage == Stage.BlockStart;
 
-    /// <summary>The blocks in flight waited for and forgotten, their buffers given back.</summary>
+    /// <summary>
+    /// The blocks in flight forgotten, their failures with them, their buffers given back: those no worker
+    /// has begun dropped, the others waited for. An interruption waits for the end: the thread is
+    /// interrupted again then.
+    /// </summary>
     private void AbandonJobs()
     {
+        bool interrupted = false;
+        foreach (BlockJob job in _jobs)
+        {
+            job.Drop();
+        }
+
         while (_jobs.Count > 0)
         {
-            BlockJob job = _jobs.Dequeue();
-            try
-            {
-                job.Task!.Wait();
-            }
-            catch (AggregateException)
-            {
-                // Abandoned: its failure is not reported.
-            }
-
+            BlockJob job = _jobs.Peek();
+            interrupted |= job.WaitThrough();
+            _jobs.Dequeue();
             ReturnJob(job);
         }
+
+        _slots?.Clear();
 
         if (_handing is not null)
         {
@@ -1110,8 +1178,13 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         _handing = null;
         _replay = null;
+        _replayDecoder = null;
         _gathering = null;
         _inFlight = 0;
+        if (interrupted)
+        {
+            Thread.CurrentThread.Interrupt();
+        }
     }
 
     private void ReturnJob(BlockJob job)
@@ -1124,7 +1197,11 @@ public sealed unsafe class XzDecoder : IPooledCodec
 
         _inFlight -= job.Memory;
         ArrayPool<byte>.Shared.Return(job.Bytes);
-        ArrayPool<byte>.Shared.Return(job.Content);
+        if (job.Content.Length > 0)
+        {
+            // None when it could not be rented.
+            ArrayPool<byte>.Shared.Return(job.Content);
+        }
     }
 
     private XzDecompressor RentWorker()
@@ -1149,7 +1226,7 @@ public sealed unsafe class XzDecoder : IPooledCodec
     }
 
     /// <summary>A block left to a worker: its bytes from its header to its check, then its content and its verdict.</summary>
-    private sealed class BlockJob(XzDecoder owner)
+    private sealed class BlockJob(WorkerSlots slots, XzDecoder owner) : BlockWork(slots)
     {
         public BlockHeader Header;
         public int HeaderSize;
@@ -1165,15 +1242,15 @@ public sealed unsafe class XzDecoder : IPooledCodec
         public long Memory;
         public byte[] Bytes = [];
         public byte[] Content = [];
-        public Task<XzError>? Task;
+        public XzError Verdict;
 
-        public XzError Decode()
+        protected override void Run()
         {
             XzDecompressor worker = owner.RentWorker();
             try
             {
                 owner.BlockFault?.Invoke();
-                return worker.DecodeLoneBlock(Bytes.AsSpan(0, Length), Content.AsSpan(0, ContentLength), Check);
+                Verdict = worker.DecodeLoneBlock(Bytes.AsSpan(0, Length), Content.AsSpan(0, ContentLength), Check);
             }
             finally
             {

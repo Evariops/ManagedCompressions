@@ -157,7 +157,13 @@ workers before it returns their buffers to the shared array pool.
 
 An `XzEncoder` whose call throws refuses every call after it until `Reset`. An `XzStream` then leaves
 the file it was writing without its end, so the decoders refuse a file a failure cut short rather than
-read it as complete.
+read it as complete. An `XzDecoder`, `LzmaDecoder` or `LzmaRawDecoder` whose call throws, out of memory,
+does the same: the content that call had decoded is lost, and the decoder does not go on past it. So does
+an `LzmaEncoder` or an `LzmaRawEncoder`, which would otherwise write some of the content twice.
+
+A thread interrupted (`Thread.Interrupt`) while an `XzEncoder` or an `XzDecoder` waits for its workers
+gets the `ThreadInterruptedException` out of that call, which counts as one that threw. The codec first
+waits for the workers to end. `Reset` waits for them too, does its work, and leaves the thread interrupted.
 
 ## Platforms
 
