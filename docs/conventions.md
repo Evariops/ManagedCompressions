@@ -140,6 +140,22 @@ collector, and the next stream allocates its own. An `XzStream` at the highest p
 together than one setting may hold: past that, the codecs returned longest ago are let go of first. It
 lets go of those no stream took between two gen 2 collections.
 
+A setting keeps a codec for each processor, 2 at least and 16 at most. With 16 processors or more, a
+process may therefore hold this much between its streams:
+
+| Library | Of a codec, at most | Of all of them |
+|:--|--:|:--|
+| `ManagedCompressions.Zstd` | 16 MiB | 256 MiB, encoders and decoders together |
+| `ManagedCompressions.Lz4` | 16 MiB | 256 MiB of encoders, and as much of decoders |
+| `ManagedCompressions.Brotli` | 48 MiB | 768 MiB of encoders, and 16 decoders, which keep their tables only |
+| `ManagedCompressions.Xz` | 24 MiB | 384 MiB of each of four kinds: `XzStream`'s encoders and decoders, and `LzmaStream`'s |
+| `ManagedCompressions.Zlib` | 1 MiB | 16 MiB of encoders, and as much of decoders |
+
+Brotli's encoders are the largest. The pool keeps 24 MiB of one at most when 48 for each processor, up to
+16, would take more than an eighth of the memory the runtime may use
+(`GCMemoryInfo.TotalAvailableMemoryBytes`): under 6 GiB with 16 processors. An allocation that fails does
+not have a pool let go of its codecs, so count them in the memory of a container.
+
 ## Maximum compressed length: `int` or `long`
 
 A compressor that writes into a span in one call (`ZstdCompressor`, `Lz4Compressor`, `BrotliCompressor`,

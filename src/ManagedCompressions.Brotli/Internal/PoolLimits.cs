@@ -1,3 +1,5 @@
+using System;
+
 namespace ManagedCompressions.Internal;
 
 /// <summary>
@@ -19,7 +21,17 @@ internal static class PoolLimits
     /// <summary>
     /// What an encoder may hold and keep its tables and buffers: one that holds more, at quality 9 after
     /// some 4 MiB of content for one, lets go of all of them, and its next stream builds them again, with a
-    /// full collection or two on the way.
+    /// full collection or two on the way. Set once, from the memory the process has.
     /// </summary>
-    public const long GrownLimit = 48L << 20;
+    public static readonly long GrownLimit = GrownLimitOf(GC.GetGCMemoryInfo().TotalAvailableMemoryBytes, Environment.ProcessorCount);
+
+    /// <summary>
+    /// <see cref="MaxRetainedBytes"/> where a setting's encoders of that size take an eighth of the memory at
+    /// most, and half of it elsewhere: an allocation that fails does not have the pool let go of anything,
+    /// which it does at the second full collection only, so a small container would miss what it keeps.
+    /// </summary>
+    /// <param name="memory">The memory the runtime may use: the container's or the heap's limit, or the machine's.</param>
+    /// <param name="processors">The processors: the pool keeps an encoder of a setting for each, 2 at least and 16 at most.</param>
+    internal static long GrownLimitOf(long memory, int processors) =>
+        memory / 8 >= Math.Clamp(processors, 2, 16) * MaxRetainedBytes ? MaxRetainedBytes : MaxRetainedBytes / 2;
 }
