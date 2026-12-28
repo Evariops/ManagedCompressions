@@ -38,8 +38,8 @@ public sealed partial class ZlibCompressor
     /// <see cref="Compress"/>, on the calling thread.
     /// </para>
     /// <para>
-    /// Each thread holds the memory of a compressor, 460 KiB at most, which this one keeps for the next
-    /// call. The source and the destination must not change until the task completes, and the compressor
+    /// Each thread holds the memory of a compressor, 470 KiB with the default options and 720 KiB at most,
+    /// at level 9, which this one keeps for the next call. The source and the destination must not change until the task completes, and the compressor
     /// must not be used meanwhile.
     /// </para>
     /// </remarks>

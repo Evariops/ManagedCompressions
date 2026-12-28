@@ -17,7 +17,7 @@ namespace ManagedCompressions.Lz4.Internal;
 /// thread, the block decoder takes the stripes as it writes them instead
 /// (<see cref="Lz4Decoder.DecodeHashing"/>), which hides most of the hash; another core takes it off
 /// the decoding thread altogether. Blocks of 4 MiB with a content checksum, the <c>lz4</c> program's
-/// default, decoded at 3,870 MB/s with it and 6,232 MB/s without (Ryzen 9 7950X), before the block
+/// default before 1.12.0, decoded at 3,870 MB/s with it and 6,232 MB/s without (Ryzen 9 7950X), before the block
 /// decoder took the stripes.
 /// </remarks>
 internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem

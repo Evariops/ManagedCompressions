@@ -74,7 +74,7 @@ running `PublicApiTests` with `MANAGEDCOMPRESSIONS_WRITE_API=1`, and shows in th
 | `bench/ManagedCompressions.Benchmarks` | BenchmarkDotNet on silesia.tar, under the JIT and Native AOT |
 | `bench/ManagedCompressions.Zstd.Perf` | Zstandard against libzstd built from source, and micro-benchmarks |
 | `bench/results` | the raw benchmark results, per machine |
-| `docs/` | performance, formats, conventions, security guarantees, testing |
+| `docs/` | performance, formats, conventions, security guarantees, testing, following upstream ([porting](docs/porting.md)) |
 | `tools/native-ref` | the native references built from source, and the scripts that fetch the test data |
 | `tools/brotli` | the generator of Brotli's tables, from brotli's sources |
 | `tools/upstream-watch.sh` | lists the upstream commits that touch the code the libraries port |

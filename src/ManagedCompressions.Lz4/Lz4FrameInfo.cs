@@ -19,7 +19,7 @@ public enum Lz4BlockSize
     /// <summary>1 MiB.</summary>
     Max1MB = 6,
 
-    /// <summary>4 MiB: the <c>lz4</c> program's default.</summary>
+    /// <summary>4 MiB: the <c>lz4</c> program's default before 1.12.0, which writes 256 KiB.</summary>
     Max4MB = 7,
 }
 
