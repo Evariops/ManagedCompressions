@@ -575,6 +575,40 @@ public sealed class Lz4FrameDecoderTests
     }
 
     /// <summary>
+    /// The 32 bits of a block's checksum all count, of a block compressed or stored, whole in the source or
+    /// not, as in lz4.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryBitOfABlocksChecksumIsVerified(bool stored)
+    {
+        byte[] data = new byte[2_000];
+        if (stored)
+        {
+            new Random(5200).NextBytes(data);
+        }
+
+        byte[] frame = CompressFrame(data, Prefs(4, true, false, true, false, 1));
+        Assert.True(Lz4Frame.TryGetFrameInfo(frame, out Lz4FrameInfo info));
+        uint header = BitConverter.ToUInt32(frame, info.HeaderLength);
+        Assert.Equal(stored, header >> 31 != 0);
+        int checksum = info.HeaderLength + 4 + (int)(header & int.MaxValue);
+        Assert.Equal(frame.Length - 4 - 4, checksum);
+        for (int bit = 0; bit < 32; bit++)
+        {
+            byte[] bad = (byte[])frame.Clone();
+            bad[checksum + (bit / 8)] ^= (byte)(1 << (bit % 8));
+            Assert.Equal(Lz4Error.BlockChecksumInvalid, Lz4Scan.FromLz4(DecompressFrame(bad).Error));
+            foreach (int chunk in (int[])[int.MaxValue, 7])
+            {
+                Lz4Error error = Decode(new Lz4FrameDecoder(), bad, chunk).Error;
+                Assert.True(error == Lz4Error.BlockChecksumInvalid, $"bit {bit}, {chunk} bytes a call: {error}");
+            }
+        }
+    }
+
+    /// <summary>
     /// Legacy and skippable frames declare no block size: <see cref="Lz4BlockSize.None"/>, whether the
     /// header is read on its own or by the decoder; and no frame is written with it.
     /// </summary>

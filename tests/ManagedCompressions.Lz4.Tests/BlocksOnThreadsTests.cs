@@ -291,11 +291,15 @@ public sealed class BlocksOnThreadsTests
         for (int block = 0; block < 20; block++)
         {
             int size = BitConverter.ToInt32(frame, at) & int.MaxValue;
-            foreach ((int where, byte bits) in ((int, byte)[])[(at + 3, 0x40), (at + 3, 0x80), (at, 1), (at + 4 + random.Next(size), 0x10), (at + 4 + size + 1, 4)])
+            int end = at + 4 + size;
+
+            // Its size, its content, then each byte of its checksum, or of the next block's size without one.
+            foreach ((int where, byte bits) in ((int, byte)[])[(at + 3, 0x40), (at + 3, 0x80), (at, 1), (at + 4 + random.Next(size), 0x10), (end, 4), (end + 1, 4), (end + 2, 4), (end + 3, 4)])
             {
                 byte[] bad = (byte[])frame.Clone();
                 bad[where] ^= bits;
-                DecodeBoth(one, several, bad, bad.Length, data.Length, $"block {block}, byte {where - at} of {size}");
+                Lz4Error error = DecodeBoth(one, several, bad, bad.Length, data.Length, $"block {block}, byte {where - at} of {size}").Error;
+                Assert.True(!checksums || where < end || error == Lz4Error.BlockChecksumInvalid, $"block {block}, byte {where - end} of its checksum: {error}");
             }
 
             Assert.Equal((Lz4Error.None, true), DecodeBoth(one, several, frame, frame.Length, data.Length, $"the frame after damage to block {block}"));
