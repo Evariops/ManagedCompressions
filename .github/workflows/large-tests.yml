@@ -62,7 +62,7 @@ jobs:
             Zstd) classes=('*.HighIndexDictionaryTests' '*.JobCompressionTests') ;;
             Lz4) classes=('*.LargeSourceTests') ;;
             Brotli) classes=('*.LargeStreamTests') ;;
-            Xz) classes=('*.DictionaryLimitTests') ;;
+            Xz) classes=('*.DictionaryLimitTests' '*.LargeStreamTests') ;;
             Zlib) classes=('*.PositionShiftTests') ;;
           esac
           for class in "${classes[@]}"; do

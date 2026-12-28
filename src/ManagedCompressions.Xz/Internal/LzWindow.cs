@@ -48,7 +48,13 @@ internal sealed unsafe partial class LzWindow
     public uint Size;
     public uint KeepSizeBefore;
     public uint KeepSizeAfter;
+
+    /// <summary>
+    /// The position of the window's first byte, in 32 bits that wrap around: past zero once the positions
+    /// have been brought back (<see cref="Normalize"/>). Only a sum with it that wraps in 32 bits too means anything.
+    /// </summary>
     public uint Offset;
+
     public uint ReadPos;
     public uint ReadAhead;
     public uint ReadLimit;
@@ -660,7 +666,8 @@ internal sealed unsafe partial class LzWindow
     {
         if (delta < CyclicSize)
         {
-            Bounds.Index((nint)((long)pos - delta - Offset), (nint)WritePos);
+            // In 32 bits, as the positions are counted: Offset wraps around once they have been brought back.
+            Bounds.Index((nint)(pos - delta - Offset), (nint)WritePos);
         }
     }
 
