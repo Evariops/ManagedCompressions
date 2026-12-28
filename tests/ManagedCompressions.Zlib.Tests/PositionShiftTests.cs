@@ -2,6 +2,9 @@ using System;
 using System.Buffers;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using ManagedCompressions.Zlib.Internal;
 using ManagedCompressions.Zlib.Tests.Support;
 using Xunit;
 
@@ -56,6 +59,99 @@ public sealed class PositionShiftTests
         Assert.Equal(expected, actual);
     }
 
+    public static TheoryData<int, ZlibStrategy, int> OneCallSearches()
+    {
+        TheoryData<int, ZlibStrategy, int> cases = [];
+        foreach (int windowLog in new[] { 15, 8 })
+        {
+            for (int level = 0; level <= 9; level++)
+            {
+                cases.Add(level, ZlibStrategy.Default, windowLog);
+            }
+
+            foreach (ZlibStrategy strategy in new[] { ZlibStrategy.Filtered, ZlibStrategy.HuffmanOnly, ZlibStrategy.RunLengthEncoding, ZlibStrategy.Fixed })
+            {
+                cases.Add(6, strategy, windowLog);
+            }
+        }
+
+        return cases;
+    }
+
+    /// <summary>
+    /// A source that takes the positions past their limit in the middle of its one call, as one near 2 GiB
+    /// does: the limit is lowered here, and passed every 70,000 bytes. A search that ended in literals stopped
+    /// right at the limit and started again from there, without end; and once the positions were brought
+    /// down, levels 2 and 3 read 4 GiB past the source.
+    /// </summary>
+    [Theory(Timeout = 300_000)]
+    [MemberData(nameof(OneCallSearches))]
+    public async Task A_source_that_passes_the_limit_of_the_positions_compresses_in_one_call(int level, ZlibStrategy strategy, int windowLog)
+    {
+        // On another thread: a search without end is then a test that fails, not a run that hangs.
+        await Task.Run(
+            () =>
+            {
+                var options = new ZlibCompressionOptions { Level = level, Strategy = strategy, WindowLog = windowLog };
+                foreach (string kind in new[] { "incompressible", "text", "json", "mixed", "zeros" })
+                {
+                    byte[] data = DataKinds.Generate(kind, 300_000, level + windowLog);
+                    var fresh = new CompressEngine(options, ZlibFormat.Deflate);
+                    byte[] output = new byte[data.Length + (1 << 16)];
+                    int expected = fresh.CompressAll(data, output);
+
+                    using var source = new GuardedBuffer(data.Length);
+                    Span<byte> guarded = source.AtEnd(data.Length);
+                    data.CopyTo(guarded);
+                    var engine = new CompressEngine(options, ZlibFormat.Deflate) { PositionLimit = (1 << windowLog) + 70_000 };
+                    int written = engine.CompressAll(guarded, output);
+
+                    // The window goes on across each place where the search stopped: about the same size.
+                    string what = $"{kind}, level {level}, {strategy}, window {windowLog}";
+                    Assert.InRange(written, 1, expected + (expected / 100) + 200);
+                    CompressorTests.Verify(output[..written], data, ZlibFormat.Deflate, windowLog, what);
+
+                    engine.PositionLimit = fresh.PositionLimit;
+                    AssertGoesOnAsNew(engine, options, data.AsSpan(0, 100_000), what);
+                }
+            },
+            TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>
+    /// Sources near 2 GiB whose streams do not fit, then a small one: each moved the positions by its whole
+    /// length, though its search had stopped at the first block, and they overflowed. Levels 2 and 3 then read
+    /// 4 GiB past the next source; and a second one brought the positions back to just after the first one's,
+    /// whose entries levels 6 to 9 took for the small source's, before its start.
+    /// </summary>
+    [Fact]
+    public unsafe void After_sources_near_2_GiB_that_do_not_fit_the_compressor_goes_on_as_new()
+    {
+        // Out of the GC's heap, and never touched past the first block: they take no memory.
+        const int Length = int.MaxValue - 20_000;
+        const int Text = 1 << 20;
+        void* memory = NativeMemory.AllocZeroed(Length + (nuint)Text);
+        try
+        {
+            byte[] text = DataKinds.Generate("text", Text, 5);
+            text.CopyTo(new Span<byte>(memory, Text));
+            for (int level = 0; level <= 9; level++)
+            {
+                var options = new ZlibCompressionOptions { Level = level };
+                var engine = new CompressEngine(options, ZlibFormat.Deflate);
+
+                // The text, then zeros alone, which leave its entries in the tables.
+                Assert.Equal(-1, engine.CompressAll(new ReadOnlySpan<byte>(memory, Length), new byte[16]));
+                Assert.Equal(-1, engine.CompressAll(new ReadOnlySpan<byte>((byte*)memory + Text, Length), new byte[16]));
+                AssertGoesOnAsNew(engine, options, text.AsSpan(0, 50_000), $"level {level}");
+            }
+        }
+        finally
+        {
+            NativeMemory.Free(memory);
+        }
+    }
+
     /// <summary>
     /// Level 0 in one call, of a source whose stored blocks take more than <see cref="int.MaxValue"/>
     /// bytes: their count was computed in an <see cref="int"/>, which overflowed to one block for all, and
@@ -83,6 +179,7 @@ public sealed class PositionShiftTests
     public static TheoryData<int, ZlibStrategy> LargeLevels() => new()
     {
         { 1, ZlibStrategy.Default },
+        { 2, ZlibStrategy.Default },
         { 3, ZlibStrategy.Default },
         { 6, ZlibStrategy.Default },
         { 9, ZlibStrategy.Default },
@@ -95,16 +192,27 @@ public sealed class PositionShiftTests
     /// <see cref="int.MaxValue"/> during the call, and a match was read 32 KiB before the source; or just
     /// after it, and the next call read 2 GiB away. They are now brought down on the way.
     /// </summary>
-    [Theory]
+    [Theory(Timeout = 300_000)]
     [MemberData(nameof(LargeLevels))]
-    public void A_source_of_the_largest_array_compresses_in_one_call_and_the_compressor_goes_on_as_new(int level, ZlibStrategy strategy)
+    public async Task A_source_of_the_largest_array_compresses_in_one_call_and_the_compressor_goes_on_as_new(int level, ZlibStrategy strategy)
     {
         Assert.SkipUnless(Large, "MANAGEDCOMPRESSIONS_LARGE_TESTS=1 runs it: some 2 GiB of memory");
+
+        // On another thread: a call without end is then a test that fails, not a run that hangs.
+        await Task.Run(() => CompressTheLargestArray(level, strategy), TestContext.Current.CancellationToken);
+    }
+
+    private static void CompressTheLargestArray(int level, ZlibStrategy strategy)
+    {
         byte[] source = new byte[Array.MaxLength];
         new Random(3).NextBytes(source.AsSpan(0, 1 << 16));
         byte[] tail = DataKinds.Generate("text", 1 << 20, level);
         tail.CopyTo(source.AsSpan(source.Length - tail.Length));
         new Random(4).NextBytes(source.AsSpan(source.Length - 30_000));
+
+        // Noise where the positions reach their limit: the search stops there in literals, at the limit itself.
+        const int Limit = int.MaxValue - (3 << 15) - 1;
+        new Random(5).NextBytes(source.AsSpan(Limit - 500, 1000));
 
         var compressor = new ZlibCompressor(new ZlibCompressionOptions { Level = level, Strategy = strategy }, ZlibFormat.Deflate);
         byte[] compressed = new byte[64 << 20];
@@ -131,6 +239,19 @@ public sealed class PositionShiftTests
         Assert.True(new ZlibCompressor(new ZlibCompressionOptions { Level = level, Strategy = strategy }, ZlibFormat.Deflate).TryCompress(small, fresh, out int freshWritten));
         Assert.True(compressor.TryCompress(small, compressed, out written));
         Assert.True(fresh.AsSpan(0, freshWritten).SequenceEqual(compressed.AsSpan(0, written)));
+    }
+
+    /// <summary>The stream of <paramref name="data"/>, at the lower end of its memory, is a new engine's.</summary>
+    private static void AssertGoesOnAsNew(CompressEngine engine, ZlibCompressionOptions options, ReadOnlySpan<byte> data, string what)
+    {
+        using var source = new GuardedBuffer(data.Length);
+        Span<byte> guarded = source.AtStart(data.Length);
+        data.CopyTo(guarded);
+        byte[] expected = new byte[data.Length + (1 << 16)];
+        byte[] actual = new byte[expected.Length];
+        int expectedWritten = new CompressEngine(options, ZlibFormat.Deflate).CompressAll(guarded, expected);
+        int written = engine.CompressAll(guarded, actual);
+        Assert.True(expected.AsSpan(0, expectedWritten).SequenceEqual(actual.AsSpan(0, written)), $"{what}: the stream after differs from a new compressor's");
     }
 
     private static byte[] Encode(ZlibStreamEncoder encoder, byte[] data)

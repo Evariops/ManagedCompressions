@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.InteropServices;
 using ManagedCompressions.Zlib.Internal;
 using ManagedCompressions.Zlib.Tests.Support;
 using Xunit;
@@ -90,6 +91,30 @@ public sealed class ChecksumTests
                 uint first = Crc32.Update(Crc32.Initial, slice[..half]);
                 Assert.Equal(crc, Crc32.Update(first, slice[half..]));
             }
+        }
+    }
+
+    /// <summary>
+    /// The longest span: the folds' positions passed <see cref="int.MaxValue"/> a step before its end, and a
+    /// gzip stream of such a content was refused with an exception.
+    /// </summary>
+    [Fact]
+    public unsafe void The_checksums_take_the_longest_span()
+    {
+        // Zeros nothing has written to, out of the GC's heap, and a few bytes at the end.
+        void* memory = NativeMemory.AllocZeroed(int.MaxValue);
+        try
+        {
+            var data = new Span<byte>(memory, int.MaxValue);
+            new Random(6).NextBytes(data[^1000..]);
+            Assert.Equal(NativeZlib.Crc32(data), Crc32.Update(Crc32.Initial, data));
+
+            uint first = Adler32.Update(Adler32.Initial, data[..(1 << 30)]);
+            Assert.Equal(Adler32.Update(first, data[(1 << 30)..]), Adler32.Update(Adler32.Initial, data));
+        }
+        finally
+        {
+            NativeMemory.Free(memory);
         }
     }
 

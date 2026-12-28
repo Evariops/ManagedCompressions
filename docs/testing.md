@@ -69,5 +69,5 @@ pull request has, and run only when `MANAGEDCOMPRESSIONS_LARGE_TESTS=1` is set, 
 | An XZ stream of more than 4 GiB in one block, past the positions the match finders count on 32 bits | little, but some minutes |
 | A Zstandard dictionary of 700 MiB, larger than libzstd's chunk, loaded at a high index | about 3 GiB |
 | Zstandard's parallel compression with an overlap of 2 GiB, against libzstd with threads | about 4 GiB |
-| zlib sources of the largest array, compressed in one call at levels 1, 3, 6 and 9 | about 2 GiB |
+| zlib sources of the largest array, compressed in one call at levels 1, 2, 3, 6 and 9 | about 2 GiB |
 | zlib stored blocks of more than 2 GiB, refused without a byte written past the destination | about 4 GiB |
