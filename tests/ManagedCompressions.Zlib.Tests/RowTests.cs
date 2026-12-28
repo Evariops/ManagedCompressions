@@ -182,12 +182,12 @@ public sealed class RowTests
         }
 
         string fingerprint = Convert.ToHexString(hash.GetHashAndReset());
-        Assert.True(fingerprint == "30EE5F490E570DDD9DD323BB3E93D44A0D022B4D668D66B2108C63BD2F59F859", $"Fingerprint {fingerprint}.");
+        Assert.True(fingerprint == "6724E40AB761ADD70B1BF47A775161984C662857D08680712AD2A45E1ECBCC13", $"Fingerprint {fingerprint}.");
     }
 
     /// <summary>
-    /// Runs and patterns of 1 to 300 bytes drawn from a few, some of them seen before, broken off and taken up
-    /// again: what comes after one looks for its matches in the rows the repetition went to.
+    /// Runs and patterns of 1 to 300 bytes drawn from a few, some with runs in them, some seen before, broken
+    /// off and taken up again: what comes after one looks for its matches in the rows the repetition went to.
     /// </summary>
     private static byte[] Repetitions(Random random, int length)
     {
@@ -201,11 +201,18 @@ public sealed class RowTests
             {
                 data.AsSpan(position - random.Next(period, 32_000), period).CopyTo(pattern);
             }
-            else
+            else if (random.Next(2) == 0)
             {
                 for (int i = 0; i < period; i++)
                 {
                     pattern[i] = (byte)random.Next(4);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < period; i++)
+                {
+                    pattern[i] = random.Next(60) == 0 ? (byte)random.Next(4) : (byte)0;
                 }
             }
 

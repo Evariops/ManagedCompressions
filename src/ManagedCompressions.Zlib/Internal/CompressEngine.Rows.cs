@@ -22,6 +22,12 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>A search that finds nothing skips a position more for every 1 &lt;&lt; RowStepLog literals since the last match.</summary>
     private const int RowStepLog = 8;
 
+    /// <summary>
+    /// The positions of a match from which on those that would not stay in their rows are looked for: with
+    /// fewer, there are none or too few to be worth it.
+    /// </summary>
+    private const int LongInsert = 64;
+
     /// <summary>Whether a level searches rows of seven bytes too, as a type argument of the search.</summary>
     private interface IDepth
     {
@@ -176,18 +182,19 @@ internal sealed unsafe partial class CompressEngine
         /// Records the positions from <paramref name="p"/> to <paramref name="to"/>, eight bytes at least before
         /// the input's end, of a match at <paramref name="distance"/>.
         /// </summary>
-        /// <remarks>
-        /// A match repeats the bytes a distance before: a position whose bytes come back in it as often as a
-        /// row has entries would be out of its row by the end, and is not put there. In a run of one byte, every
-        /// position goes to the same row, each push waiting for the one before.
-        /// </remarks>
         [MethodImpl(MethodImplOptions.NoInlining)]
         public void Insert(byte* p, byte* to, nint distance)
         {
+            if (to - p > LongInsert)
+            {
+                InsertLong(p, to, distance);
+                return;
+            }
+
             int shift = Shift;
             byte* start = Start;
             uint* rows = Rows;
-            for (byte* q = Latest(p, to, sizeof(uint), RowEntries * distance); q < to; q++)
+            for (byte* q = p; q < to; q++)
             {
                 uint hash = (Unsafe.ReadUnaligned<uint>(q) * 2654435761u) >> shift;
                 PushInRow(rows + ((nuint)(hash >> RowTagBits) * RowEntries), (uint)(q - start) + (hash << RowTagShift), twice: false);
@@ -196,10 +203,56 @@ internal sealed unsafe partial class CompressEngine
             uint* longRows = LongRows;
             if (longRows != null)
             {
-                for (byte* q = Latest(p, to, 7, 2 * RowEntries * distance); q < to; q++)
+                for (byte* q = p; q < to; q++)
                 {
                     uint* row = LongRow(q, longRows, shift, out uint tag);
                     PushInRow(row, (uint)(q - start) + tag, twice: true);
+                }
+            }
+
+            int* three = Three;
+            if (three != null)
+            {
+                for (byte* q = p; q < to; q++)
+                {
+                    three[Hash3(q)] = (int)(q - start);
+                }
+            }
+        }
+
+        /// <summary>As <see cref="Insert"/>, the positions that would not stay in their rows left out.</summary>
+        /// <remarks>
+        /// A match repeats the bytes a distance before: a position whose bytes come back in it as often as a
+        /// row has entries would be out of its row by the end, and is not put there. Nor are the first positions
+        /// of a long run of one byte, all of which go to the same row, each push waiting for the one before.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void InsertLong(byte* p, byte* to, nint distance)
+        {
+            int shift = Shift;
+            byte* start = Start;
+            uint* rows = Rows;
+            for (byte* q = Latest(p, to, sizeof(uint), RowEntries * distance); q < to;)
+            {
+                q = LatestInRun(q, to, sizeof(uint), RowEntries);
+                for (byte* part = Earliest(to, q + RowEntries); q < part; q++)
+                {
+                    uint hash = (Unsafe.ReadUnaligned<uint>(q) * 2654435761u) >> shift;
+                    PushInRow(rows + ((nuint)(hash >> RowTagBits) * RowEntries), (uint)(q - start) + (hash << RowTagShift), twice: false);
+                }
+            }
+
+            uint* longRows = LongRows;
+            if (longRows != null)
+            {
+                for (byte* q = Latest(p, to, 7, 2 * RowEntries * distance); q < to;)
+                {
+                    q = LatestInRun(q, to, 7, 2 * RowEntries);
+                    for (byte* part = Earliest(to, q + (2 * RowEntries)); q < part; q++)
+                    {
+                        uint* row = LongRow(q, longRows, shift, out uint tag);
+                        PushInRow(row, (uint)(q - start) + tag, twice: true);
+                    }
                 }
             }
 
@@ -223,6 +276,14 @@ internal sealed unsafe partial class CompressEngine
             nint skipped = (nint)(to - p) - (bytes - 1) - span;
             return skipped > 0 ? p + skipped : p;
         }
+
+        /// <summary>
+        /// As <see cref="Latest"/>, in the run of one byte at <paramref name="p"/>: the first position whose
+        /// <paramref name="bytes"/> do not come back at each of the <paramref name="entries"/> that follow it.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static byte* LatestInRun(byte* p, byte* to, int bytes, int entries) =>
+            to - p <= entries ? p : Latest(p, p + 1 + MatchLength(p + 1, p, (int)(to - p) + bytes - 2), bytes, entries);
     }
 
     /// <summary>The place of an entry's tag: above the 24 bits its position is known to.</summary>
