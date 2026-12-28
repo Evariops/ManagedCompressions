@@ -1,5 +1,6 @@
 static class Lz4Block
     static Boolean TryDecompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
+    static Boolean TryDecompressPartial(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesWritten)
     static Int32 Compress(ReadOnlySpan<Byte> source, Span<Byte> destination)
     static Int32 MaxCompressedLength(Int32 length)
     static Void Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination)

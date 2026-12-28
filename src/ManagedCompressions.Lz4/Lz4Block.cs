@@ -20,8 +20,11 @@ namespace ManagedCompressions.Lz4;
 /// writes; <see cref="Lz4Compressor"/> takes the other levels, and keeps its tables between blocks.
 /// </para>
 /// <para>
-/// A block holds neither its length nor its content's, and no end mark: both decoders take the block
-/// alone. A frame, which <see cref="Lz4FrameCompressor"/> writes, ends itself:
+/// A block holds neither its length nor its content's, and no end mark:
+/// <see cref="Decompress(ReadOnlySpan{byte}, Span{byte})"/> and
+/// <see cref="TryDecompress(ReadOnlySpan{byte}, Span{byte}, out int)"/> take the block alone.
+/// <see cref="TryDecompressPartial(ReadOnlySpan{byte}, Span{byte}, out int)"/> takes one followed by other
+/// bytes, when the content's length is known. A frame, which <see cref="Lz4FrameCompressor"/> writes, ends itself:
 /// <see cref="Lz4FrameDecoder"/> reads one from a buffer larger than it, and leaves what follows alone.
 /// </para>
 /// </remarks>
@@ -76,6 +79,8 @@ public static unsafe class Lz4Block
     /// <paramref name="destination"/> only bounds the content. Slice the buffer a compressor wrote to the
     /// length it returned: bytes after the block are read as more of it, and the call returns false, or
     /// true with bytes past the content. On false, the destination's bytes are unspecified.
+    /// <see cref="TryDecompressPartial(ReadOnlySpan{byte}, Span{byte}, out int)"/> reads a block whose length
+    /// is not known.
     /// </remarks>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
     public static bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
@@ -86,6 +91,42 @@ public static unsafe class Lz4Block
         fixed (byte* dst = destination)
         {
             written = Lz4Decoder.Decode(src, source.Length, dst, destination.Length);
+        }
+
+        bytesWritten = written < 0 ? 0 : (int)written;
+        return written >= 0;
+    }
+
+    /// <summary>
+    /// Decompresses the first bytes of a block, as many as <paramref name="destination"/> holds, and stops
+    /// there: <c>LZ4_decompress_safe_partial</c>. False when what it reads of the block is corrupt.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// For the start of a block, without the time the rest takes; and for a block followed by other bytes,
+    /// such as padding, whose length is not known but whose content's is: with a
+    /// <paramref name="destination"/> of exactly that length, what follows the block is never read.
+    /// </para>
+    /// <para>
+    /// Compare <paramref name="bytesWritten"/> with the length expected: a block that holds less, or whose
+    /// end is missing, may give what it has and return true. And give no larger
+    /// <paramref name="destination"/> than the content when bytes follow the block: they are read as more of
+    /// it, and the call returns false, or true with bytes past the content. On false, the destination's
+    /// bytes are unspecified.
+    /// </para>
+    /// </remarks>
+    /// <param name="source">The block, whole or not, and whatever follows it.</param>
+    /// <param name="destination">Room for the bytes wanted, at most the content's length unless <paramref name="source"/> ends with the block.</param>
+    /// <param name="bytesWritten">The bytes decompressed: the destination's length, or less when the block ends before.</param>
+    /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
+    public static bool TryDecompressPartial(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten)
+    {
+        Platform.Require();
+        nint written;
+        fixed (byte* src = source)
+        fixed (byte* dst = destination)
+        {
+            written = Lz4Decoder.DecodePartial(src, source.Length, dst, destination.Length);
         }
 
         bytesWritten = written < 0 ? 0 : (int)written;

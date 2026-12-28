@@ -38,6 +38,11 @@ namespace ManagedCompressions.Lz4.Internal;
 /// holds. A block is refused, as -1, when a literal or a match runs past either end, when an offset
 /// is zero or reaches before the start, or when the source ends anywhere but after a sequence's literals.
 /// </para>
+/// <para>
+/// <see cref="DecodePartial"/>, which stops once the destination is full, differs in the careful loop
+/// alone: the fast loop ends <see cref="OutputMargin"/> before the destination's end, whatever the
+/// source goes on with.
+/// </para>
 /// </remarks>
 internal static unsafe class Lz4Decoder
 {
@@ -69,7 +74,16 @@ internal static unsafe class Lz4Decoder
 
     /// <summary>Decodes a whole block; the bytes written, or -1 when the block is corrupt or does not fit.</summary>
     public static nint Decode(byte* source, nint sourceLength, byte* destination, nint capacity) =>
-        Decode<NoHistory, NoHash>(source, sourceLength, destination, capacity, destination, null, 0, ref Unsafe.NullRef<Stripes>());
+        Decode<NoHistory, NoHash, WholeBlock>(source, sourceLength, destination, capacity, destination, null, 0, ref Unsafe.NullRef<Stripes>());
+
+    /// <summary>
+    /// Decodes a block until <paramref name="capacity"/> bytes are written or the source ends, as
+    /// <c>LZ4_decompress_safe_partial</c> does: nothing past the sequence that fills the destination is
+    /// read. The bytes written, or -1 when what was read is corrupt. A source cut inside a sequence's
+    /// literals, after them, or in the offset that follows gives the bytes before the cut.
+    /// </summary>
+    public static nint DecodePartial(byte* source, nint sourceLength, byte* destination, nint capacity) =>
+        Decode<NoHistory, NoHash, FirstBytes>(source, sourceLength, destination, capacity, destination, null, 0, ref Unsafe.NullRef<Stripes>());
 
     /// <summary>
     /// Decodes a whole block whose matches may reach back to <paramref name="prefixStart"/>, contiguous
@@ -91,7 +105,7 @@ internal static unsafe class Lz4Decoder
     {
         Debug.Assert(prefixStart <= destination, "a history before the output");
         Stripes stripes = new() { Accumulators = accumulators, Next = destination };
-        nint written = Decode<NoHistory, Hashing>(source, sourceLength, destination, capacity, prefixStart, null, 0, ref stripes);
+        nint written = Decode<NoHistory, Hashing, WholeBlock>(source, sourceLength, destination, capacity, prefixStart, null, 0, ref stripes);
         accumulators = stripes.Accumulators;
         hashed = (nint)(stripes.Next - destination);
         return written;
@@ -115,22 +129,30 @@ internal static unsafe class Lz4Decoder
     {
         Debug.Assert(prefixStart <= destination && extLength >= 0, "a history before the output");
         return extLength == 0
-            ? Decode<NoHistory, NoHash>(source, sourceLength, destination, capacity, prefixStart, null, 0, ref Unsafe.NullRef<Stripes>())
-            : Decode<External, NoHash>(source, sourceLength, destination, capacity, prefixStart, ext, extLength, ref Unsafe.NullRef<Stripes>());
+            ? Decode<NoHistory, NoHash, WholeBlock>(source, sourceLength, destination, capacity, prefixStart, null, 0, ref Unsafe.NullRef<Stripes>())
+            : Decode<External, NoHash, WholeBlock>(source, sourceLength, destination, capacity, prefixStart, ext, extLength, ref Unsafe.NullRef<Stripes>());
     }
 
     /// <summary>
     /// The block's sequences; with <typeparamref name="THash"/>, its XXH32 stripes into
-    /// <paramref name="stripes"/>, which is otherwise a null reference, never read. Not inlined: the fast
-    /// loop needs every register, and lost some to the frame decoder around it.
+    /// <paramref name="stripes"/>, which is otherwise a null reference, never read; and with
+    /// <typeparamref name="TExtent"/>, all of them or those that fill the destination. Not inlined: the
+    /// fast loop needs every register, and lost some to the frame decoder around it.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static nint Decode<THistory, THash>(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, byte* ext, nint extLength, ref Stripes stripes)
+    private static nint Decode<THistory, THash, TExtent>(byte* source, nint sourceLength, byte* destination, nint capacity, byte* prefixStart, byte* ext, nint extLength, ref Stripes stripes)
         where THistory : struct, IHistory
         where THash : struct, IHash
+        where TExtent : struct, IExtent
     {
         if (capacity == 0)
         {
+            if (TExtent.Partial)
+            {
+                // Full before the first byte: nothing is read.
+                return 0;
+            }
+
             // An empty block is a lone token of no literal; its match length bits, which no match reads,
             // are free, as they are when there is room (and as in lz4 since 1.12.0).
             return sourceLength == 1 && *source >> 4 == 0 ? 0 : -1;
@@ -165,13 +187,13 @@ internal static unsafe class Lz4Decoder
             }
         }
 
-        return Careful<THistory>(ip, iend, op, oend, destination, prefixStart, extEnd, extLength);
+        return Careful<THistory, TExtent>(ip, iend, op, oend, destination, prefixStart, extEnd, extLength);
     }
 
     /// <summary>
     /// <see cref="FastLoop"/> past 64 KiB of output, in a method of its own: the JIT compiles a method for
     /// what its first calls did, and those of a process that starts with blocks of 64 KiB or less never
-    /// come here. Inside <see cref="Decode{THistory, THash}"/>, this loop was then compiled as code that
+    /// come here. Inside <see cref="Decode{THistory, THash, TExtent}"/>, this loop was then compiled as code that
     /// does not run, and larger blocks decoded at two thirds of their speed for as long as the process ran.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -225,6 +247,22 @@ internal static unsafe class Lz4Decoder
     private struct Hashing : IHash
     {
         static bool IHash.Enabled => true;
+    }
+
+    /// <summary>Whether the careful loop stops once the destination is full (<see cref="DecodePartial"/>), or reads the block to its end.</summary>
+    private interface IExtent
+    {
+        static abstract bool Partial { get; }
+    }
+
+    private struct WholeBlock : IExtent
+    {
+        static bool IExtent.Partial => false;
+    }
+
+    private struct FirstBytes : IExtent
+    {
+        static bool IExtent.Partial => true;
     }
 
     /// <summary>
@@ -451,14 +489,22 @@ internal static unsafe class Lz4Decoder
 
     /// <summary>
     /// The careful loop: sequences copied exactly, every length checked against both ends. A match may
-    /// reach back to <paramref name="lowLimit"/>, and, with an external history, into it.
+    /// reach back to <paramref name="lowLimit"/>, and, with an external history, into it. A partial
+    /// decode cuts the literals and the match that would pass the destination's end, and stops there.
     /// </summary>
-    private static nint Careful<THistory>(byte* ip, byte* iend, byte* op, byte* oend, byte* destination, byte* lowLimit, byte* extEnd, nint extLength)
+    private static nint Careful<THistory, TExtent>(byte* ip, byte* iend, byte* op, byte* oend, byte* destination, byte* lowLimit, byte* extEnd, nint extLength)
         where THistory : struct, IHistory
+        where TExtent : struct, IExtent
     {
         // SAFETY: every length is checked against both ends before its copy, which the assertions restate.
         while (true)
         {
+            if (TExtent.Partial && op == oend)
+            {
+                // Filled by a match.
+                return (nint)(op - destination);
+            }
+
             if (ip >= iend)
             {
                 return -1;
@@ -469,6 +515,11 @@ internal static unsafe class Lz4Decoder
             if (length == 15 && !ReadLength(ref ip, iend, ref length))
             {
                 return -1;
+            }
+
+            if (TExtent.Partial)
+            {
+                length = Math.Min(length, Math.Min((nuint)(iend - ip), (nuint)(oend - op)));
             }
 
             if (length > (nuint)(iend - ip) || length > (nuint)(oend - op))
@@ -497,6 +548,13 @@ internal static unsafe class Lz4Decoder
                 return (nint)(op - destination);
             }
 
+            if (TExtent.Partial && (op == oend || iend - ip <= 2))
+            {
+                // Filled by the literals: what follows, more of the block or not, is not read. Or a source
+                // cut before the end of a match, where lz4 stops too.
+                return (nint)(op - destination);
+            }
+
             if (iend - ip < 2)
             {
                 return -1;
@@ -512,6 +570,11 @@ internal static unsafe class Lz4Decoder
             }
 
             length += MinMatch;
+            if (TExtent.Partial)
+            {
+                length = Math.Min(length, (nuint)(oend - op));
+            }
+
             if (length > (nuint)(oend - op))
             {
                 return -1;

@@ -37,6 +37,10 @@ public sealed class EmptySpanTests
                 Answer(Lz4Block.TryDecompress(s, d, out w), s, out c),
             block, length + 64, null, decoder: false, $"Lz4Block.TryDecompress, {length} bytes");
         EmptySpans.Check(
+            () => (ReadOnlySpan<byte> s, Span<byte> d, bool f, out int c, out int w) =>
+                Answer(Lz4Block.TryDecompressPartial(s, d, out w), s, out c),
+            block, length + 64, null, decoder: false, $"Lz4Block.TryDecompressPartial, {length} bytes");
+        EmptySpans.Check(
             () =>
             {
                 var compressor = new Lz4Compressor(1);
