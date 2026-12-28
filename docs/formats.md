@@ -34,6 +34,8 @@ Not supported: libzstd's finer parameters (strategy, hash and chain logs, target
 - **Formats:** the LZ4 block format, which Parquet calls `LZ4_RAW`, and LZ4 frames, the `.lz4` files of
   the `lz4` program, with lz4frame's bytes. Skippable frames too, and legacy frames on request.
 - **Levels:** from acceleration 65537 up to level 12, with lz4's bytes at each.
+- **Partial decompression:** `Lz4Block.TryDecompressPartial` decodes the first bytes of a block, and stops
+  once its destination is full.
 - **Dictionaries:** frames only, for compression and decompression.
 - **Options:** the level; for frames, lz4frame's preferences (`Lz4FrameCompressionOptions`).
 - **Checksums:** none in the block format. A frame has an XXH32 of each block and of its content, both
