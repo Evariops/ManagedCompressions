@@ -23,6 +23,11 @@ namespace ManagedCompressions.Brotli;
 /// does, with the same <see cref="LastError"/>.
 /// </para>
 /// <para>
+/// A call that throws, for want of memory, loses what it had taken of its source: the decoder refuses every
+/// call after it, with an <see cref="InvalidOperationException"/>, until <see cref="Reset"/>, rather than take
+/// the same bytes twice.
+/// </para>
+/// <para>
 /// A decoder keeps its buffers from one stream to the next, after <see cref="Reset"/>. It is not
 /// thread-safe: use one per thread.
 /// </para>
@@ -45,6 +50,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
     private bool _started;
     private bool _finished;
     private bool _failed;
+
+    /// <summary>Whether a call threw: what it took is unknown to the caller, and the stream goes no further.</summary>
+    private bool _broken;
 
     /// <summary>Creates a decoder.</summary>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit.</exception>
@@ -102,7 +110,7 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
         }
     }
 
-    /// <summary>Starts a new stream, the buffers kept.</summary>
+    /// <summary>Starts a new stream, the buffers kept. The one way on, but for <see cref="Dispose"/>, for a decoder a call threw from.</summary>
     public void Reset()
     {
         _started = false;
@@ -110,6 +118,7 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
         _delivered = 0;
         _finished = false;
         _failed = false;
+        _broken = false;
     }
 
     /// <summary>
@@ -127,7 +136,35 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
     /// full: call again with more room, and the rest of the source; <see cref="OperationStatus.InvalidData"/>
     /// when the stream is invalid, which <see cref="LastError"/> says why.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, an <see cref="OutOfMemoryException"/> for one, which left the stream cut short:
+    /// <see cref="Reset"/> begins another.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
+    {
+        if (_broken)
+        {
+            throw new InvalidOperationException("A call threw while decompressing: the stream is cut short, and goes no further until a reset.");
+        }
+
+        OperationStatus status;
+        try
+        {
+            status = DecompressCore(source, destination, out bytesConsumed, out bytesWritten);
+        }
+        catch
+        {
+            _broken = true;
+            throw;
+        }
+
+        // The decoder's tables, read through pointers, are pinned arrays only this one holds: it stays
+        // alive until the call is done, whatever the code after the loop uses of it.
+        GC.KeepAlive(this);
+        return status;
+    }
+
+    private OperationStatus DecompressCore(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
         bytesConsumed = 0;
         bytesWritten = 0;
@@ -243,10 +280,6 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
         }
 
         Compact();
-
-        // The decoder's tables, read through pointers, are pinned arrays only this one holds: it stays
-        // alive until the call is done, whatever the code after the loop uses of it.
-        GC.KeepAlive(this);
         return status;
     }
 

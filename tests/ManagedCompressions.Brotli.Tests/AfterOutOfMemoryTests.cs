@@ -12,7 +12,8 @@ namespace ManagedCompressions.Brotli.Tests;
 
 /// <summary>
 /// An encoder, a compressor or a stream one of whose allocations failed, used again once there is memory:
-/// its buffers grow with the contents, and none may be thought larger than it is.
+/// its buffers grow with the contents, and none may be thought larger than it is, and a stream one call of
+/// which threw is not gone on with.
 /// </summary>
 public sealed class AfterOutOfMemoryTests
 {
@@ -136,6 +137,92 @@ public sealed class AfterOutOfMemoryTests
         });
 
     /// <summary>
+    /// What an encoder took, or wrote, before an allocation failed is lost to its caller: a stream that went on
+    /// would lack it, or hold it twice, and be reported done.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(5)]
+    [InlineData(9)]
+    [InlineData(10)]
+    [InlineData(11)]
+    public Task An_encoder_that_ran_out_of_memory_refuses_to_go_on_until_Reset(int quality) =>
+        Run(() =>
+        {
+            byte[] small = DataKinds.Generate("json", 1000);
+            byte[] large = DataKinds.Generate("mixed", 150_000);
+            byte[] output = new byte[BrotliCompressor.GetMaxCompressedLength(large.Length)];
+            byte[] expected = Encode(new BrotliStreamEncoder(quality, Window), large, output).ToArray();
+            Assert.Equal(large, NativeBrotli.Decompress(expected, large.Length).Output);
+
+            // Qualities 0 and 1 compress straight into a destination with room, without an allocation.
+            int room = quality <= 1 ? 1000 : output.Length;
+            int failures = 0;
+            for (int kibibytes = 0; kibibytes < 1024; kibibytes += 64)
+            {
+                var encoder = new BrotliStreamEncoder(quality, Window);
+                Encode(encoder, small, output);
+                if (RunsOutOfMemory(kibibytes, () => encoder.Compress(large, output.AsSpan(0, room), out _, out _, isFinalBlock: true)))
+                {
+                    failures++;
+                    Assert.False(encoder.IsFinished);
+                    Assert.Throws<InvalidOperationException>(() => encoder.Compress(large, output, out _, out _, isFinalBlock: true));
+                    Assert.Throws<InvalidOperationException>(() => encoder.Compress([], output, out _, out _, isFinalBlock: false));
+                    Assert.Throws<InvalidOperationException>(() => encoder.Compress([], output, out _, out _, isFinalBlock: true));
+                    Assert.Throws<InvalidOperationException>(() => encoder.Flush(output, out _));
+                }
+
+                encoder.Reset();
+                for (int i = 0; i < 2; i++)
+                {
+                    Assert.True(expected.AsSpan().SequenceEqual(Encode(encoder, large, output)), $"q{quality}, {kibibytes} KiB left: another stream");
+                }
+            }
+
+            Assert.True(failures > 0, $"q{quality}: no failure");
+        });
+
+    /// <summary>
+    /// What a decoder took of its source before an allocation failed is unknown to its caller, who would give
+    /// it again. <see cref="BrotliStreamDecoder.Dispose"/> makes it whole as <see cref="BrotliStreamDecoder.Reset"/> does.
+    /// </summary>
+    [Theory]
+    [InlineData(3)]
+    [InlineData(700)]
+    [InlineData(1 << 20)]
+    public Task A_decoder_that_ran_out_of_memory_refuses_to_go_on_until_Reset(int pieces) =>
+        Run(() =>
+        {
+            byte[] content = DataKinds.Generate("mixed", 400_000);
+            byte[] stream = NativeBrotli.Compress(content, 5, 18);
+            byte[] decoded = new byte[content.Length];
+            int failures = 0;
+            for (int kibibytes = 0; kibibytes < 1024; kibibytes += 64)
+            {
+                var decoder = new BrotliStreamDecoder();
+                if (RunsOutOfMemory(kibibytes, () => Decode(decoder, stream, decoded, pieces)))
+                {
+                    failures++;
+                    Assert.False(decoder.IsFinished);
+                    Assert.Throws<InvalidOperationException>(() => decoder.Decompress(stream, decoded, out _, out _));
+                    Assert.Throws<InvalidOperationException>(() => decoder.Decompress([], decoded, out _, out _));
+                    if (failures % 2 == 0)
+                    {
+                        decoder.Dispose();
+                    }
+                }
+
+                decoder.Reset();
+                Assert.Equal(content.Length, Decode(decoder, stream, decoded, pieces));
+                Assert.True(content.AsSpan().SequenceEqual(decoded), $"{kibibytes} KiB left: another content");
+                decoder.Dispose();
+            }
+
+            Assert.True(failures > 0, "no failure");
+        });
+
+    /// <summary>
     /// The test in a limited heap, with a limit for each of the runtime's three: small objects, large ones, and
     /// pinned ones, which the codecs' buffers are. Under a single limit, what fills the last two leaves nothing
     /// to the first, and the runtime ends the process when a collection needs a region there and gets none.
@@ -201,5 +288,23 @@ public sealed class AfterOutOfMemoryTests
         Assert.Equal(OperationStatus.Done, encoder.Compress(content, output, out _, out int written, isFinalBlock: true));
         encoder.Reset();
         return output.AsSpan(0, written);
+    }
+
+    private static int Decode(BrotliStreamDecoder decoder, byte[] stream, byte[] output, int pieces)
+    {
+        int read = 0;
+        int written = 0;
+        while (true)
+        {
+            OperationStatus status = decoder.Decompress(
+                stream.AsSpan(read, Math.Min(pieces, stream.Length - read)), output.AsSpan(written), out int consumed, out int count);
+            Assert.True(status is OperationStatus.Done or OperationStatus.NeedMoreData);
+            read += consumed;
+            written += count;
+            if (status == OperationStatus.Done)
+            {
+                return written;
+            }
+        }
     }
 }
