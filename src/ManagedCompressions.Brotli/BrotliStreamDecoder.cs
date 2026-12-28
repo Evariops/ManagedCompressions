@@ -113,9 +113,13 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
         }
     }
 
-    /// <summary>Starts a new stream, the buffers kept. The one way on, but for <see cref="Dispose"/>, for a decoder a call threw from.</summary>
+    /// <summary>
+    /// Starts a new stream, the buffers kept, and forgets why the last one was refused. The one way on, but
+    /// for <see cref="Dispose"/>, for a decoder a call threw from.
+    /// </summary>
     public void Reset()
     {
+        _decoder.Reset();
         _started = false;
         _inputLength = 0;
         _delivered = 0;
