@@ -26,6 +26,7 @@ public sealed class ParallelDecompressionTests
     [
         "frames", "frames-checksum", "frames-unsized", "frames-skippable", "one-frame", "one-large-frame-checksum",
         "one-large-frame-unsized-checksum", "frames-mixed", "empty-frames", "many-small-frames",
+        "small-frames-skippable",
     ];
 
     [Theory]
@@ -116,7 +117,7 @@ public sealed class ParallelDecompressionTests
         var random = new Random(7 + degree);
         for (int i = 0; i < 120; i++)
         {
-            (byte[] source, byte[] content) = Build(i % 2 == 0 ? "frames" : "frames-skippable", seed: 100 + i);
+            (byte[] source, byte[] content) = Build((i % 3) switch { 0 => "frames", 1 => "frames-skippable", _ => "small-frames-skippable" }, seed: 100 + i);
             var mutator = new FrameMutator(random, [source]);
 
             // A frame of the source mutated in place, or the source cut short.
@@ -218,6 +219,40 @@ public sealed class ParallelDecompressionTests
         }
     }
 
+    /// <summary>
+    /// What a call keeps of the frames it finds does not grow with their number: a source may hold nothing
+    /// but empty ones, of eight or nine bytes. The scan runs on the calling thread, before the call returns.
+    /// </summary>
+    [Theory]
+    [InlineData(true, 1)]
+    [InlineData(true, 4)]
+    [InlineData(false, 1)]
+    [InlineData(false, 4)]
+    public async Task Empty_frames_take_next_to_no_memory(bool skippable, int degree)
+    {
+        // A skippable frame of no content; a zstd one in a single segment, whose last block is raw and empty.
+        byte[] frame = skippable ? [0x50, 0x2A, 0x4D, 0x18, 0, 0, 0, 0] : [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0, 1, 0, 0];
+        byte[] source = new byte[(8 << 20) / frame.Length * frame.Length];
+        for (int at = 0; at < source.Length; at += frame.Length)
+        {
+            frame.CopyTo(source, at);
+        }
+
+        var decompressor = new ZstdDecompressor();
+        byte[] warm = source.AsSpan(0, 10_000 * frame.Length).ToArray();
+        Assert.Equal(0, await decompressor.DecompressAsync(warm, Array.Empty<byte>(), degree, TestContext.Current.CancellationToken));
+        (long allocated, ValueTask<int> call) = Start();
+        Assert.Equal(0, await call);
+        Assert.True(allocated < 256 << 10, $"{allocated} bytes allocated for {source.Length} of source");
+
+        (long Allocated, ValueTask<int> Call) Start()
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            ValueTask<int> started = decompressor.DecompressAsync(source, Array.Empty<byte>(), degree, TestContext.Current.CancellationToken);
+            return (GC.GetAllocatedBytesForCurrentThread() - before, started);
+        }
+    }
+
     /// <summary>A source of frames written by libzstd, and the contents they hold, one after the other.</summary>
     private static (byte[] Source, byte[] Content) Build(string name, int seed)
     {
@@ -298,6 +333,16 @@ public sealed class ParallelDecompressionTests
                     Frame(random.Next(3_000), checksum: i % 2 == 0, sized: true);
                 }
 
+                break;
+            case "small-frames-skippable":
+                // Some fill a worker's share alone, most only with others, skippable ones between them.
+                for (int i = 0; i < 40; i++)
+                {
+                    Skippable(i % 4 == 0 ? random.Next(20_000) : 0);
+                    Frame(random.Next(i % 5 == 0 ? 40_000 : 6_000), checksum: i % 2 == 0, sized: true);
+                }
+
+                Skippable(5);
                 break;
         }
 
