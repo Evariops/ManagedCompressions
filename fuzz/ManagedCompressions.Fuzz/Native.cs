@@ -232,7 +232,7 @@ internal static unsafe class Native
     /// given; without the content size in the header unless <paramref name="contentSize"/>, and with
     /// a window of 2^<paramref name="windowLog"/> bytes when it is not 0.
     /// </summary>
-    public static byte[] ZstdCompress(ReadOnlySpan<byte> content, int level, bool checksum, ZSTD_CDict_s* dictionary, bool contentSize = true, int windowLog = 0, bool longDistance = false)
+    public static byte[] ZstdCompress(ReadOnlySpan<byte> content, int level, bool checksum, ZSTD_CDict_s* dictionary, bool contentSize = true, int windowLog = 0)
     {
         if (s_compression == null)
         {
@@ -255,11 +255,6 @@ internal static unsafe class Native
         if (windowLog != 0)
         {
             Check(ZstandardNativeMethods.ZSTD_CCtx_setParameter(context, ZSTD_cParameter.ZSTD_c_windowLog, windowLog));
-        }
-
-        if (longDistance)
-        {
-            Check(ZstandardNativeMethods.ZSTD_CCtx_setParameter(context, ZSTD_cParameter.ZSTD_c_enableLongDistanceMatching, 1));
         }
 
         if (dictionary != null)

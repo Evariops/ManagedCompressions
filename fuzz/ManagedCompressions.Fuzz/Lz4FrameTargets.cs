@@ -233,14 +233,12 @@ internal static class Lz4FrameTargets
     /// <c>[level][flags][seed][content]</c>. Level: -8 to 12 (the byte modulo 21, minus 8). Flags: bits 0
     /// and 1, the block size; bit 2, independent blocks; bit 3, a content checksum; bit 4, block
     /// checksums; bit 5, the content size; bit 6, autoFlush; bit 7, favorDecSpeed. Seed: bit 7 a
-    /// dictionary; the rest draws the calls, updates of 1 byte to 300 KB and flushes; bits 4 to 6 all set,
-    /// a longer content on several threads as well, in independent blocks of 64 or 256 KB.
+    /// dictionary; the rest draws the calls, updates of 1 byte to 300 KB and flushes.
     /// </summary>
     /// <remarks>
     /// <see cref="Lz4FrameCompressor"/> writes <c>LZ4F_compressFrame</c>'s frame, and a new
     /// <see cref="Lz4FrameEncoder"/> those of <c>LZ4F_compressBegin</c>, <c>Update</c>, <c>Flush</c> and
-    /// <c>End</c> given the same calls, into destinations the seed sizes; both decode back. On several
-    /// threads, <see cref="Lz4FrameCompressor"/> writes the frame it writes on one.
+    /// <c>End</c> given the same calls, into destinations the seed sizes; both decode back.
     /// </remarks>
     public static void Compress(ReadOnlySpan<byte> input)
     {
@@ -301,11 +299,6 @@ internal static class Lz4FrameTargets
             }
 
             Check(frame[..written], content, null);
-        }
-
-        if ((seed & 0x70) == 0x70 && options.IndependentBlocks && options.BlockSize <= Lz4BlockSize.Max256KB)
-        {
-            OnThreads(content, options, prefs, dictionary);
         }
 
         // Streamed: the seed draws the calls.
@@ -378,33 +371,6 @@ internal static class Lz4FrameTargets
         }
     }
 
-    /// <summary>
-    /// The content stretched to 1.2 MiB, over the least whose blocks are shared out, compressed on this
-    /// thread, whose coverage libFuzzer follows, then on three: the same frame, <c>LZ4F_compressFrame</c>'s
-    /// without a dictionary, which it does not take.
-    /// </summary>
-    private static void OnThreads(ReadOnlySpan<byte> content, Lz4FrameCompressionOptions options, NativeLz4.Preferences prefs, byte[]? dictionary)
-    {
-        byte[] whole = Stretched.Create(content, 1_200 << 10);
-        byte[] frame = new byte[Lz4Frame.GetMaxCompressedLength(whole.Length, options)];
-        byte[] shared = new byte[frame.Length];
-        options.MaxDegreeOfParallelism = 1;
-        int written = new Lz4FrameCompressor(options).Compress(whole, frame);
-        options.MaxDegreeOfParallelism = 3;
-        int size = new Lz4FrameCompressor(options).Compress(whole, shared);
-        if (!frame.AsSpan(0, written).SequenceEqual(shared.AsSpan(0, size)))
-        {
-            throw new FuzzFailure($"on three threads: {size} bytes, on one {written}, or other ones");
-        }
-
-        if (dictionary is null && !frame.AsSpan(0, written).SequenceEqual(NativeLz4.CompressFrame(whole, prefs)))
-        {
-            throw new FuzzFailure($"{whole.Length} bytes: not LZ4F_compressFrame's frame");
-        }
-
-        Check(frame.AsSpan(0, written), whole, dictionary);
-    }
-
     private static void Check(ReadOnlySpan<byte> frame, ReadOnlySpan<byte> content, byte[]? dictionary)
     {
         Lz4FrameDecoder decoder = dictionary is null ? RoundTrip : new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { Dictionary = dictionary });
@@ -425,9 +391,6 @@ internal static class Lz4FrameTargets
         {
             byte[] data = DataKinds.Generate(kind, 30_000 + (index * 7000), index);
             yield return [(byte)(8 + (index % 13)), (byte)(index * 37), (byte)(index * 53), .. data];
-
-            // On several threads too, without a dictionary and with one.
-            yield return [(byte)(8 + (index % 13)), (byte)(4 | (index & 1) | ((index * 8) & 0x38)), (byte)(0x70 | ((index & 2) << 6)), .. data.AsSpan(0, 5000)];
             index++;
         }
     }

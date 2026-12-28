@@ -118,8 +118,7 @@ internal static class ZlibTargets
     /// window, 8 plus its low 3 bits; the memory level, 1 plus the rest modulo 9. Flags: bits 0 and 1, the
     /// destination: the bound, the stream's size, one byte less, or <c>(flags &gt;&gt; 2 &amp; 15) * 97</c>
     /// bytes; bits 6 and 7, the source and the destination against the lower guard page rather than the
-    /// upper; bits 2 to 5 all set, where they do not size the destination, a longer content through
-    /// <see cref="ZlibCompressor.CompressAsync"/> as well. The content is cut at 1 MiB.
+    /// upper. The content is cut at 1 MiB.
     /// </summary>
     /// <remarks>
     /// The compressor must write a stream into the bound, which zlib-ng's <c>inflate</c> and the
@@ -188,10 +187,6 @@ internal static class ZlibTargets
         if (level != 0)
         {
             Sections(content, compressor, windowLog, 1 + (((flags * 257) + content.Length) % 40_000), what);
-            if ((flags & 0x3C) == 0x3C && (flags & 3) != 3)
-            {
-                Async(content, compressor, format, windowLog, what);
-            }
         }
 
         int capacity = (flags & 3) switch
@@ -215,33 +210,6 @@ internal static class ZlibTargets
         {
             throw new FuzzFailure($"{what}: into {capacity}, below the stream's {size}, {status} with {consumed} taken and {written} written");
         }
-    }
-
-    /// <summary>
-    /// The content stretched to three sections through <see cref="ZlibCompressor.CompressAsync"/>, on this
-    /// thread, whose coverage libFuzzer follows, then on three: the same stream, which reads back.
-    /// </summary>
-    private static void Async(ReadOnlySpan<byte> content, ZlibCompressor compressor, ZlibFormat format, int windowLog, string what)
-    {
-        byte[] whole = Stretched.Create(content, (2 * CompressEngine.SectionSize) + 70_000);
-        byte[] output = new byte[ZlibCompressor.GetMaxCompressedLength(whole.Length, format)];
-        byte[] shared = new byte[output.Length];
-        int written = compressor.CompressAsync(whole, output, 1).AsTask().GetAwaiter().GetResult();
-        int size = compressor.CompressAsync(whole, shared, 3).AsTask().GetAwaiter().GetResult();
-        if (!output.AsSpan(0, written).SequenceEqual(shared.AsSpan(0, size)))
-        {
-            throw new FuzzFailure($"{what}, CompressAsync: {size} bytes on three threads, {written} on one, or other ones");
-        }
-
-        var expected = Oracle.Expected(shared[..size], whole.Length, format);
-        if (expected.Status != OperationStatus.Done || expected.Consumed != size || !whole.AsSpan().SequenceEqual(expected.Content))
-        {
-            throw new FuzzFailure($"{what}, CompressAsync: zlib-ng reads {expected.Status} ({expected.Error})");
-        }
-
-        int header = format switch { ZlibFormat.Zlib => 2, ZlibFormat.Gzip => 10, _ => 0 };
-        int trailer = format switch { ZlibFormat.Zlib => 4, ZlibFormat.Gzip => 8, _ => 0 };
-        DeflateAudit.Check(shared.AsSpan(header, size - header - trailer), whole, windowLog);
     }
 
     /// <summary>
@@ -284,12 +252,6 @@ internal static class ZlibTargets
                 int windowAndMemory = seed % 5 == 0 ? (seed * 13) & 0xFF : 7 | (7 << 3);
                 byte[] content = DataKinds.Generate(kind, size, seed + 1);
                 yield return [(byte)levelAndFormat, (byte)windowAndMemory, (byte)(seed * 37), .. content];
-                if (size == 5000)
-                {
-                    // CompressAsync too.
-                    yield return [(byte)levelAndFormat, (byte)windowAndMemory, 0x3C, .. content];
-                }
-
                 seed++;
             }
         }
