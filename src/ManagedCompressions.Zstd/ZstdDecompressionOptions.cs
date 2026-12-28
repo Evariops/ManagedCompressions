@@ -26,8 +26,9 @@ public sealed class ZstdDecompressionOptions
     /// <summary>
     /// The largest window a frame may declare, as a power of two, from <see cref="MinWindowLog"/> to
     /// <see cref="WindowLogLimit"/>; <see cref="DefaultMaxWindowLog"/> unless set. It bounds the
-    /// decoder's memory: a frame's window, and a block, at most. A frame whose content size is
-    /// declared and fits in the destination escapes it, as in libzstd, since it is decoded in place.
+    /// decoder's memory, which grows with the content: at most a frame's window, the one before it while
+    /// it grows, and a few blocks. A frame whose content size is declared and fits in the destination
+    /// escapes it, as in libzstd, since it is decoded in place.
     /// </summary>
     /// <exception cref="ArgumentOutOfRangeException">The value is out of range.</exception>
     public int MaxWindowLog

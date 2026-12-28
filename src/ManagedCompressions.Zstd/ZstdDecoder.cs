@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using ManagedCompressions.Zstd.Internal;
 
 namespace ManagedCompressions.Zstd;
@@ -8,7 +9,7 @@ namespace ManagedCompressions.Zstd;
 /// <summary>
 /// Decompresses Zstandard frames as their bytes arrive and as room comes for their content: a frame
 /// may be cut anywhere across calls, may declare no content size, and may be larger than any buffer.
-/// Its memory is bounded by the window the frame declares, at most
+/// Its memory grows with the content, up to the window the frame declares, at most
 /// <see cref="ZstdDecompressionOptions.MaxWindowLog"/>. The streaming counterpart of
 /// <see cref="ZstdDecompressor"/>, shaped as System.IO.Compression's <c>ZstandardDecoder</c>.
 /// </summary>
@@ -27,13 +28,21 @@ namespace ManagedCompressions.Zstd;
 /// empty. This decoder refuses both, however they arrive, as <see cref="ZstdDecompressor"/> does.
 /// </para>
 /// <para>
-/// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing.
+/// A decoder serves one stream at a time, and is not thread-safe. Once warm, it allocates nothing: it
+/// keeps its window from frame to frame, and lets go of it only after 128 frames in a row that a third
+/// of it would have held.
 /// </para>
 /// </remarks>
 public sealed class ZstdDecoder
 {
     /// <summary>Room after the window, for the block decoder's reads and writes past an end, 16 bytes at a time.</summary>
     private const int Margin = 64;
+
+    /// <summary>How many times too large the window is before it counts as oversized: libzstd's <c>ZSTD_WORKSPACETOOLARGE_FACTOR</c>.</summary>
+    private const int OversizedFactor = 3;
+
+    /// <summary>The frames in a row an oversized window is kept for: libzstd's <c>ZSTD_WORKSPACETOOLARGE_MAXDURATION</c>.</summary>
+    private const int MaxOversizedFrames = 128;
 
     /// <summary>The largest frame header: magic, descriptor, window, dictionary identifier, content size.</summary>
     private const int MaxHeaderSize = 18;
@@ -59,11 +68,23 @@ public sealed class ZstdDecoder
     private byte[] _block = [];
     private int _blockLength;
 
-    /// <summary>The window: the frame's content, decoded, up to its window size behind the last block.</summary>
+    /// <summary>
+    /// The window: the frame's content, decoded, up to its window size behind the last block. It grows
+    /// with the content (see <see cref="EnsureRoom"/>), and is kept from one frame to the next.
+    /// </summary>
     private byte[] _window = [];
 
-    /// <summary>The part of <see cref="_window"/> blocks are decoded into: libzstd's <c>outBuffSize</c>.</summary>
+    /// <summary>The most of <see cref="_window"/> the frame's blocks may be decoded into: libzstd's <c>outBuffSize</c>.</summary>
     private int _capacity;
+
+    /// <summary>
+    /// The part of <see cref="_window"/> the frame's blocks have needed so far, which has
+    /// <see cref="Margin"/> bytes after it: <see cref="_capacity"/> at most, and once the window restarts.
+    /// </summary>
+    private int _room;
+
+    /// <summary>The last frames in a row for which the window was oversized (see <see cref="ReviewWindow"/>).</summary>
+    private int _oversizedFrames;
 
     /// <summary>The frame's window, 1 KiB at least: libzstd's <c>fParams.windowSize</c>.</summary>
     private ulong _windowSize;
@@ -422,6 +443,7 @@ public sealed class ZstdDecoder
             return false;
         }
 
+        ReviewWindow();
         if (_engine.Decompress(source.Slice(0, (int)size), destination, out int frameConsumed, out int frameWritten) != OperationStatus.Done)
         {
             // The content does not fit what the header declares, which the destination holds.
@@ -522,7 +544,8 @@ public sealed class ZstdDecoder
     /// and two blocks, and their margins, or the content size when it is smaller. libzstd's second block
     /// is room for the literals it splits into the buffer, which the block decoder keeps apart; but it is
     /// room for content too, and where the buffer restarts sets how far back an offset may reach before
-    /// the restart (see <see cref="History"/> after it), so the window is as large as libzstd's.
+    /// the restart (see <see cref="History"/> after it), so the window is as large as libzstd's. Nothing
+    /// is allocated for it here: a header of a few bytes may declare any window, and any content size.
     /// </summary>
     private void BeginFrame()
     {
@@ -544,11 +567,7 @@ public sealed class ZstdDecoder
         _capacity = (int)capacity;
         _windowSize = window;
         _restarts = !_frame.HasContentSize || capacity < _frame.ContentSize;
-        if (_window.Length < _capacity + Margin)
-        {
-            _window = new byte[_capacity + Margin];
-        }
-
+        ReviewWindow();
         _out = 0;
         _flushed = 0;
         _history = 0;
@@ -594,6 +613,9 @@ public sealed class ZstdDecoder
     /// </summary>
     private void DecodeBlock(ReadOnlySpan<byte> block)
     {
+        // Room for the largest block, and past it, where the frame's window has as much, for the copies
+        // that run over their end: without it, the block decoder would leave its fast loop sooner.
+        EnsureRoom(Math.Min(_capacity, _out + _frame.BlockSizeMax + Margin));
         if (_restarts && _out + _frame.BlockSizeMax > _capacity)
         {
             _history = _out;
@@ -634,7 +656,7 @@ public sealed class ZstdDecoder
                 ReadOnlySpan<byte> history = History();
                 try
                 {
-                    _out += _engine.DecodeStreamBlock(block, _window.AsSpan(0, _capacity), _out, _frame.BlockSizeMax, history);
+                    _out += _engine.DecodeStreamBlock(block, _window.AsSpan(0, _room), _out, _frame.BlockSizeMax, history);
                 }
                 catch (ZstdException e) when (e.Error == ZstdError.DestinationTooSmall)
                 {
@@ -657,6 +679,54 @@ public sealed class ZstdDecoder
         {
             _checksum!.Append(_window.AsSpan(start, produced));
         }
+    }
+
+    /// <summary>
+    /// Grows the window to hold <paramref name="room"/> bytes and their margin: to the smallest of
+    /// <see cref="_capacity"/>, its half, its quarter and so on that does. However often it grows, the
+    /// content copied is less than <see cref="_capacity"/> in all. The block that makes the window restart
+    /// asks for the whole of it first: the window never grows once it holds the history from before.
+    /// </summary>
+    private void EnsureRoom(int room)
+    {
+        if (_window.Length < room + Margin)
+        {
+            Debug.Assert(!_restarted, "the window is whole before it restarts: no history to copy");
+            int size = _capacity;
+            while (size / 2 > room)
+            {
+                size /= 2;
+            }
+
+            byte[] window = new byte[size + Margin];
+            _window.AsSpan(0, _out).CopyTo(window);
+            _window = window;
+        }
+
+        // Once the window has it: the allocation may have failed.
+        _room = Math.Max(_room, room);
+    }
+
+    /// <summary>
+    /// Before a frame, lets go of a window that the last <see cref="MaxOversizedFrames"/> frames needed a
+    /// third of at most, as libzstd does (<c>ZSTD_DCtx_isOversizedTooLong</c>): a decoder kept for long
+    /// does not hold for ever the window of the largest frame it met. libzstd goes by the windows the
+    /// frames declare; this goes by the room their content took, none for a frame decoded in place. A
+    /// window of three blocks is never too large.
+    /// </summary>
+    private void ReviewWindow()
+    {
+        if (_window.Length < OversizedFactor * (long)Math.Max(_room, FrameFormat.MaxBlockSize))
+        {
+            _oversizedFrames = 0;
+        }
+        else if (++_oversizedFrames >= MaxOversizedFrames)
+        {
+            _window = [];
+            _oversizedFrames = 0;
+        }
+
+        _room = 0;
     }
 
     /// <summary>

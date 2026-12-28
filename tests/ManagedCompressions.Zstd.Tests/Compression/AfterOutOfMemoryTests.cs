@@ -170,6 +170,58 @@ public sealed class AfterOutOfMemoryTests
             Assert.True(failures > 5, $"{failures} failures");
         });
 
+    /// <summary>
+    /// The window grows with the content: a frame that begins in memory enough, and needs a larger window
+    /// once there is none. The decoder goes no further, and decodes the next frame as a new one does, in the
+    /// window it has or in a larger one.
+    /// </summary>
+    [Fact]
+    public Task A_decoder_whose_window_could_not_grow_decodes_the_next_frame() =>
+        Run(() =>
+        {
+            byte[] small = DataKinds.Generate("json", 1000, 1);
+            byte[] large = DataKinds.Generate("mixed", 1_500_000, 3);
+            byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(large.Length)];
+            byte[] frame = output.AsSpan(0, Stream(new ZstdEncoder(new ZstdCompressionOptions { Level = 1, WindowLog = 21, AppendChecksum = true }), large, output)).ToArray();
+            byte[] smallFrame = output.AsSpan(0, Stream(new ZstdEncoder(new ZstdCompressionOptions { Level = 1, WindowLog = 21 }), small, output)).ToArray();
+            byte[] decoded = new byte[large.Length];
+            var windows = new HashSet<long>();
+            for (int kibibytes = 0; kibibytes < 2400; kibibytes += 80)
+            {
+                var decoder = new ZstdDecoder();
+                int start = frame.Length * (1 + (kibibytes / 80 % 4)) / 10;
+                Assert.Equal(OperationStatus.NeedMoreData, decoder.Decompress(frame.AsSpan(0, start), decoded, out _, out int written));
+                List<byte[]> ballast = LimitedHeap.LeaveOnly(kibibytes);
+                bool failed = false;
+                try
+                {
+                    decoder.Decompress(frame.AsSpan(start), decoded.AsSpan(written), out _, out _);
+                }
+                catch (OutOfMemoryException)
+                {
+                    failed = true;
+                }
+
+                // Emptied, as a local lives to the end of its method in Debug; and the memory given back, as what
+                // the heap keeps counts against its limit.
+                ballast.Clear();
+                GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                if (failed)
+                {
+                    windows.Add(decoder.RetainedBytes);
+                    Assert.Throws<InvalidOperationException>(() => decoder.Decompress(frame.AsSpan(start), decoded, out _, out _));
+                }
+
+                decoder.Reset();
+                Assert.Equal(small.Length, Decode(decoder, smallFrame, decoded, 1 << 20));
+                Assert.True(small.AsSpan().SequenceEqual(decoded.AsSpan(0, small.Length)), $"{kibibytes} KiB left: another small content");
+                Assert.Equal(large.Length, Decode(decoder, frame, decoded, 1 << 20));
+                Assert.True(large.AsSpan().SequenceEqual(decoded), $"{kibibytes} KiB left: another content");
+            }
+
+            Assert.True(windows.Count >= 3, $"failures from windows of {string.Join(", ", windows)} bytes");
+        });
+
     /// <summary>The test in a limited heap: 64 MiB of pinned objects, which the codecs' buffers and tables are, and 32 of others of each size.</summary>
     private static Task Run(Action body) => LimitedHeap.Run(small: 32, large: 32, pinned: 64, body);
 

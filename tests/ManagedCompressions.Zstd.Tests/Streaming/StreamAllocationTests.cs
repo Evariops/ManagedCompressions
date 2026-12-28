@@ -40,6 +40,7 @@ public sealed class StreamAllocationTests
     [InlineData(CompressionLevel.Fastest, 4 << 20)]
     [InlineData(CompressionLevel.Optimal, 64 << 10)]
     [InlineData(CompressionLevel.Optimal, 4 << 20)]
+    [InlineData(CompressionLevel.SmallestSize, 1000)] // a window of 128 MiB declared, and little of it needed
     public void A_new_decompressing_stream_allocates_only_itself(CompressionLevel level, int size)
     {
         Assert.SkipWhen(TestBuild.Debug, "allocations are a property of the optimized build");

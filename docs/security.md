@@ -8,8 +8,8 @@ and where they depart from the specifications. To report a vulnerability, see
 
 - **A corrupt or hostile input produces an error, never anything worse.** No crash, no hang, and no read
   or write outside the buffers you pass.
-- **No decoder allocates what the input asks for.** Memory is bounded by the format and by limits you
-  set.
+- **No decoder allocates whatever the input asks for.** Memory is bounded by the format and by limits
+  you set, and a window grows with the content, not with the size the input declares for it.
 - **What a codec did before never affects what it does next.** A reused codec produces what a new one
   would.
 - **A refusal is final.** A decoder that refused its input refuses everything after it until you reset it.
@@ -100,7 +100,7 @@ What each decoder holds, at most:
 | Decoder | Memory |
 |:--|:--|
 | `ZstdDecompressor` | a block's literals and sequences, under 2 MiB, and a copy of a dictionary passed as bytes; the destination is its window. `DecompressAsync` on several threads holds as much for each frame decoded at once, 15 MiB at most for a frame decoded on several, and the places of the frames, under 1% of the source and the destination, however many there are |
-| `ZstdDecoder` | the same, a block, and the frame's window, up to `ZstdDecompressionOptions.MaxWindowLog` (128 MiB by default), allocated as soon as the header is read, as libzstd does: a frame of ten bytes may declare the largest |
+| `ZstdDecoder` | the same, a block, and a window that grows with the content, up to the one the frame declares and two blocks: a larger declaration than `ZstdDecompressionOptions.MaxWindowLog` (128 MiB by default) is refused. While it grows, the window before it as well. It is kept from one frame to the next, until 128 frames in a row needed a third of it at most |
 | `BrotliDecompressor` | its prefix codes: at most 256 of each kind, a few megabytes whatever the stream's size; the destination is its window |
 | `BrotliStreamDecoder` | the same, a few pieces of 64 KiB of input, and a history that grows with the content: at most 64 MiB for the largest window (16 MiB), 32 MiB for the others. The meta-block being read has its room at once, up to 32 MiB for the 16 MiB of input it may declare. RFC 7932 has no larger window, and no option lowers this |
 | `Lz4FrameDecoder` | a block, a 128 KiB window, and what a block decodes to, at most 255 times its compressed size: 8.2 MiB for frames of 4 MiB blocks, 16.2 MiB for legacy frames (read only on request) |
@@ -111,6 +111,10 @@ What each decoder holds, at most:
 
 The `Lz4FrameDecoder` holds what its blocks need as their bytes arrive, not what the frame declares.
 `XzDecompressor` verifies each index against its stream's blocks in constant memory.
+
+A window grows with the content, and a small input may hold a large content: 4 KiB of blocks that repeat
+one byte fill the 128 MiB of a `ZstdDecoder`. Where many decoders read untrusted data at once, set a
+lower `MaxWindowLog`.
 
 `XzDecoder` also holds a 64 KiB chunk of input. On several threads it holds the blocks in flight, at
 most `XzDecompressionOptions.MaxParallelMemory` together (512 MiB by default), counted as the shared
