@@ -44,6 +44,9 @@ drops the assertions along with their arguments, so its machine code is the same
 | A Native AOT application, on linux-x64 and linux-arm64, .NET 10 and 11 | what trimming and ahead-of-time compilation refuse and the JIT tolerates |
 | The packages | a missing README, NOTICE, LICENSE or symbol package |
 
+A change to the documentation alone, Markdown files added or modified (`tools/docs-only.sh`), runs the hooks
+and none of these, on a pull request or on `main`. A release runs them all.
+
 Each night, the fuzzers also run for 50 minutes per target on the Debug build, with its bounds
 assertions, optimized like the Release build. A night that ran no input of its own is red too.
 

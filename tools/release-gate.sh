@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Whether a release may rely on the last run of a workflow too long for its own: the nightly fuzzing,
 # the large tests. That run, on main, must be green, and must have run the code released: the same
-# commit, or one with nothing different under the paths named.
+# commit, or one with nothing different under the paths named but Markdown files, which no run reads.
 #
 #   tools/release-gate.sh fuzz.yml schedule 48 src fuzz
 #   tools/release-gate.sh large-tests.yml any any src
@@ -51,7 +51,7 @@ else
   if [[ "$commit" != "$GITHUB_SHA" ]]; then
     if ! git cat-file -e "$commit^{commit}" 2> /dev/null; then
       problems+=("it ran $commit, which is not in the repository's history")
-    elif ! git diff --quiet "$commit" "$GITHUB_SHA" -- "${paths[@]}"; then
+    elif ! git diff --quiet "$commit" "$GITHUB_SHA" -- "${paths[@]}" ':(exclude)*.md'; then
       problems+=("it ran $commit, and the release has other files under ${paths[*]}")
     fi
   fi

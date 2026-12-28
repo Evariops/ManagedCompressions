@@ -1,9 +1,11 @@
 name: Fuzz
 
 # Coverage-guided fuzzing of the libraries (fuzz/README.md): a short run on every pull request, from
-# the corpus the nightly runs grew, and a long one each night.
+# the corpus the nightly runs grew, and a long one each night. Not on a pull request that changes
+# Markdown files alone: a filter does here, as main requires no check of this workflow.
 on:
   pull_request:
+    paths-ignore: ['**/*.md']
   schedule:
     - cron: '37 2 * * *'
   workflow_dispatch:
