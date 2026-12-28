@@ -22,6 +22,9 @@ internal static class LimitedHeap
     /// <summary>The runtime's limit of the whole heap, and the start of the names of its limits of one heap.</summary>
     private const string Limit = "DOTNET_GCHeapHardLimit";
 
+    /// <summary>The processes a test may take, when it is the runtime that ends them for lack of memory.</summary>
+    private const int Attempts = 3;
+
     /// <summary>
     /// Runs <paramref name="body"/>, the calling test's whole content, in a process whose heap holds
     /// <paramref name="mebibytes"/>: this test alone, started again, which finds itself in that process and
@@ -61,12 +64,35 @@ internal static class LimitedHeap
             start.Environment[variable] = ((long)mebibytes << 20).ToString("X", CultureInfo.InvariantCulture);
         }
 
-        using Process process = Process.Start(start)!;
-        Task<string> output = process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
-        Task<string> error = process.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
-        await process.WaitForExitAsync(TestContext.Current.CancellationToken);
-        Assert.True(process.ExitCode == 0, $"In a heap of {string.Join(" + ", limits.Select(limit => limit.Mebibytes))} MiB, exit code {process.ExitCode}:\n{await output}\n{await error}");
+        for (int attempt = 1; ; attempt++)
+        {
+            using Process process = Process.Start(start)!;
+            Task<string> output = process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
+            Task<string> error = process.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
+            await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+            if (process.ExitCode == 0)
+            {
+                return;
+            }
+
+            string said = $"In a heap of {string.Join(" + ", limits.Select(limit => limit.Mebibytes))} MiB, exit code {process.ExitCode}:\n{await output}\n{await error}";
+            if (attempt == Attempts || !IsTheRuntimesEnd(said))
+            {
+                Assert.Fail(said);
+            }
+
+            TestContext.Current.TestOutputHelper?.WriteLine($"Attempt {attempt}, begun again. {said}");
+        }
     }
+
+    /// <summary>
+    /// Whether the runtime ended the process for want of memory of its own, to start a thread or to collect,
+    /// which says nothing of the codec: no test failed, and nothing of this library was running.
+    /// </summary>
+    private static bool IsTheRuntimesEnd(string said) =>
+        (said.Contains("Out of memory.", StringComparison.Ordinal) || said.Contains(nameof(OutOfMemoryException), StringComparison.Ordinal))
+        && !said.Contains("[FAIL]", StringComparison.Ordinal)
+        && !said.Contains(" at ManagedCompressions.", StringComparison.Ordinal);
 
     /// <summary>
     /// Fills the heap but for some <paramref name="kibibytes"/>, and returns what fills it: the next large
