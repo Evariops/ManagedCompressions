@@ -85,12 +85,15 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 
     private void ReturnBuffers()
     {
-        Return(_input);
-        Return(_history);
+        byte[] input = _input;
+        byte[] history = _history;
         _input = [];
         _history = [];
+        Return(input);
+        Return(history);
     }
 
+    /// <summary>An array back to the pool, once no field names it: it may be another's from here on.</summary>
     private static void Return(byte[] array)
     {
         if (array.Length != 0)
@@ -256,8 +259,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
             long size = Math.Max(needed, Math.Max(_input.Length * 2L, 4096));
             byte[] input = ArrayPool<byte>.Shared.Rent(checked((int)Math.Min(size, Array.MaxLength)));
             _input.AsSpan(0, (int)_inputLength).CopyTo(input);
-            Return(_input);
+            byte[] old = _input;
             _input = input;
+            Return(old);
         }
 
         source.CopyTo(_input.AsSpan((int)_inputLength));
@@ -299,8 +303,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
             long size = Math.Max((long)keep + need, _history.Length * 2L);
             byte[] history = ArrayPool<byte>.Shared.Rent(checked((int)Math.Min(size, Array.MaxLength)));
             _history.AsSpan(drop, keep).CopyTo(history);
-            Return(_history);
+            byte[] old = _history;
             _history = history;
+            Return(old);
         }
 
         _decoder.StreamDropHistory(drop);
