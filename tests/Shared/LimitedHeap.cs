@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Xunit;
@@ -18,12 +19,26 @@ internal static class LimitedHeap
 {
     private const string Variable = "MANAGEDCOMPRESSIONS_LIMITED_HEAP";
 
+    /// <summary>The runtime's limit of the whole heap, and the start of the names of its limits of one heap.</summary>
+    private const string Limit = "DOTNET_GCHeapHardLimit";
+
     /// <summary>
     /// Runs <paramref name="body"/>, the calling test's whole content, in a process whose heap holds
     /// <paramref name="mebibytes"/>: this test alone, started again, which finds itself in that process and
     /// runs it. Fails with what that process said when it fails, or ends in the middle.
     /// </summary>
-    public static async Task Run(int mebibytes, Action body)
+    public static Task Run(int mebibytes, Action body) => Run([(Limit, mebibytes)], body);
+
+    /// <summary>
+    /// The same, with a limit for each of the runtime's heaps in place of one for all of them, in MiB: small
+    /// objects, large ones, and pinned ones. Under a single limit, what fills the last two leaves nothing to
+    /// the first: the runtime ends the process when a collection, or a thread of the pool, finds no memory
+    /// there.
+    /// </summary>
+    public static Task Run(int small, int large, int pinned, Action body) =>
+        Run([(Limit + "SOH", small), (Limit + "LOH", large), (Limit + "POH", pinned)], body);
+
+    private static async Task Run((string Name, int Mebibytes)[] limits, Action body)
     {
         if (Environment.GetEnvironmentVariable(Variable) == "1")
         {
@@ -40,12 +55,17 @@ internal static class LimitedHeap
         }
 
         start.Environment[Variable] = "1";
-        start.Environment["DOTNET_GCHeapHardLimit"] = ((long)mebibytes << 20).ToString("X", CultureInfo.InvariantCulture);
+        foreach ((string variable, int mebibytes) in limits)
+        {
+            // Given to that process alone: set in this one, they would be those of any other it starts meanwhile.
+            start.Environment[variable] = ((long)mebibytes << 20).ToString("X", CultureInfo.InvariantCulture);
+        }
+
         using Process process = Process.Start(start)!;
         Task<string> output = process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
         Task<string> error = process.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
         await process.WaitForExitAsync(TestContext.Current.CancellationToken);
-        Assert.True(process.ExitCode == 0, $"In a heap of {mebibytes} MiB, exit code {process.ExitCode}:\n{await output}\n{await error}");
+        Assert.True(process.ExitCode == 0, $"In a heap of {string.Join(" + ", limits.Select(limit => limit.Mebibytes))} MiB, exit code {process.ExitCode}:\n{await output}\n{await error}");
     }
 
     /// <summary>
