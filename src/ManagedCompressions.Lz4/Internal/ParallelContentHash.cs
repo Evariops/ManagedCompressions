@@ -9,7 +9,9 @@ namespace ManagedCompressions.Lz4.Internal;
 /// the content it has written into the destination goes after each block, and the helper appends it to
 /// the frame's hash as it comes, a megabyte at a time. <see cref="Complete"/> waits for the helper
 /// before the destination goes back to the caller, or hashes on the calling thread what no thread of
-/// the pool took up: a busy pool delays nothing.
+/// the pool took up: a busy pool delays nothing. Nothing interrupts that wait (<see cref="Uninterrupted"/>):
+/// left there, the helper would still read a destination the caller has back, and the frame after would
+/// give its content to a helper that has ended.
 /// </summary>
 /// <remarks>
 /// XXH32 runs at some 10 GB/s whatever the size, about as fast as LZ4 decodes, and does not vectorize
@@ -68,7 +70,7 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
         Volatile.Write(ref _published, end);
         if (end - Volatile.Read(ref _hashed) >= Chunk)
         {
-            _progress.Set();
+            Uninterrupted.Set(_progress);
         }
     }
 
@@ -76,10 +78,10 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
     public void Complete()
     {
         Volatile.Write(ref _final, true);
-        _progress.Set();
+        Uninterrupted.Set(_progress);
         if (Interlocked.CompareExchange(ref _state, Reclaimed, Pending) == Running)
         {
-            _done.Wait();
+            Uninterrupted.Wait(_done);
         }
         else
         {
@@ -98,10 +100,10 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
     {
         Volatile.Write(ref _abandoned, true);
         Volatile.Write(ref _final, true);
-        _progress.Set();
+        Uninterrupted.Set(_progress);
         if (Interlocked.CompareExchange(ref _state, Reclaimed, Pending) == Running)
         {
-            _done.Wait();
+            Uninterrupted.Wait(_done);
         }
 
         Active = false;
@@ -145,13 +147,13 @@ internal sealed unsafe class ParallelContentHash : IThreadPoolWorkItem
                 _progress.Reset();
                 if (Volatile.Read(ref _published) - _hashed < Chunk && !Volatile.Read(ref _final))
                 {
-                    _progress.Wait();
+                    Uninterrupted.Wait(_progress);
                 }
             }
         }
         finally
         {
-            _done.Set();
+            Uninterrupted.Set(_done);
         }
     }
 }

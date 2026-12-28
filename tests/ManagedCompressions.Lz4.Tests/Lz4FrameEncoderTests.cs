@@ -389,6 +389,44 @@ public sealed class Lz4FrameEncoderTests
     }
 
     /// <summary>
+    /// The bytes an encoder says it holds, which the pool of the streams' encoders counts and bounds, are
+    /// those it allocated, whatever tables its level takes, and those of a dictionary.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(9)]
+    [InlineData(10)]
+    [InlineData(12)]
+    public void AnEncoderHoldsWhatItSays(int level)
+    {
+        // Whole blocks, independent: no input buffer, which would be made small, then again larger.
+        byte[] data = Lz4BlockTests.Shaped(new Random(78), 128 << 10, 2);
+        byte[] output = new byte[8 << 20];
+        foreach (int dictionary in (int[])[0, 1_000])
+        {
+            var options = new Lz4FrameCompressionOptions { Level = level, BlockSize = Lz4BlockSize.Max64KB, IndependentBlocks = true, Dictionary = data.AsMemory(0, dictionary) };
+
+            // The least of some times: the first allocates what is made once for the process, and a
+            // collection in the middle of another counts some kibibytes more.
+            long held = 0;
+            long allocated = long.MaxValue;
+            for (int time = 0; time < 8; time++)
+            {
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var encoder = new Lz4FrameEncoder(options);
+                OperationStatus status = encoder.Compress(data, output, out _, out _, isFinalBlock: true);
+                allocated = Math.Min(allocated, GC.GetAllocatedBytesForCurrentThread() - before);
+                Assert.Equal(OperationStatus.Done, status);
+                held = encoder.RetainedBytes;
+            }
+
+            Assert.True(held <= allocated && held > allocated - 4_096, $"dictionary of {dictionary} bytes: {held} bytes said, {allocated} allocated");
+        }
+    }
+
+    /// <summary>
     /// A call with an empty source that is not final, after a call left output waiting for room: the
     /// output goes out, and Done comes only once none waits, as for any call. It returned Done at once,
     /// with nothing written: a loop that calls until Done thought the output all out.

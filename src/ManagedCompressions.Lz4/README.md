@@ -149,6 +149,8 @@ var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { MaxDegreeOf
   the blocks of a read only when they hold 256 KiB of content, those of content that compresses well.
 - The calling thread works too, and does all that no thread of the pool takes up: a busy pool delays
   nothing.
+- `Thread.Interrupt` does not cut a call short: the call ends as on one thread, no other thread in its
+  memory once it returns, and the interruption is thrown by the thread's next wait.
 
 silesia.tar (212 MB) at level 1 in independent blocks of 1 MiB, on a virtual Xeon with 4 cores (.NET 11),
 against lz4frame 1.11.1 on one thread:

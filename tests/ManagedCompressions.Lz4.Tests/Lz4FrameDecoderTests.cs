@@ -575,6 +575,40 @@ public sealed class Lz4FrameDecoderTests
     }
 
     /// <summary>
+    /// The 32 bits of a block's checksum all count, of a block compressed or stored, whole in the source or
+    /// not, as in lz4.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryBitOfABlocksChecksumIsVerified(bool stored)
+    {
+        byte[] data = new byte[2_000];
+        if (stored)
+        {
+            new Random(5200).NextBytes(data);
+        }
+
+        byte[] frame = CompressFrame(data, Prefs(4, true, false, true, false, 1));
+        Assert.True(Lz4Frame.TryGetFrameInfo(frame, out Lz4FrameInfo info));
+        uint header = BitConverter.ToUInt32(frame, info.HeaderLength);
+        Assert.Equal(stored, header >> 31 != 0);
+        int checksum = info.HeaderLength + 4 + (int)(header & int.MaxValue);
+        Assert.Equal(frame.Length - 4 - 4, checksum);
+        for (int bit = 0; bit < 32; bit++)
+        {
+            byte[] bad = (byte[])frame.Clone();
+            bad[checksum + (bit / 8)] ^= (byte)(1 << (bit % 8));
+            Assert.Equal(Lz4Error.BlockChecksumInvalid, Lz4Scan.FromLz4(DecompressFrame(bad).Error));
+            foreach (int chunk in (int[])[int.MaxValue, 7])
+            {
+                Lz4Error error = Decode(new Lz4FrameDecoder(), bad, chunk).Error;
+                Assert.True(error == Lz4Error.BlockChecksumInvalid, $"bit {bit}, {chunk} bytes a call: {error}");
+            }
+        }
+    }
+
+    /// <summary>
     /// Legacy and skippable frames declare no block size: <see cref="Lz4BlockSize.None"/>, whether the
     /// header is read on its own or by the decoder; and no frame is written with it.
     /// </summary>
@@ -639,5 +673,52 @@ public sealed class Lz4FrameDecoderTests
         (status, _, content, _) = Decode(new Lz4FrameDecoder(options), [.. legacy, 0, 0, 0, 0]);
         Assert.Equal(OperationStatus.Done, status);
         Assert.True(data.AsSpan().SequenceEqual(content));
+    }
+
+    /// <summary>
+    /// A legacy frame ends before the next frame's magic number, which stays in the source: the bytes taken
+    /// are the frame's, and any decoder reads the next one from there. The first bytes of a magic number cut
+    /// between two calls are taken by the first: the same decoder reads on.
+    /// </summary>
+    [Fact]
+    public void ALegacyFrameEndsBeforeTheNextFramesMagicNumber()
+    {
+        byte[] data = Lz4BlockTests.Shaped(new Random(5100), 100_000, 2);
+        byte[] block = NativeLz4.Compress(data, 1);
+        byte[] legacy = [0x02, 0x21, 0x4C, 0x18, .. BitConverter.GetBytes(block.Length), .. block];
+        byte[] frame = CompressFrame([1, 2, 3], Prefs(4, false, false, false, false, 1));
+        byte[] skippable = [0x50, 0x2A, 0x4D, 0x18, 1, 0, 0, 0, 9];
+        var options = new Lz4FrameDecompressionOptions { LegacyFrames = true };
+        byte[] output = new byte[data.Length];
+        foreach ((byte[] next, byte[] content) in new[] { (frame, (byte[])[1, 2, 3]), (skippable, []), (legacy, data) })
+        {
+            byte[] both = [.. legacy, .. next];
+            foreach (string reader in (string[])["the same decoder", "the same, reset", "another"])
+            {
+                var decoder = new Lz4FrameDecoder(options);
+                Assert.Equal(OperationStatus.Done, decoder.Decompress(both, output, out int consumed, out int written));
+                Assert.Equal((legacy.Length, data.Length), (consumed, written));
+                Assert.False(decoder.InFrame);
+                if (reader == "the same, reset")
+                {
+                    decoder.Reset();
+                }
+
+                var (_, error, rest, length) = Decode(reader == "another" ? new Lz4FrameDecoder(options) : decoder, both.AsSpan(consumed));
+                Assert.True(error == Lz4Error.None && length == next.Length && content.AsSpan().SequenceEqual(rest), $"{reader}: {error}, {length} bytes of {next.Length}");
+            }
+
+            for (int cut = 1; cut < 4; cut++)
+            {
+                var decoder = new Lz4FrameDecoder(options);
+                Assert.Equal(OperationStatus.NeedMoreData, decoder.Decompress(both.AsSpan(0, legacy.Length + cut), output, out int consumed, out _));
+                Assert.Equal(legacy.Length + cut, consumed);
+                Assert.Equal(OperationStatus.Done, decoder.Decompress(both.AsSpan(consumed), output, out int more, out int written));
+                Assert.Equal((0, 0), (more, written));
+                Assert.True(decoder.InFrame, "the next frame has begun");
+                var (_, error, rest, length) = Decode(decoder, both.AsSpan(consumed), chunk: 1);
+                Assert.True(error == Lz4Error.None && length == next.Length - cut && content.AsSpan().SequenceEqual(rest), $"cut after {cut}: {error}, {length} bytes");
+            }
+        }
     }
 }

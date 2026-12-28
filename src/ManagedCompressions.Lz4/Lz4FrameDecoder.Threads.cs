@@ -12,6 +12,9 @@ public sealed unsafe partial class Lz4FrameDecoder
     /// <summary>The content a thread decodes at a time, at least: a tenth of a millisecond's worth.</summary>
     private const int MinGroup = 256 << 10;
 
+    /// <summary>The blocks of a group, at most: as many of the smallest size, 64 KiB, as <see cref="MinGroup"/> holds.</summary>
+    private const int MostPerGroup = MinGroup / (64 << 10);
+
     /// <summary>
     /// Whether a block of the frame decoded on several threads was not where the blocks after it needed it
     /// to end, or was not valid: a frame flushed by its writer, which likely has other short blocks. Its
@@ -77,6 +80,12 @@ public sealed unsafe partial class Lz4FrameDecoder
         private readonly int[] _starts = new int[MaxGroups];
 
         /// <summary>
+        /// The blocks' headers, as <see cref="Find"/> read and judged them. They are not read again: a
+        /// source another thread changes meanwhile could then declare a block that runs past its end.
+        /// </summary>
+        private readonly uint[] _headers = new uint[MaxGroups * MostPerGroup];
+
+        /// <summary>
         /// The blocks of each group, once done, up to the first that is not valid, or that is short; and
         /// the content they decoded to.
         /// </summary>
@@ -103,7 +112,7 @@ public sealed unsafe partial class Lz4FrameDecoder
             int checksum = owner._blockChecksum ? ChecksumSize : 0;
             while (_blocks < most && length - at >= BlockHeaderSize)
             {
-                uint header = Header(at);
+                uint header = BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(src + at, BlockHeaderSize));
                 int size = (int)(header & ~UncompressedFlag);
                 if (header == 0 || size > blockSize || length - at - BlockHeaderSize - checksum < size)
                 {
@@ -115,7 +124,7 @@ public sealed unsafe partial class Lz4FrameDecoder
                     _starts[_blocks / perGroup] = at;
                 }
 
-                _blocks++;
+                _headers[_blocks++] = header;
                 at += BlockHeaderSize + size + checksum;
                 if ((header & UncompressedFlag) != 0 && size != blockSize)
                 {
@@ -185,7 +194,7 @@ public sealed unsafe partial class Lz4FrameDecoder
             int checksum = owner._blockChecksum ? ChecksumSize : 0;
             for (int block = group * _perGroup; block < blocks; block++)
             {
-                at += BlockHeaderSize + (int)(Header(at) & ~UncompressedFlag) + checksum;
+                at += BlockHeaderSize + (int)(_headers[block] & ~UncompressedFlag) + checksum;
             }
 
             return at;
@@ -202,7 +211,7 @@ public sealed unsafe partial class Lz4FrameDecoder
             int written = 0;
             while (taken < count)
             {
-                uint header = Header(at);
+                uint header = _headers[first + taken];
                 int size = (int)(header & ~UncompressedFlag);
                 byte* block = _src + at + BlockHeaderSize;
                 if (owner._blockChecksum
@@ -246,7 +255,5 @@ public sealed unsafe partial class Lz4FrameDecoder
             _taken[group] = taken;
             _sizes[group] = written;
         }
-
-        private uint Header(int at) => BinaryPrimitives.ReadUInt32LittleEndian(new ReadOnlySpan<byte>(_src + at, BlockHeaderSize));
     }
 }

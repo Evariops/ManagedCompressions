@@ -94,6 +94,10 @@ internal sealed unsafe partial class Lz4HighEncoder
 
     private int _level;
 
+    /// <summary>The bytes its tables take: 384 KiB, and 64 more for the optimal parser of levels 10 to 12.</summary>
+    public long TablesSize =>
+        ((long)_hashArray.Length * sizeof(uint)) + ((long)_chainArray.Length * sizeof(ushort)) + ((_optArray?.Length ?? 0L) * sizeof(OptimalEntry));
+
     /// <summary>
     /// The shortest run of a byte the pattern analysis takes (lz4's <c>patternAnalysis_e</c>):
     /// <see cref="LongRun"/> at levels 9 and 10 (<c>pa_longRuns</c>), and any, from the four bytes a

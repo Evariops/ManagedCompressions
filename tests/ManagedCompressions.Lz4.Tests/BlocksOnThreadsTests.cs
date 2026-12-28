@@ -291,11 +291,15 @@ public sealed class BlocksOnThreadsTests
         for (int block = 0; block < 20; block++)
         {
             int size = BitConverter.ToInt32(frame, at) & int.MaxValue;
-            foreach ((int where, byte bits) in ((int, byte)[])[(at + 3, 0x40), (at + 3, 0x80), (at, 1), (at + 4 + random.Next(size), 0x10), (at + 4 + size + 1, 4)])
+            int end = at + 4 + size;
+
+            // Its size, its content, then each byte of its checksum, or of the next block's size without one.
+            foreach ((int where, byte bits) in ((int, byte)[])[(at + 3, 0x40), (at + 3, 0x80), (at, 1), (at + 4 + random.Next(size), 0x10), (end, 4), (end + 1, 4), (end + 2, 4), (end + 3, 4)])
             {
                 byte[] bad = (byte[])frame.Clone();
                 bad[where] ^= bits;
-                DecodeBoth(one, several, bad, bad.Length, data.Length, $"block {block}, byte {where - at} of {size}");
+                Lz4Error error = DecodeBoth(one, several, bad, bad.Length, data.Length, $"block {block}, byte {where - at} of {size}").Error;
+                Assert.True(!checksums || where < end || error == Lz4Error.BlockChecksumInvalid, $"block {block}, byte {where - end} of its checksum: {error}");
             }
 
             Assert.Equal((Lz4Error.None, true), DecodeBoth(one, several, frame, frame.Length, data.Length, $"the frame after damage to block {block}"));
@@ -325,6 +329,56 @@ public sealed class BlocksOnThreadsTests
                 Assert.Equal((frame.Length, size), (consumed, written));
                 Assert.True(data.AsSpan().SequenceEqual(destination), $"{size} bytes, call {call}");
             }
+        }
+    }
+
+    /// <summary>
+    /// A block's header another thread changes during the call, from a size the source holds to one it does
+    /// not: whatever the call makes of it, nothing past the source is read. The source is followed by bytes
+    /// that would show in the destination.
+    /// </summary>
+    [Fact]
+    public void A_source_that_changes_during_the_call_is_not_read_past_its_end()
+    {
+        byte[] data = new byte[(8 * Kb64) + 100];
+        new Random(79_500).NextBytes(data);
+        byte[] frame = Compress(new Lz4FrameCompressor(Compression(1, Lz4BlockSize.Max64KB, false, 1)), data);
+        byte[] memory = new byte[frame.Length + (2 * Kb64)];
+        memory.AsSpan().Fill(0xEE);
+        frame.CopyTo(memory, 0);
+
+        // The last block, of 100 bytes stored as they are, then the end mark.
+        int header = frame.Length - 4 - 100 - 4;
+        Assert.Equal(0x8000_0000 | 100, BitConverter.ToUInt32(memory, header));
+        var decoder = new Lz4FrameDecoder(new Lz4FrameDecompressionOptions { MaxDegreeOfParallelism = 4 });
+        byte[] back = new byte[data.Length + (2 * Kb64)];
+        bool stop = false;
+        var writer = new Thread(() =>
+        {
+            // One byte of the size: 100 bytes, or 32,868.
+            while (!Volatile.Read(ref stop))
+            {
+                Volatile.Write(ref memory[header + 1], 0x80);
+                Thread.SpinWait(20);
+                Volatile.Write(ref memory[header + 1], 0);
+                Thread.SpinWait(20);
+            }
+        });
+        writer.Start();
+        try
+        {
+            for (int call = 0; call < 2_000; call++)
+            {
+                decoder.Reset();
+                decoder.Decompress(memory.AsSpan(0, frame.Length), back, out int consumed, out int written);
+                Assert.True(consumed <= frame.Length, $"call {call}: {consumed} bytes taken of {frame.Length}");
+                Assert.True(back.AsSpan(data.Length).IndexOfAnyExcept((byte)0) < 0, $"call {call}: bytes past the source in the content ({written} bytes)");
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            writer.Join();
         }
     }
 

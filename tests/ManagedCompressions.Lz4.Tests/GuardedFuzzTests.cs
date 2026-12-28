@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Xunit;
 
 namespace ManagedCompressions.Lz4.Tests;
@@ -44,6 +45,59 @@ public sealed class GuardedFuzzTests
                     {
                         Assert.True(written <= capacity);
                     }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Blocks cut at every byte of their last sequence, whatever its token, against an inaccessible page:
+    /// the fast loop, which reads a sequence without looking for the source's end, leaves to the careful one
+    /// those too close to it. The farthest it reads is the length of a match after 14 literals, 18 bytes from
+    /// the token: a cut right before it is the closest to read past the end.
+    /// </summary>
+    [Fact]
+    public void ABlockCutInItsLastSequenceIsNotReadPastItsEnd()
+    {
+        using var source = new GuardedBuffer(4096);
+        using var destination = new GuardedBuffer(4096);
+        for (int token = 0; token < 256; token++)
+        {
+            for (int before = 0; before < 3; before++)
+            {
+                // Sequences of a literal and a match of four bytes, so that the source is longer than what
+                // the fast loop needs; then the token, its literals, its offset and its match's length.
+                var block = new List<byte>();
+                for (int i = 0; i < before; i++)
+                {
+                    block.AddRange([0x10, 0x41, 1, 0]);
+                }
+
+                int start = block.Count;
+                block.Add((byte)token);
+                int literals = token >> 4;
+                if (literals == 15)
+                {
+                    block.Add(3);
+                    literals += 3;
+                }
+
+                block.AddRange(new byte[literals]);
+                block.AddRange([1, 0]);
+                if ((token & 15) == 15)
+                {
+                    block.AddRange([255, 7]);
+                }
+
+                for (int length = start; length <= block.Count; length++)
+                {
+                    Span<byte> src = source.AtEnd(length);
+                    block.ToArray().AsSpan(0, length).CopyTo(src);
+                    bool read = Lz4Block.TryDecompress(src, destination.AtEnd(1000), out int written);
+
+                    // A block ends after a sequence's literals.
+                    bool whole = length == block.Count - 2 - ((token & 15) == 15 ? 2 : 0);
+                    Assert.True(read == whole && (!whole || written == (before * 5) + literals), $"token {token:X2} after {before} sequences, {length} bytes: {read}, {written}");
                 }
             }
         }

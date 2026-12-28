@@ -175,6 +175,10 @@ A `ZstdEncoder` or a `ZstdDecoder` whose call throws, for want of memory for exa
 after it until `Reset` as well: what the call took and wrote is lost, and a frame that went on without it
 would read as complete.
 
+An `Lz4FrameEncoder` or an `Lz4FrameDecoder` whose call throws, for want of memory, throws
+`InvalidOperationException` from every call after it until `Reset`: the call that threw could not say
+what it had taken and written.
+
 ## Platforms
 
 The libraries run in 64-bit processes on little-endian processors, and throw
