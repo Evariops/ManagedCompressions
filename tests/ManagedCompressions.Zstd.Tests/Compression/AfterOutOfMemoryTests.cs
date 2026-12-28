@@ -1,6 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading.Tasks;
 using ManagedCompressions.Tests;
 using ManagedCompressions.Zstd.Tests.Support;
@@ -28,7 +29,7 @@ public sealed class AfterOutOfMemoryTests
     [InlineData(3, true)]
     [InlineData(16, true)]
     public Task A_compressor_whose_buffers_could_not_grow_compresses_the_next_content(int level, bool jobs) =>
-        LimitedHeap.Run(96, () =>
+        Run(() =>
         {
             byte[] small = DataKinds.Generate("json", 1000, 1);
             byte[] large = DataKinds.Generate("mixed", jobs ? 1_300_000 : 128 << 10, 2);
@@ -77,7 +78,7 @@ public sealed class AfterOutOfMemoryTests
     [InlineData(3)]
     [InlineData(16)]
     public Task An_encoder_that_ran_out_of_memory_refuses_to_go_on_until_Reset(int level) =>
-        LimitedHeap.Run(96, () =>
+        Run(() =>
         {
             byte[] small = DataKinds.Generate("json", 1000, 1);
             byte[] large = DataKinds.Generate("mixed", 400_000, 2);
@@ -130,7 +131,7 @@ public sealed class AfterOutOfMemoryTests
     [InlineData(700)]
     [InlineData(1 << 20)]
     public Task A_decoder_that_ran_out_of_memory_refuses_to_go_on_until_Reset(int pieces) =>
-        LimitedHeap.Run(96, () =>
+        Run(() =>
         {
             byte[] content = DataKinds.Generate("mixed", 400_000, 3);
             byte[] output = new byte[ZstdCompressor.GetMaxCompressedLength(content.Length)];
@@ -169,6 +170,22 @@ public sealed class AfterOutOfMemoryTests
 
             Assert.True(failures > 5, $"{failures} failures");
         });
+
+    /// <summary>
+    /// The test in a limited heap, with a limit for each of the runtime's three: small objects, large ones, and
+    /// pinned ones, which the codecs' buffers are. Under a single limit, what fills the last two leaves nothing
+    /// to the first, and the runtime ends the process when a collection needs a region there and gets none.
+    /// These limits take the place of the single one, and the process of the test inherits them.
+    /// </summary>
+    private static Task Run(Action body)
+    {
+        foreach ((string heap, int mebibytes) in ((string, int)[])[("SOH", 32), ("LOH", 32), ("POH", 64)])
+        {
+            Environment.SetEnvironmentVariable("DOTNET_GCHeapHardLimit" + heap, (mebibytes << 20).ToString("X", CultureInfo.InvariantCulture));
+        }
+
+        return LimitedHeap.Run(128, body);
+    }
 
     /// <summary>
     /// The frame of <paramref name="content"/>, in pieces, most of its blocks too large for the room each call
