@@ -40,6 +40,9 @@ refusal is `InvalidData`.
 - `Lz4Block.TryDecompress` returns false, and `Lz4Block.Decompress` throws `InvalidDataException`, for a
   literal or match past either end, an offset of zero or before the start, and a block that does not end
   with literals.
+- `Lz4Block.TryDecompressPartial` stays within both buffers as they do, but judges only what it reads: it
+  stops once the destination is full, and a source cut short may give the content before the cut and
+  return true. Compare `bytesWritten` with the length expected.
 - `Lz4FrameDecoder.Decompress` refuses every frame lz4's `LZ4F_decompress` refuses, with the same error
   in `LastError`. It also refuses any block `Lz4Block` refuses, a match that reaches before the content
   and its dictionary, and a block that decodes to more than the frame's block size. A frame whose blocks

@@ -47,6 +47,19 @@ byte[] content = new byte[data.Length];
 Lz4Block.Decompress(block.AsSpan(0, blockLength), content);
 ```
 
+`Lz4Block.TryDecompressPartial` stops once its destination is full, as `LZ4_decompress_safe_partial` does.
+It reads the start of a block without decoding the rest, and a block followed by padding when only the
+length of its content is known:
+
+```csharp
+// sector: a block, then up to 31 bytes of padding; content: exactly the length of the block's content.
+bool read = Lz4Block.TryDecompressPartial(sector, content, out int written) && written == content.Length;
+```
+
+Check `written`: a block that holds less, or whose end is missing, may give what it has and return true. And
+with bytes after the block, never pass a destination larger than the content: they would be read as more of
+it, and may decode to wrong bytes without an error, as with lz4.
+
 ### Frames, in one call
 
 ```csharp
