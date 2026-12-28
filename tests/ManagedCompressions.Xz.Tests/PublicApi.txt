@@ -1,0 +1,209 @@
+sealed class LzmaDecoder
+    .ctor()
+    .ctor(XzDecompressionOptions options)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+    XzError LastError { get; }
+sealed class LzmaDecompressor
+    .ctor()
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    XzError LastError { get; }
+    static Boolean TryGetUncompressedLength(ReadOnlySpan<Byte> source, out Int64 length)
+sealed class LzmaEncoder
+    .ctor(Int32 preset = 6)
+    .ctor(LzmaOptions options)
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten, Boolean isFinalBlock)
+    Void Reset()
+enum LzmaMatchFinder : Int32
+    Bt2 = 18
+    Bt3 = 19
+    Bt4 = 20
+    Hc3 = 3
+    Hc4 = 4
+enum LzmaMode : Int32
+    Fast = 1
+    Normal = 2
+sealed class LzmaOptions
+    .ctor()
+    Int32 Depth { get; set; }
+    Int32 DictionarySize { get; set; }
+    Int32 LiteralContextBits { get; set; }
+    Int32 LiteralPositionBits { get; set; }
+    Int32 NiceLength { get; set; }
+    Int32 PositionBits { get; set; }
+    LzmaMatchFinder MatchFinder { get; set; }
+    LzmaMode Mode { get; set; }
+    const Int32 MaxBinaryTreeDictionarySize = 1073741794
+    const Int32 MaxDictionarySize = 1073741824
+    const Int32 MinDictionarySize = 4096
+    static LzmaOptions FromPreset(Int32 preset, Boolean extreme = false)
+sealed class LzmaRawDecoder
+    .ctor(LzmaRawFormat format, ReadOnlySpan<Byte> properties, Int64 uncompressedSize = -1, XzDecompressionOptions options = null)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+    XzError LastError { get; }
+sealed class LzmaRawEncoder
+    .ctor(LzmaRawFormat format, LzmaOptions options, Boolean endMarker = true)
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten, Boolean isFinalBlock)
+    OperationStatus Flush(Span<Byte> destination, out Int32 bytesWritten)
+    ReadOnlySpan<Byte> Properties { get; }
+    Void Reset()
+enum LzmaRawFormat : Int32
+    Lzma1 = 0
+    Lzma2 = 1
+sealed class LzmaStream : IAsyncDisposable, IDisposable, Stream
+    .ctor(Stream stream, CompressionLevel level, Boolean leaveOpen = false)
+    .ctor(Stream stream, CompressionMode mode)
+    .ctor(Stream stream, CompressionMode mode, Boolean leaveOpen)
+    .ctor(Stream stream, LzmaDecoder decoder, Boolean leaveOpen = false)
+    .ctor(Stream stream, LzmaEncoder encoder, Boolean leaveOpen = false)
+    .ctor(Stream stream, LzmaOptions options, Boolean leaveOpen = false)
+    .ctor(Stream stream, XzDecompressionOptions options, Boolean leaveOpen = false)
+    Stream BaseStream { get; }
+    override Boolean CanRead { get; }
+    override Boolean CanSeek { get; }
+    override Boolean CanWrite { get; }
+    override Int32 Read(Byte[] buffer, Int32 offset, Int32 count)
+    override Int32 Read(Span<Byte> buffer)
+    override Int32 ReadByte()
+    override Int64 Length { get; }
+    override Int64 Position { get; set; }
+    override Int64 Seek(Int64 offset, SeekOrigin origin)
+    override Task CopyToAsync(Stream destination, Int32 bufferSize, CancellationToken cancellationToken)
+    override Task FlushAsync(CancellationToken cancellationToken)
+    override Task WriteAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override Task<Int32> ReadAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override ValueTask DisposeAsync()
+    override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = null)
+    override ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = null)
+    override Void CopyTo(Stream destination, Int32 bufferSize)
+    override Void Flush()
+    override Void SetLength(Int64 value)
+    override Void Write(Byte[] buffer, Int32 offset, Int32 count)
+    override Void Write(ReadOnlySpan<Byte> buffer)
+    override Void WriteByte(Byte value)
+    protected override Void Dispose(Boolean disposing)
+enum XzCheck : Int32
+    Crc32 = 1
+    Crc64 = 4
+    None = 0
+    Sha256 = 10
+sealed class XzCompressionOptions
+    .ctor()
+    Boolean Extreme { get; set; }
+    IList<XzFilter> Filters { get; }
+    Int32 MaxDegreeOfParallelism { get; set; }
+    Int32 Preset { get; set; }
+    Int64? BlockSize { get; set; }
+    LzmaOptions Lzma2 { get; set; }
+    XzCheck Check { get; set; }
+    const Int64 MaxBlockSize = 1073741824
+sealed class XzCompressor
+    .ctor(Int32 preset = 6)
+    .ctor(XzCompressionOptions options)
+    Int64 BlockSize { get; }
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    ValueTask<Int32> CompressAsync(ReadOnlyMemory<Byte> source, Memory<Byte> destination, Int32 maxDegreeOfParallelism = -1, CancellationToken cancellationToken = null)
+    static Int64 GetMaxCompressedLength(Int64 length)
+    static Int64 GetMaxCompressedLength(Int64 length, Int64 blockSize)
+sealed class XzDecoder
+    .ctor()
+    .ctor(XzDecompressionOptions options)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    Void Reset()
+    XzError LastError { get; }
+sealed class XzDecompressionOptions
+    .ctor()
+    Boolean IgnoreChecks { get; set; }
+    Boolean RejectUnsupportedChecks { get; set; }
+    Int32 MaxDegreeOfParallelism { get; set; }
+    Int64 MaxDictionarySize { get; set; }
+    Int64 MaxParallelMemory { get; set; }
+    const Int64 DefaultMaxDictionarySize = 134217728
+    const Int64 DefaultMaxParallelMemory = 536870912
+    const Int64 MaxDictionarySizeLimit = 1073741824
+sealed class XzDecompressor
+    .ctor()
+    .ctor(XzDecompressionOptions options)
+    OperationStatus Decompress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten)
+    ValueTask<Int32> DecompressAsync(ReadOnlyMemory<Byte> source, Memory<Byte> destination, Int32 maxDegreeOfParallelism = -1, CancellationToken cancellationToken = null)
+    XzError LastError { get; }
+    static Boolean TryGetUncompressedLength(ReadOnlySpan<Byte> source, out Int64 length)
+sealed class XzEncoder
+    .ctor(Int32 preset = 6)
+    .ctor(XzCompressionOptions options)
+    OperationStatus Compress(ReadOnlySpan<Byte> source, Span<Byte> destination, out Int32 bytesConsumed, out Int32 bytesWritten, Boolean isFinalBlock)
+    OperationStatus Flush(Span<Byte> destination, out Int32 bytesWritten)
+    OperationStatus FlushBlock(Span<Byte> destination, out Int32 bytesWritten)
+    Void Reset()
+enum XzError : Int32
+    BackwardSizeMismatch = 22
+    BlockHeaderChecksum = 8
+    BlockHeaderInvalid = 9
+    BlockPadding = 16
+    BlockSizeMismatch = 15
+    CheckMismatch = 17
+    CorruptData = 14
+    DestinationTooSmall = 2
+    DictionaryTooLarge = 25
+    IndexChecksum = 19
+    IndexInvalid = 18
+    InvalidFilterChain = 13
+    InvalidFilterProperties = 12
+    None = 0
+    NotLzma = 26
+    NotXz = 3
+    StreamFlagsMismatch = 23
+    StreamFooterChecksum = 21
+    StreamFooterMagic = 20
+    StreamHeaderChecksum = 5
+    StreamHeaderMagic = 4
+    StreamPadding = 24
+    TrailingData = 27
+    Truncated = 1
+    UnsupportedBlockHeader = 10
+    UnsupportedCheck = 7
+    UnsupportedFilter = 11
+    UnsupportedStreamFlags = 6
+sealed class XzFilter
+    static XzFilter Arm(UInt32 startOffset = 0)
+    static XzFilter Arm64(UInt32 startOffset = 0)
+    static XzFilter ArmThumb(UInt32 startOffset = 0)
+    static XzFilter Delta(Int32 distance)
+    static XzFilter IA64(UInt32 startOffset = 0)
+    static XzFilter PowerPC(UInt32 startOffset = 0)
+    static XzFilter RiscV(UInt32 startOffset = 0)
+    static XzFilter Sparc(UInt32 startOffset = 0)
+    static XzFilter X86(UInt32 startOffset = 0)
+sealed class XzStream : IAsyncDisposable, IDisposable, Stream
+    .ctor(Stream stream, CompressionLevel level, Boolean leaveOpen = false)
+    .ctor(Stream stream, CompressionMode mode)
+    .ctor(Stream stream, CompressionMode mode, Boolean leaveOpen)
+    .ctor(Stream stream, XzCompressionOptions options, Boolean leaveOpen = false)
+    .ctor(Stream stream, XzDecoder decoder, Boolean leaveOpen = false)
+    .ctor(Stream stream, XzDecompressionOptions options, Boolean leaveOpen = false)
+    .ctor(Stream stream, XzEncoder encoder, Boolean leaveOpen = false)
+    Stream BaseStream { get; }
+    override Boolean CanRead { get; }
+    override Boolean CanSeek { get; }
+    override Boolean CanWrite { get; }
+    override Int32 Read(Byte[] buffer, Int32 offset, Int32 count)
+    override Int32 Read(Span<Byte> buffer)
+    override Int32 ReadByte()
+    override Int64 Length { get; }
+    override Int64 Position { get; set; }
+    override Int64 Seek(Int64 offset, SeekOrigin origin)
+    override Task CopyToAsync(Stream destination, Int32 bufferSize, CancellationToken cancellationToken)
+    override Task FlushAsync(CancellationToken cancellationToken)
+    override Task WriteAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override Task<Int32> ReadAsync(Byte[] buffer, Int32 offset, Int32 count, CancellationToken cancellationToken)
+    override ValueTask DisposeAsync()
+    override ValueTask WriteAsync(ReadOnlyMemory<Byte> buffer, CancellationToken cancellationToken = null)
+    override ValueTask<Int32> ReadAsync(Memory<Byte> buffer, CancellationToken cancellationToken = null)
+    override Void CopyTo(Stream destination, Int32 bufferSize)
+    override Void Flush()
+    override Void SetLength(Int64 value)
+    override Void Write(Byte[] buffer, Int32 offset, Int32 count)
+    override Void Write(ReadOnlySpan<Byte> buffer)
+    override Void WriteByte(Byte value)
+    protected override Void Dispose(Boolean disposing)
