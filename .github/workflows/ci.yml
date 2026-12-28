@@ -26,6 +26,35 @@ env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: 'true'
 
 jobs:
+  # A change to the documentation alone, Markdown files added or modified, runs the hooks and no test: no
+  # test reads it. The jobs are skipped, not the workflow: a job skipped passes the checks main requires,
+  # which would wait forever for a workflow that does not run. They run when this job fails, and always on
+  # a release or by hand.
+  changes:
+    name: What changed
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      docs-only: ${{ steps.compare.outputs.docs-only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      # A pull request runs on its merge into its base, the merge's first parent.
+      - name: Compare with what was there before
+        id: compare
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          docs_only=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request || "$GITHUB_EVENT_NAME" == push ]]; then
+            docs_only="$(tools/docs-only.sh "$BASE" HEAD)"
+          fi
+          echo "documentation alone: $docs_only"
+          echo "docs-only=$docs_only" >> "$GITHUB_OUTPUT"
+
   hooks:
     name: Hooks (betterleaks + zizmor)
     runs-on: ubuntu-26.04
@@ -56,6 +85,8 @@ jobs:
   # built and tested, and nothing built elsewhere.
   test:
     name: Build & Test
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
@@ -160,6 +191,8 @@ jobs:
   # something only on a runner that has AVX-512, which InstructionSetTests writes to the log.
   instruction-sets:
     name: Test (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -222,6 +255,8 @@ jobs:
   # an hour where the Release tests take 20 minutes.
   checks:
     name: Test (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ubuntu-26.04
     timeout-minutes: 90
     strategy:
@@ -272,6 +307,8 @@ jobs:
   # are compared on Linux. The references are built here, their cache holding Linux's libraries.
   platforms:
     name: Test (${{ matrix.name }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -310,6 +347,8 @@ jobs:
   # on every machine.
   native-aot:
     name: Native AOT (${{ matrix.rid }}, ${{ matrix.framework }})
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs-only != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:

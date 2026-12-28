@@ -43,7 +43,7 @@ moves the patch. The `skip-changelog` label leaves a pull request out of the not
 CI builds everything, runs the tests on x64 and arm64, on Linux, Windows and macOS, and in the
 configurations [docs/testing.md](docs/testing.md#what-runs-on-every-pull-request) lists, fuzzes each
 target, and packs the libraries. It does not run the benchmarks, whose figures mean nothing on a
-shared runner.
+shared runner. A pull request that only adds or modifies Markdown files runs the hooks, and none of the rest.
 
 ## Releases
 
@@ -51,7 +51,7 @@ Each merged pull request updates a draft GitHub release. Publishing that draft c
 every check again on it, then pushes the packages to nuget.org through Trusted Publishing.
 
 The packages are not pushed unless two runs, too long for the release's own, are green and ran the code
-released (`tools/release-gate.sh`):
+released, Markdown files aside (`tools/release-gate.sh`):
 
 | Run | On | Lets one release through |
 |:--|:--|:--|
