@@ -180,6 +180,9 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
         Skip,
         LegacyBlockHeader,
         Failed,
+
+        /// <summary>A call threw, an allocation having failed: what it took and what it gave out were not counted.</summary>
+        Threw,
     }
 
     /// <summary>
@@ -199,7 +202,7 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
     {
         Stage.FrameStart => _headerLength != 0,
         Stage.LegacyBlockHeader => _smallLength != 0,
-        Stage.Failed => false,
+        Stage.Failed or Stage.Threw => false,
         _ => true,
     };
 
@@ -234,17 +237,38 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
     /// when the stream is not valid LZ4 (see <see cref="LastError"/>): from then on, until
     /// <see cref="Reset"/>, the decoder refuses every call.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, for want of memory, before it could say how far it went: <see cref="Reset"/>
+    /// starts another stream.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
         int consumed = 0;
         int written = 0;
         OperationStatus status;
         ulong startDelivered = _delivered;
+        bool returns = false;
         fixed (byte* dst = destination)
         {
             try
             {
                 status = Run(source, dst, destination.Length, ref consumed, ref written);
+                if (status != OperationStatus.InvalidData && status != OperationStatus.Done && _linked && InFrame)
+                {
+                    // The destination may not hold its content until the next call: the history the next
+                    // blocks reach back into moves to the window.
+                    _delivered = startDelivered + (ulong)written;
+                    if (_pendingStart == _pendingEnd)
+                    {
+                        SyncHistory(dst, written, startDelivered);
+                    }
+                }
+                else if (status != OperationStatus.Done)
+                {
+                    _delivered = startDelivered + (ulong)written;
+                }
+
+                returns = true;
             }
             finally
             {
@@ -254,21 +278,14 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
                     // helper is done with it before, rather than left waiting with a pointer into it.
                     helper.Complete();
                 }
-            }
 
-            if (status != OperationStatus.InvalidData && status != OperationStatus.Done && _linked && InFrame)
-            {
-                // The destination may not hold its content until the next call: the history the next
-                // blocks reach back into moves to the window.
-                _delivered = startDelivered + (ulong)written;
-                if (_pendingStart == _pendingEnd)
+                if (!returns)
                 {
-                    SyncHistory(dst, written, startDelivered);
+                    // The caller does not know what was taken and given out before: the same call again
+                    // would give the same bytes twice, and count as history content the destination does
+                    // not hold.
+                    _stage = Stage.Threw;
                 }
-            }
-            else if (status != OperationStatus.Done)
-            {
-                _delivered = startDelivered + (ulong)written;
             }
         }
 
@@ -280,8 +297,8 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
     }
 
     /// <summary>
-    /// Forgets the frame in progress and any refusal: the next call starts a new stream. The buffers
-    /// and the dictionary are kept.
+    /// Forgets the frame in progress and any refusal, that of a call that threw included: the next call
+    /// starts a new stream. The buffers and the dictionary are kept.
     /// </summary>
     public void Reset()
     {
@@ -331,6 +348,9 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
             {
                 case Stage.Failed:
                     return OperationStatus.InvalidData;
+
+                case Stage.Threw:
+                    throw new InvalidOperationException("An earlier call threw while decompressing: how far it went is lost, and the decoder goes no further until a reset.");
 
                 case Stage.FrameStart:
                 {

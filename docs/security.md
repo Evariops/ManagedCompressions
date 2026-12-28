@@ -159,6 +159,10 @@ An `XzEncoder` whose call throws refuses every call after it until `Reset`. An `
 the file it was writing without its end, so the decoders refuse a file a failure cut short rather than
 read it as complete.
 
+An `Lz4FrameEncoder` or an `Lz4FrameDecoder` whose call throws, for want of memory, throws
+`InvalidOperationException` from every call after it until `Reset`: the call that threw could not say
+what it had taken and written.
+
 ## Platforms
 
 The libraries run in 64-bit processes on little-endian processors, and throw

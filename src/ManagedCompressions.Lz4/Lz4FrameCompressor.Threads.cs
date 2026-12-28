@@ -70,8 +70,9 @@ public sealed unsafe partial class Lz4FrameCompressor
         {
             if (_writers.Length <= helpers)
             {
-                Array.Resize(ref _writers, helpers + 1);
+                // The one the test looks at last: an allocation that fails leaves both to be made again.
                 Array.Resize(ref _begun, helpers + 1);
+                Array.Resize(ref _writers, helpers + 1);
             }
 
             Array.Clear(_begun);

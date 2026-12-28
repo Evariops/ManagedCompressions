@@ -39,7 +39,12 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     private readonly Lz4FrameWriter _writer = new();
 
     private bool _begun;
-    private bool _failed;
+
+    /// <summary>
+    /// Why every call is refused until <see cref="Reset"/>, if they are. <see cref="Refusal.Threw"/> for the
+    /// time of each call: one that throws leaves it.
+    /// </summary>
+    private Refusal _refusal;
 
     /// <summary>A frame ended with output still waiting: the next final call with no source hands it out, and begins nothing.</summary>
     private bool _endWaits;
@@ -49,6 +54,17 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     private byte[] _out = [];
     private int _outStart;
     private int _outEnd;
+
+    private enum Refusal
+    {
+        None,
+
+        /// <summary>The content was not of the size pledged.</summary>
+        ContentSize,
+
+        /// <summary>A call threw, an allocation having failed: some of the frame is lost, or was written and not counted.</summary>
+        Threw,
+    }
 
     /// <summary>Creates an encoder at <paramref name="level"/>, lz4frame's other preferences at their defaults.</summary>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit: see the README.</exception>
@@ -131,13 +147,14 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     }
 
     /// <summary>
-    /// Forgets the frame in progress, its pledged size and any refusal: the next call begins a new frame,
-    /// the frame a new encoder writes. The compressor's state is kept, as lz4frame keeps it.
+    /// Forgets the frame in progress, its pledged size and any refusal, that of a call that threw included:
+    /// the next call begins a new frame, the frame a new encoder writes. The compressor's state is kept, as
+    /// lz4frame keeps it.
     /// </summary>
     public void Reset()
     {
         _begun = false;
-        _failed = false;
+        _refusal = Refusal.None;
         _pledged = Unknown;
         _outStart = 0;
         _outEnd = 0;
@@ -167,15 +184,32 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     /// differs from the size pledged (<see cref="SetSourceLength"/>): every call is then refused until
     /// <see cref="Reset"/>.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, for want of memory, and the frame it was writing is lost: <see cref="Reset"/>
+    /// begins another.
+    /// </exception>
     public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock)
     {
         bytesConsumed = 0;
         bytesWritten = 0;
-        if (_failed)
+        if (_refusal != Refusal.None)
         {
-            return OperationStatus.InvalidData;
+            return Refuse();
         }
 
+        _refusal = Refusal.Threw;
+        OperationStatus status = Run(source, destination, ref bytesConsumed, ref bytesWritten, isFinalBlock);
+        _refusal = status == OperationStatus.InvalidData ? Refusal.ContentSize : Refusal.None;
+        return status;
+    }
+
+    private OperationStatus Refuse() => _refusal == Refusal.ContentSize
+        ? OperationStatus.InvalidData
+        : throw new InvalidOperationException("An earlier call threw while compressing: its frame is lost, and the encoder goes no further until a reset.");
+
+    /// <summary><see cref="Compress"/>, for an encoder that refuses nothing; the counts are zero.</summary>
+    private OperationStatus Run(ReadOnlySpan<byte> source, Span<byte> destination, ref int bytesConsumed, ref int bytesWritten, bool isFinalBlock)
+    {
         // The output that waits goes out first, whatever the call: Done promises that none waits.
         if (!Drain(destination, ref bytesWritten))
         {
@@ -204,7 +238,7 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
         {
             if (need > Array.MaxLength)
             {
-                return CompressInPieces(source, destination, out bytesConsumed, ref bytesWritten, isFinalBlock);
+                return CompressInPieces(source, destination, ref bytesConsumed, ref bytesWritten, isFinalBlock);
             }
 
             EnsureOut((int)need);
@@ -238,7 +272,6 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
             {
                 if (_pledged != Unknown && _pledged != _writer.TotalIn)
                 {
-                    _failed = true;
                     _begun = false;
                     return OperationStatus.InvalidData;
                 }
@@ -275,7 +308,7 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     /// <see cref="Compress"/> for a source whose output could be larger than the array it would wait in:
     /// as many updates as leave none waiting, the last ending the frame if <paramref name="isFinalBlock"/>.
     /// </summary>
-    private OperationStatus CompressInPieces(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, ref int bytesWritten, bool isFinalBlock)
+    private OperationStatus CompressInPieces(ReadOnlySpan<byte> source, Span<byte> destination, ref int bytesConsumed, ref int bytesWritten, bool isFinalBlock)
     {
         if (isFinalBlock && !_begun && _pledged == Unknown && _options.WriteContentSize)
         {
@@ -283,13 +316,14 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
             _pledged = (ulong)source.Length;
         }
 
-        bytesConsumed = 0;
         OperationStatus status;
         do
         {
             int length = Math.Min(source.Length - bytesConsumed, LargeSourcePiece);
             bool last = length == source.Length - bytesConsumed;
-            status = Compress(source.Slice(bytesConsumed, length), destination[bytesWritten..], out int consumed, out int written, isFinalBlock && last);
+            int consumed = 0;
+            int written = 0;
+            status = Run(source.Slice(bytesConsumed, length), destination[bytesWritten..], ref consumed, ref written, isFinalBlock && last);
             bytesConsumed += consumed;
             bytesWritten += written;
         }
@@ -305,14 +339,24 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
     /// <see cref="OperationStatus.Done"/> when nothing waits; <see cref="OperationStatus.DestinationTooSmall"/>
     /// when the destination filled first: flush again. <see cref="OperationStatus.InvalidData"/> after a refusal.
     /// </returns>
+    /// <exception cref="InvalidOperationException">As <see cref="Compress"/>: an earlier call threw.</exception>
     public OperationStatus Flush(Span<byte> destination, out int bytesWritten)
     {
         bytesWritten = 0;
-        if (_failed)
+        if (_refusal != Refusal.None)
         {
-            return OperationStatus.InvalidData;
+            return Refuse();
         }
 
+        _refusal = Refusal.Threw;
+        OperationStatus status = RunFlush(destination, ref bytesWritten);
+        _refusal = Refusal.None;
+        return status;
+    }
+
+    /// <summary><see cref="Flush"/>, for an encoder that refuses nothing.</summary>
+    private OperationStatus RunFlush(Span<byte> destination, ref int bytesWritten)
+    {
         if (!Drain(destination, ref bytesWritten))
         {
             return OperationStatus.DestinationTooSmall;
@@ -337,9 +381,10 @@ public sealed unsafe class Lz4FrameEncoder : IPooledCodec
 
     private int Begin(byte* dst, ulong contentSize)
     {
-        _begun = true;
         Lz4FrameCompressionOptions o = _options;
-        return _writer.Begin(dst, o.Level, o.BlockSize, o.IndependentBlocks, o.BlockChecksum, o.ContentChecksum, o.AutoFlush, o.FavorDecompressionSpeed, contentSize, o.DictionaryId, _dictionary);
+        int length = _writer.Begin(dst, o.Level, o.BlockSize, o.IndependentBlocks, o.BlockChecksum, o.ContentChecksum, o.AutoFlush, o.FavorDecompressionSpeed, contentSize, o.DictionaryId, _dictionary);
+        _begun = true;
+        return length;
     }
 
     /// <summary>

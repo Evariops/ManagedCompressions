@@ -87,7 +87,16 @@ internal abstract class SharedWork : IThreadPoolWorkItem
         for (int i = Volatile.Read(ref _queued); i < Math.Min(helpers, groups - 1); i++)
         {
             Interlocked.Increment(ref _queued);
-            ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            try
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(this, preferLocal: false);
+            }
+            catch
+            {
+                // Not asked for: still counted, it would leave every call after with one thread fewer.
+                Interlocked.Decrement(ref _queued);
+                throw;
+            }
         }
     }
 
