@@ -172,10 +172,11 @@ public sealed class CompressAsyncTests
             Task<int> call = compressor.CompressAsync(data, destination.Memory, 2, cancellation.Token).AsTask();
             await destination.BothRunning.WaitAsync(TimeSpan.FromMinutes(1), TestContext.Current.CancellationToken);
             await cancellation.CancelAsync();
-            destination.LetFirstGo();
 
-            // The first to come is the first of the content nearly always. Otherwise the call waits for the
-            // one held, in its order, and shows nothing: another try.
+            // The call places the sections in their order: it shows something when the one let go is the first
+            // of the content. Which of the two came first depends on the pool, the last one queued as like as
+            // not: each in turn is let go, try after try.
+            destination.LetGo(trial % 2);
             Task placed = await Task.WhenAny(destination.Placed, Task.Delay(100 * (trial + 1), TestContext.Current.CancellationToken));
             bool conclusive = placed == destination.Placed;
             if (conclusive)
@@ -184,7 +185,7 @@ public sealed class CompressAsyncTests
                 Assert.False(call.IsCompleted, "the call ended before a section that writes into its destination");
             }
 
-            destination.LetSecondGo();
+            destination.LetGo(1 - (trial % 2));
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call);
             if (conclusive)
             {
@@ -216,9 +217,8 @@ public sealed class CompressAsyncTests
 
         public Task Placed => _placed.Task;
 
-        public void LetFirstGo() => _first.Set();
-
-        public void LetSecondGo() => _second.Set();
+        /// <summary>Lets go the section that came first, 0, or the other one, 1.</summary>
+        public void LetGo(int which) => (which == 0 ? _first : _second).Set();
 
         public override Span<byte> GetSpan()
         {
