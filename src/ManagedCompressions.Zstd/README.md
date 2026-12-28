@@ -82,8 +82,10 @@ OperationStatus status = decoder.Decompress(source, destination, out int consume
 | `InvalidData` | The stream is not valid Zstandard; `decoder.LastError` says why. The decoder refuses every call until `Reset()`. |
 
 Unlike `ZstdDecompressor`, every call keeps what it took: pass on the source after `consumed`, and a new
-destination. The decoder holds a frame's window, up to `ZstdDecompressionOptions.MaxWindowLog` (27 by
-default, 128 MiB, as libzstd), and refuses a frame whose window is larger. A call that holds a whole
+destination. The decoder holds a window that grows with the content, up to the one the frame declares, and
+refuses a frame whose window is larger than `ZstdDecompressionOptions.MaxWindowLog` (27 by default,
+128 MiB, as libzstd): a short message takes little memory, whatever window its frame declares. The window
+is kept for the next frames, until 128 in a row needed a third of it at most. A call that holds a whole
 frame that declares its content size, and room for it, decodes it in place, as `ZstdDecompressor` does,
 whatever its window, as libzstd does too. The decoder accepts and refuses what libzstd's
 `ZSTD_decompressStream` does.
