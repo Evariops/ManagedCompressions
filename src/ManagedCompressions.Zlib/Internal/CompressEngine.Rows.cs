@@ -172,14 +172,22 @@ internal sealed unsafe partial class CompressEngine
             return 0;
         }
 
-        /// <summary>Records the positions from <paramref name="p"/> to <paramref name="to"/>, eight bytes at least before the input's end.</summary>
+        /// <summary>
+        /// Records the positions from <paramref name="p"/> to <paramref name="to"/>, eight bytes at least before
+        /// the input's end, of a match at <paramref name="distance"/>.
+        /// </summary>
+        /// <remarks>
+        /// A match repeats the bytes a distance before: a position whose bytes come back in it as often as a
+        /// row has entries would be out of its row by the end, and is not put there. In a run of one byte, every
+        /// position goes to the same row, each push waiting for the one before.
+        /// </remarks>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        public void Insert(byte* p, byte* to)
+        public void Insert(byte* p, byte* to, nint distance)
         {
             int shift = Shift;
             byte* start = Start;
             uint* rows = Rows;
-            for (byte* q = p; q < to; q++)
+            for (byte* q = Latest(p, to, sizeof(uint), RowEntries * distance); q < to; q++)
             {
                 uint hash = (Unsafe.ReadUnaligned<uint>(q) * 2654435761u) >> shift;
                 PushInRow(rows + ((nuint)(hash >> RowTagBits) * RowEntries), (uint)(q - start) + (hash << RowTagShift), twice: false);
@@ -188,7 +196,7 @@ internal sealed unsafe partial class CompressEngine
             uint* longRows = LongRows;
             if (longRows != null)
             {
-                for (byte* q = p; q < to; q++)
+                for (byte* q = Latest(p, to, 7, 2 * RowEntries * distance); q < to; q++)
                 {
                     uint* row = LongRow(q, longRows, shift, out uint tag);
                     PushInRow(row, (uint)(q - start) + tag, twice: true);
@@ -198,11 +206,22 @@ internal sealed unsafe partial class CompressEngine
             int* three = Three;
             if (three != null)
             {
-                for (byte* q = p; q < to; q++)
+                for (byte* q = Latest(p, to, 3, distance); q < to; q++)
                 {
                     three[Hash3(q)] = (int)(q - start);
                 }
             }
+        }
+
+        /// <summary>
+        /// The first position from <paramref name="p"/> on whose <paramref name="bytes"/> do not come back
+        /// <paramref name="span"/> further on, before <paramref name="to"/>.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static byte* Latest(byte* p, byte* to, int bytes, nint span)
+        {
+            nint skipped = (nint)(to - p) - (bytes - 1) - span;
+            return skipped > 0 ? p + skipped : p;
         }
     }
 
@@ -434,20 +453,21 @@ internal sealed unsafe partial class CompressEngine
                 }
 
                 CopyLiterals(ref block, anchor, (int)(ip - anchor));
-                block.Match(length, (int)(ip - match));
+                nint distance = (nint)(ip - match);
+                block.Match(length, (int)distance);
                 ip += length;
                 anchor = ip;
                 if (ip >= limit)
                 {
                     if (next < limit)
                     {
-                        tables.Insert(next, limit);
+                        tables.Insert(next, limit, distance);
                     }
 
                     break;
                 }
 
-                tables.Insert(next, ip);
+                tables.Insert(next, ip, distance);
                 searchEnd = Earliest(limit, anchor + (BlockSymbols - block.Symbols));
             }
 
