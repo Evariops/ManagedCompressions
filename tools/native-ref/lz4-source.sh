@@ -24,7 +24,7 @@ else
   if [[ ! -d "$lz4_src" ]]; then
     tarball="$out/lz4-$lz4_version.tar.gz"
     if [[ ! -f "$tarball" ]]; then
-      curl -fsSL -o "$tarball" "https://github.com/lz4/lz4/archive/refs/tags/v$lz4_version.tar.gz"
+      curl -fsSL --retry 5 --retry-all-errors -o "$tarball" "https://github.com/lz4/lz4/archive/refs/tags/v$lz4_version.tar.gz"
     fi
     if [[ "$(sha256_of "$tarball")" != "$lz4_sha256" ]]; then
       echo "$tarball does not have the SHA-256 of lz4 $lz4_version" >&2

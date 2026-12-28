@@ -31,7 +31,7 @@ trap 'rm -rf "$work"' EXIT
 git clone -q --filter=blob:none --no-checkout "$url" "$work/repo"
 cd "$work/repo"
 
-keywords='leak|uninit|stale|bound|overflow|underflow|overrun|overread|out[- ]of[- ]bounds|oob|reject|validat|corrupt|malformed|fuzz|cve|security|sanitiz|use[- ]after|double[- ]free|window|offset|dictionar'
+keywords='leak|uninit|stale|bound|overflow|underflow|overrun|overread|out[- ]of[- ]bounds|oob|reject|validat|invalid|corrupt|malformed|fuzz|cve|security|sanitiz|use[- ]after|double[- ]free|window|offset|dictionar'
 echo "== $1 $from..$to: commits whose message speaks of a security concern"
 git log --oneline -i -E --grep="$keywords" "$from..$to" -- "${paths[@]}"
 echo

@@ -25,7 +25,7 @@ else
   if [[ ! -d "$xz_src" ]]; then
     tarball="$out/xz-$xz_version.tar.gz"
     if [[ ! -f "$tarball" ]]; then
-      curl -fsSL -o "$tarball" "https://github.com/tukaani-project/xz/archive/refs/tags/v$xz_version.tar.gz"
+      curl -fsSL --retry 5 --retry-all-errors -o "$tarball" "https://github.com/tukaani-project/xz/archive/refs/tags/v$xz_version.tar.gz"
     fi
     if [[ "$(sha256_of "$tarball")" != "$xz_sha256" ]]; then
       echo "$tarball does not have the SHA-256 of xz-utils $xz_version" >&2

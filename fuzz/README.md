@@ -96,7 +96,10 @@ each night. Pull requests fuzz the Release build, the one that ships, with input
 nightly runs fuzz the Debug build, with its bounds assertions, optimized as the Release one is, with
 inputs of up to 4 MiB, for the paths that take more input than 64 KiB. A manual run takes either build
 and any length. The corpus is kept from run to run in the Actions cache, so pull requests start from
-what the nightly runs found, but for the inputs over 32 KiB, which would take all their time.
+what the nightly runs found, but for the inputs over 32 KiB, which would take all their time. A nightly
+run first merges 10,000 inputs of the corpus, drawn at random: those that reach nothing the others miss
+leave it, since libFuzzer reads all it is given before it makes an input of its own. A run that made none
+fails.
 Before fuzzing, every input of the corpus and of `regressions/<target>/` runs once. A failing input is
 uploaded as the `findings-<target>` artifact.
 

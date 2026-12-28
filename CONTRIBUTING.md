@@ -50,10 +50,17 @@ shared runner.
 Each merged pull request updates a draft GitHub release. Publishing that draft creates the tag, runs
 every check again on it, then pushes the packages to nuget.org through Trusted Publishing.
 
-The packages are not pushed while the last nightly fuzzing run is red. Look at each failure first: one the
-libraries are not at fault for is no reason to wait. Setting the repository variable
-`RELEASE_DESPITE_FUZZING` to the release's tag, then running the failed jobs again, lets that release
-through, and no other.
+The packages are not pushed unless two runs, too long for the release's own, are green and ran the code
+released (`tools/release-gate.sh`):
+
+| Run | On | Lets one release through |
+|:--|:--|:--|
+| the last night of fuzzing | the same `src/` and `fuzz/`, less than 48 hours ago | `RELEASE_DESPITE_FUZZING` |
+| the last large tests | the same `src/`; start them by hand on `main` rather than wait for the week's | `RELEASE_DESPITE_LARGE_TESTS` |
+
+Look at each failure first: one the libraries are not at fault for is no reason to wait. Setting the
+repository variable to the release's tag, then running the failed jobs again, lets that release through,
+and no other.
 
 Packing compares the public API with that of the last release, `PackageValidationBaselineVersion` in
 [src/Directory.Build.props](src/Directory.Build.props), and fails on a breaking change that no

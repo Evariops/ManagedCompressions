@@ -45,10 +45,12 @@ drops the assertions along with their arguments, so its machine code is the same
 | The packages | a missing README, NOTICE, LICENSE or symbol package |
 
 Each night, the fuzzers also run for 50 minutes per target on the Debug build, with its bounds
-assertions, optimized like the Release build. A release is not published while the last night is red,
-unless its failures are explained ([CONTRIBUTING](../CONTRIBUTING.md#releases)).
+assertions, optimized like the Release build. A night that ran no input of its own is red too.
 
 Each week, the large tests below run on both runtimes.
+
+A release is not published unless the last night and the last large tests are green and ran the code
+released, or their failures are explained ([CONTRIBUTING](../CONTRIBUTING.md#releases)).
 
 Each day, `tools/upstream-check.sh` compares the versions the tests are built against with the releases
 of zstd, brotli, lz4 and xz, and an issue is opened for each newer one: a bug fixed in the library a codec

@@ -14,8 +14,10 @@ on:
 permissions:
   contents: read
 
+# A push to main has its own group: in one for the branch, a merge would cancel the run that waits for the
+# one before it, and that commit would never be tested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -55,7 +57,7 @@ jobs:
   test:
     name: Build & Test
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -337,10 +339,11 @@ jobs:
       - name: Run
         run: '"$RUNNER_TEMP/aot/ManagedCompressions.AotSmoke"'
 
-  # A release waits for the nightly fuzzing to be green: v0.5.0 went out between two red nights, whose
-  # findings turned out to be the fuzzers' own. Once each failure of the last night is explained, setting
-  # the repository variable RELEASE_DESPITE_FUZZING to the release's tag, and running the failed jobs
-  # again, lets that one release through.
+  # A release waits for the runs too long for this one (tools/release-gate.sh): the last night of fuzzing,
+  # and the last large tests, green and on the code released. v0.5.0 went out between two red nights, whose
+  # findings turned out to be the fuzzers' own. Once each failure of such a run is explained, setting the
+  # repository variable the job reads to the release's tag, and running the failed jobs again, lets that
+  # one release through.
   nightly-fuzzing:
     name: Nightly fuzzing
     if: github.event_name == 'release'
@@ -348,27 +351,41 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read # the runs of fuzz.yml
+      contents: read # what changed since
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
       - name: Check the last night's run
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           ACCEPTED: ${{ vars.RELEASE_DESPITE_FUZZING }}
-        run: |
-          read -r conclusion commit url < <(gh run list --workflow fuzz.yml --event schedule --branch main \
-            --status completed --limit 1 --json conclusion,headSha,url --jq '.[0] | "\(.conclusion) \(.headSha) \(.url)"')
-          echo "the last night's run: $conclusion, on $commit, $url"
-          if [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "::warning::the last night fuzzed $commit, not the commit released"
-          fi
-          if [ "$conclusion" != success ]; then
-            if [ "$ACCEPTED" = "$GITHUB_REF_NAME" ]; then
-              echo "::warning::released despite $url, as RELEASE_DESPITE_FUZZING says"
-            else
-              echo "::error::the last night's fuzzing is not green ($conclusion): $url"
-              exit 1
-            fi
-          fi
+        run: tools/release-gate.sh fuzz.yml schedule 48 src fuzz
+
+  # Every week, or by hand on main: the same run finds the same faults, so its age does not matter.
+  large-tests:
+    name: Large tests
+    if: github.event_name == 'release'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read # the runs of large-tests.yml
+      contents: read # what changed since
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Check the last run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ACCEPTED: ${{ vars.RELEASE_DESPITE_LARGE_TESTS }}
+        run: tools/release-gate.sh large-tests.yml any any src
 
   # A published release's packages go to nuget.org, under the Evariops account. Trusted Publishing
   # trades the job's GitHub OIDC token for an API key that lives an hour, so no key is stored here; the
@@ -376,7 +393,7 @@ jobs:
   # renaming either stops the push.
   publish:
     name: Publish to nuget.org
-    needs: [hooks, zizmor, test, instruction-sets, checks, platforms, native-aot, nightly-fuzzing]
+    needs: [hooks, zizmor, test, instruction-sets, checks, platforms, native-aot, nightly-fuzzing, large-tests]
     if: github.event_name == 'release'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
