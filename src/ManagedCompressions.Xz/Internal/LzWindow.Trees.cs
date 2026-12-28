@@ -39,6 +39,16 @@ internal sealed unsafe partial class LzWindow
     /// <summary>The fewest a batch tries, once repeated content has cut the ones before it short.</summary>
     private const int AheadMin = 8;
 
+    /// <summary>The steps down the trees a position must take, on average, for a batch to be worth what it costs.</summary>
+    private const uint AheadSteps = 3;
+
+    /// <summary>
+    /// The positions searched one at a time after a batch not worth it, twice as many after each one more in a
+    /// row, up to the most.
+    /// </summary>
+    private const int AheadRestMin = 64;
+    private const int AheadRestMax = 1024;
+
     /// <summary>The walks under way together: two lines of cache each to wait for, as many as a core asks for at a time.</summary>
     private const int AheadWalks = 24;
 
@@ -59,6 +69,10 @@ internal sealed unsafe partial class LzWindow
 
     /// <summary>The positions the next batch tries.</summary>
     private int _aheadSize;
+
+    /// <summary>The positions left to search one at a time before it, and how many there were after the last batch.</summary>
+    private int _aheadRest;
+    private int _aheadRested;
 
     /// <summary>A walk down a tree, between two of its steps.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -86,9 +100,12 @@ internal sealed unsafe partial class LzWindow
         public LzmaMatch* Matches;
     }
 
-    /// <summary>Whether there are positions searched ahead to take from, once more of them are searched if there are none.</summary>
+    /// <summary>
+    /// Whether there are positions searched ahead to take from, once more of them are searched if there are
+    /// none. Never during a rest, of which each call counts a position.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool IsAhead() => _aheadNext < _aheadEnd || (Math.Min(_filled, CyclicSize) >= AheadFrom && LookAhead());
+    private bool IsAhead() => _aheadNext < _aheadEnd || (Math.Min(_filled, CyclicSize) >= AheadFrom && (_aheadRest == 0 ? LookAhead() : --_aheadRest < 0));
 
     /// <summary>The matches of the position at hand, searched ahead: <see cref="Bt4Find"/>'s.</summary>
     private uint TakeAhead(Span<LzmaMatch> matches)
@@ -136,7 +153,7 @@ internal sealed unsafe partial class LzWindow
         }
 
         _aheadStride = stride;
-        uint count;
+        uint count, steps;
         fixed (byte* buffer = _buffer)
         fixed (uint* hash = _hash)
         fixed (uint* son = _son)
@@ -150,7 +167,7 @@ internal sealed unsafe partial class LzWindow
             byte* window = buffer + ReadPos - start;
             HashAhead(window + start, tried, hash, hashes);
             count = BeginWalks(window, start, tried, hash, hashes, son, matches, nodes, walks);
-            WalkTrees(window, start - CyclicPos, count, son, walks);
+            steps = WalkTrees(window, start - CyclicPos, count, son, walks);
             for (uint i = 0; i < count; i++)
             {
                 uint slot = CyclicPos + i;
@@ -164,7 +181,21 @@ internal sealed unsafe partial class LzWindow
 
         _aheadNext = 0;
         _aheadEnd = (int)count;
-        _aheadSize = Math.Clamp(2 * (count == tried ? _aheadSize : (int)count), AheadMin, AheadMax);
+
+        // Repeated content: a batch a hash cut short, or walks that end at their first nodes, on a match of the
+        // nice length. There is nothing to wait for then, and a batch costs more than its searches.
+        if (steps < AheadSteps * count || count < Math.Min(tried, AheadMin))
+        {
+            _aheadSize = AheadMin;
+            _aheadRested = Math.Clamp(2 * _aheadRested, AheadRestMin, AheadRestMax);
+            _aheadRest = _aheadRested;
+        }
+        else
+        {
+            _aheadSize = Math.Clamp(2 * (count == tried ? _aheadSize : (int)count), AheadMin, AheadMax);
+            _aheadRested = 0;
+        }
+
         return true;
     }
 
@@ -260,16 +291,18 @@ internal sealed unsafe partial class LzWindow
         return pos - start;
     }
 
-    /// <summary>Takes the walks to their ends, <see cref="AheadWalks"/> at a time, a step of each in turn: <c>bt_find_func</c>'s.</summary>
-    private void WalkTrees(byte* window, uint origin, uint count, uint* son, TreeWalk* walks)
+    /// <summary>Takes the walks to their ends, <see cref="AheadWalks"/> at a time, a step of each in turn: <c>bt_find_func</c>'s. Returns their steps.</summary>
+    private uint WalkTrees(byte* window, uint origin, uint count, uint* son, TreeWalk* walks)
     {
         uint cyclicSize = CyclicSize;
         uint lenLimit = NiceLen;
         nuint first = 0;
+        nuint steps = 0;
         while (first < count)
         {
             // The walks done, those under way, those to begin.
             nuint last = Math.Min(first + AheadWalks, count);
+            steps += last - first;
             for (nuint i = first; i < last; i++)
             {
                 TreeWalk* walk = walks + i;
@@ -337,6 +370,8 @@ internal sealed unsafe partial class LzWindow
                 first++;
             }
         }
+
+        return (uint)steps;
     }
 
     /// <summary>

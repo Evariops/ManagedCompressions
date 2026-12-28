@@ -155,4 +155,76 @@ public sealed class RowTests
         string fingerprint = Convert.ToHexString(hash.GetHashAndReset());
         Assert.True(fingerprint == "713AFB3724CCA051F63B590BA6A7862F67D070745E95EE8398615CBD0F313DD4", $"Fingerprint {fingerprint}.");
     }
+
+    /// <summary>
+    /// Long repetitions, of whose positions only those a row would still hold at their end are put in it
+    /// (<c>RowTables.Insert</c>): the streams, by their fingerprint, are the ones written with every position
+    /// put in, and are read back. As above, the fingerprint changes with the compressor.
+    /// </summary>
+    [Fact]
+    public void Long_repetitions_leave_the_rows_every_position_would()
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] compressed = new byte[1 << 20];
+        for (int seed = 0; seed < 4; seed++)
+        {
+            byte[] data = Repetitions(new Random(seed), 400_000);
+            for (int level = 4; level <= 9; level++)
+            {
+                Assert.True(new ZlibCompressor(level, ZlibFormat.Zlib).TryCompress(data, compressed, out int written));
+                hash.AppendData(compressed.AsSpan(0, written));
+
+                using var inflate = new ZLibStream(new MemoryStream(compressed, 0, written), CompressionMode.Decompress);
+                byte[] content = new byte[data.Length + 1];
+                Assert.Equal(data.Length, inflate.ReadAtLeast(content, content.Length, throwOnEndOfStream: false));
+                Assert.True(data.AsSpan().SequenceEqual(content.AsSpan(0, data.Length)), $"seed {seed}, level {level}: the content differs");
+            }
+        }
+
+        string fingerprint = Convert.ToHexString(hash.GetHashAndReset());
+        Assert.True(fingerprint == "6724E40AB761ADD70B1BF47A775161984C662857D08680712AD2A45E1ECBCC13", $"Fingerprint {fingerprint}.");
+    }
+
+    /// <summary>
+    /// Runs and patterns of 1 to 300 bytes drawn from a few, some with runs in them, some seen before, broken
+    /// off and taken up again: what comes after one looks for its matches in the rows the repetition went to.
+    /// </summary>
+    private static byte[] Repetitions(Random random, int length)
+    {
+        byte[] data = new byte[length];
+        for (int position = 0; position < length;)
+        {
+            // The pattern: new bytes, or some from not far before.
+            int period = Math.Min(length - position, random.Next(3) == 0 ? 1 : random.Next(1, random.Next(2) == 0 ? 12 : 300));
+            Span<byte> pattern = data.AsSpan(position, period);
+            if (position > 40_000 && random.Next(2) == 0)
+            {
+                data.AsSpan(position - random.Next(period, 32_000), period).CopyTo(pattern);
+            }
+            else if (random.Next(2) == 0)
+            {
+                for (int i = 0; i < period; i++)
+                {
+                    pattern[i] = (byte)random.Next(4);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < period; i++)
+                {
+                    pattern[i] = random.Next(60) == 0 ? (byte)random.Next(4) : (byte)0;
+                }
+            }
+
+            int count = Math.Min(length - position, random.Next(2) == 0 ? random.Next(300) : random.Next(6000));
+            for (int i = period; i < count; i++)
+            {
+                data[position + i] = data[position + i - period];
+            }
+
+            position += Math.Max(period, count);
+        }
+
+        return data;
+    }
 }

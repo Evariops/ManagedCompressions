@@ -117,7 +117,7 @@ internal sealed unsafe partial class CompressEngine
             {
                 SweepRows(baseShift);
                 RowTables tables = new() { Rows = FirstRow(_rows), LongRows = FirstRow(_longRows), Start = src - baseShift, Shift = 32 - _rowBits - RowTagBits };
-                tables.Insert(src, src + limit);
+                tables.Insert(src, src + limit, distance: limit);
             }
 
             if (three != null)

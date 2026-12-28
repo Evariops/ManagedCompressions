@@ -258,8 +258,7 @@ results in [`bench/results/x64/linux/levels.md`](https://github.com/Evariops/Man
 A `ZlibCompressor` kept from record to record against zlib-ng, the zlib .NET ships, each stream set up
 and ended in its call as .NET 11's `TryCompress` does. × is the managed speed over zlib-ng's; the sizes
 are the ratios, zlib-ng's first. **The speeds of this section predate 0.6.0**, which compresses this content
-faster at every level, and have yet to be measured again; the ratios are 0.6.0's. Long runs of one byte are
-the exception: 0.6.0 compresses them more slowly than 0.5.0 at levels 4 to 9.
+faster at every level, and have yet to be measured again; the ratios are 0.6.0's.
 
 | Content | Level 1 | Level 2 | Level 4 | Level 6 | Level 9 |
 |:--|--:|--:|--:|--:|--:|

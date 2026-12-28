@@ -197,6 +197,8 @@ internal sealed unsafe partial class LzWindow
         _aheadNext = 0;
         _aheadEnd = 0;
         _aheadSize = AheadMax;
+        _aheadRest = 0;
+        _aheadRested = 0;
     }
 
     /// <summary>The memory the buffers hold.</summary>
