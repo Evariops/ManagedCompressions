@@ -230,9 +230,6 @@ again.
 liblzma has in assembly. MSVC does not: against a liblzma it built, under Windows, the same decoder runs
 at 0.90 to 0.93× on silesia.tar.
 
-**Very repetitive content**, such as long runs of zeros, compresses some 3 to 4 times more slowly with 0.6.0
-than with 0.5.0 at presets 4 and 6.
-
 A compressor keeps its tables from one input to the next, where `lzma_stream_buffer_encode` makes and
 clears them at every call: on records of 800 bytes, compression runs 1.7× to 22× as fast. The decoder
 decodes the bits of a literal, a length or a distance without branches, one after the other rather than in

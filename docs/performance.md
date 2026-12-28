@@ -11,7 +11,6 @@ faster, and **bold** marks a lead of 10 % or more.
 
 **The figures of this page predate 0.6.0.** Its compressors and decoders are faster than the ones measured
 here in most cases, and have yet to be measured again.
-[Very repetitive content](#very-repetitive-content) is the exception.
 
 The compressors write the same bytes as the native libraries, so both sides do the same work and
 produce the same output. The tables compare speed only; the [compression ratios](#compression-ratios)
@@ -265,13 +264,6 @@ smaller, because it searches where zlib-ng's level 1 only writes fixed codes.
 
 More tables, with the streaming decoder and records of several sizes, are in
 [the zlib package's README](../src/ManagedCompressions.Zlib/README.md#speed).
-
-## Very repetitive content
-
-Long runs of zeros, or a pattern repeated for long, compress more slowly with 0.6.0 than with 0.5.0: some 3
-to 4 times for XZ at presets 4 and 6, whose search now prepares eight positions ahead, which pays on ordinary
-content, and can use only one of them here. zlib is slower too, at levels 4 to 9, on long runs of one byte.
-The output is correct. The workloads above hold little such content.
 
 ## Compression ratios
 
