@@ -24,10 +24,19 @@ public sealed class Lz4FrameDecompressionOptions
     /// zero. Off by default.
     /// </summary>
     /// <remarks>
+    /// <para>
+    /// Before another frame, <see cref="Lz4FrameDecoder.Decompress"/> returns
+    /// <see cref="System.Buffers.OperationStatus.Done"/> once it has seen the whole of that frame's magic number,
+    /// and leaves it in the source. The first bytes of a magic number cut between two calls are taken before
+    /// they can be told from a block's size: the decoder keeps them, and reads that frame from what follows,
+    /// unless it is <see cref="Lz4FrameDecoder.Reset"/> in between.
+    /// </para>
+    /// <para>
     /// A legacy frame is read wherever it is, after another frame too, as the program reads it frame by
     /// frame when built on one thread. Its multithreaded build, the usual one, hands what follows a frame
     /// to <c>LZ4F_decompress</c> by pieces of its input, and refuses a legacy frame there with
     /// <c>ERROR_frameType_unknown</c> (1.10.0, 1.11.1).
+    /// </para>
     /// </remarks>
     public bool LegacyFrames { get; set; }
 

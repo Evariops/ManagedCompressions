@@ -501,6 +501,8 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
 
                 case Stage.LegacyBlockHeader:
                 {
+                    int start = consumed;
+                    int gathered = _smallLength;
                     if (!TryReadWord(source, ref consumed, out uint size))
                     {
                         return OperationStatus.NeedMoreData;
@@ -514,11 +516,13 @@ public sealed unsafe partial class Lz4FrameDecoder : IPooledCodec
 
                     if (size > LegacyMaxCompressedSize)
                     {
-                        // No block is this large: the four bytes are the next frame's magic number,
-                        // which the next call reads from where they are put back as gathered.
+                        // No block is this large: the four bytes are the next frame's magic number. Those of
+                        // this call stay in the source, which whatever decodes the next frame starts from;
+                        // those that calls before took are the start of that frame's header here.
                         OperationStatus end = EndFrame();
+                        consumed = start;
                         BinaryPrimitives.WriteUInt32LittleEndian(_header, size);
-                        _headerLength = MagicSize;
+                        _headerLength = gathered;
                         return end;
                     }
 
