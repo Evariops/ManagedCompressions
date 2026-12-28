@@ -156,7 +156,10 @@ public sealed class AfterOutOfMemoryTests
         return output[..written];
     }
 
-    /// <summary><paramref name="file"/> in pieces, into <paramref name="decoded"/>: the size of its content.</summary>
+    /// <summary>
+    /// <paramref name="file"/> in pieces, into <paramref name="decoded"/>: the size of its content. Allocates
+    /// nothing of its own, not even to check a status: what throws is the decoder.
+    /// </summary>
     private static int Decode(Decoding decompress, byte[] file, byte[] decoded)
     {
         int position = 0;
@@ -167,7 +170,7 @@ public sealed class AfterOutOfMemoryTests
                 file.AsSpan(position, Math.Min(file.Length - position, 100_000)), decoded.AsSpan(size, Math.Min(decoded.Length - size, 100_000)), out int consumed, out int written);
             position += consumed;
             size += written;
-            Assert.NotEqual(OperationStatus.InvalidData, status);
+            Assert.True(status != OperationStatus.InvalidData);
             if (status == OperationStatus.Done && position == file.Length)
             {
                 return size;
@@ -272,14 +275,17 @@ public sealed class AfterOutOfMemoryTests
         }
     }
 
-    /// <summary><paramref name="content"/> in pieces, into <paramref name="output"/>: the file.</summary>
+    /// <summary>
+    /// <paramref name="content"/> in pieces, into <paramref name="output"/>: the file. Allocates nothing of its
+    /// own, as <see cref="Decode"/>.
+    /// </summary>
     private static ReadOnlySpan<byte> Encode(Encoding compress, byte[] content, byte[] output)
     {
         int size = 0;
         for (int position = 0; position < content.Length; position += 100_000)
         {
             ReadOnlySpan<byte> piece = content.AsSpan(position, Math.Min(content.Length - position, 100_000));
-            Assert.Equal(OperationStatus.Done, compress(piece, output.AsSpan(size), out _, out int written, isFinalBlock: position + piece.Length == content.Length));
+            Assert.True(compress(piece, output.AsSpan(size), out _, out int written, isFinalBlock: position + piece.Length == content.Length) == OperationStatus.Done);
             size += written;
         }
 
