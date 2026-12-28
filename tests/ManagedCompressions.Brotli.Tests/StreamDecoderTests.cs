@@ -387,4 +387,25 @@ public sealed class StreamDecoderTests
             Assert.True(decoder.RetainedBytes <= kibibytes << 10, $"{decoder.RetainedBytes} bytes held for {size} bytes in a window of 2^{window}");
         }
     }
+
+    /// <summary>A decoder ready for another stream says nothing of the last one, as the one-shot decoder's Reset does.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Reset_forgets_why_the_last_stream_was_refused(bool dispose)
+    {
+        var decoder = new BrotliStreamDecoder();
+        Assert.Equal(OperationStatus.InvalidData, decoder.Decompress([0x11, 0, 0], new byte[10], out _, out _));
+        Assert.Equal(BrotliError.WindowBits, decoder.LastError);
+        if (dispose)
+        {
+            decoder.Dispose();
+        }
+        else
+        {
+            decoder.Reset();
+        }
+
+        Assert.Equal(BrotliError.None, decoder.LastError);
+    }
 }

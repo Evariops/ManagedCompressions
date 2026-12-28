@@ -47,6 +47,13 @@ public sealed unsafe partial class BrotliDecompressor
     /// <summary>The entries of <see cref="StaticDictionary.SizeBitsByLength"/> and <see cref="StaticDictionary.OffsetsByLength"/>.</summary>
     private const int DictionaryLengths = 32;
 
+    /// <summary>
+    /// The most literals the stream decoder's careful loop decodes between two points it can resume from.
+    /// A command may hold 16 MiB of them, of no bit at all when their code has one symbol: an input that
+    /// ends inside the command, at each byte of it, then has this many decoded again and no more.
+    /// </summary>
+    private const int LiteralsPerCheckpoint = 1024;
+
     /// <summary>What <see cref="Commands{TMode, TRoot}"/> returns when the fast loop hands over to the careful one.</summary>
     private const int SwitchToCareful = -1;
 
@@ -289,6 +296,14 @@ public sealed unsafe partial class BrotliDecompressor
         {
             if (blockLength0 == 0)
             {
+                if (!careful && next > guard)
+                {
+                    // Before the switch, which the input may end inside: a stream resumed at a command's
+                    // literals comes here without the check of the command's start.
+                    _resume = AtLiterals;
+                    goto Suspend;
+                }
+
                 goto LiteralBlockSwitch;
             }
 
@@ -309,6 +324,10 @@ public sealed unsafe partial class BrotliDecompressor
 
                     n = (int)safe;
                 }
+            }
+            else if (_streaming && n > LiteralsPerCheckpoint)
+            {
+                n = LiteralsPerCheckpoint;
             }
 
             insert -= n;
@@ -396,6 +415,13 @@ public sealed unsafe partial class BrotliDecompressor
             if (insert == 0)
             {
                 break;
+            }
+
+            if (careful && _streaming)
+            {
+                // Literals decoded, and more to come: a point the stream resumes from, as after a command.
+                _resume = AtLiterals;
+                goto Suspend;
             }
         }
 

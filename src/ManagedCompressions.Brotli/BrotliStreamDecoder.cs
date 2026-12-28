@@ -18,9 +18,14 @@ namespace ManagedCompressions.Brotli;
 /// and a meta-block besides, so that it moves the window once per window of content at most. It reads
 /// each byte of input once, whatever pieces the stream comes in: of the input, it keeps the part of a
 /// meta-block's header it has yet to read whole (a prefix code, a few hundred bytes at most), and once the
-/// commands start, the last 64 bytes, or the command the input ends inside; an uncompressed meta-block's
-/// bytes are content as they arrive. It accepts and refuses the streams <see cref="BrotliDecompressor"/>
-/// does, with the same <see cref="LastError"/>.
+/// commands start, the last 64 bytes, or the part of a command the input ends inside, a thousand literals
+/// or so at most; an uncompressed meta-block's bytes are content as they arrive. It accepts and refuses the
+/// streams <see cref="BrotliDecompressor"/> does, with the same <see cref="LastError"/>.
+/// </para>
+/// <para>
+/// A call that throws, for want of memory, loses what it had taken of its source: the decoder refuses every
+/// call after it, with an <see cref="InvalidOperationException"/>, until <see cref="Reset"/>, rather than take
+/// the same bytes twice.
 /// </para>
 /// <para>
 /// A decoder keeps its buffers from one stream to the next, after <see cref="Reset"/>. It is not
@@ -46,6 +51,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
     private bool _finished;
     private bool _failed;
 
+    /// <summary>Whether a call threw: what it took is unknown to the caller, and the stream goes no further.</summary>
+    private bool _broken;
+
     /// <summary>Creates a decoder.</summary>
     /// <exception cref="PlatformNotSupportedException">The processor is big-endian, or the process 32-bit.</exception>
     public BrotliStreamDecoder() => Platform.Require();
@@ -61,6 +69,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 
     /// <summary>For the tests: the bytes of source copied into the input buffer since the decoder was made.</summary>
     internal long CopiedInput { get; private set; }
+
+    /// <summary>For the tests: the bytes of content decoded more than once since the decoder was made.</summary>
+    internal long DecodedAgain => _decoder.StreamDroppedContent;
 
     /// <summary>The bytes the decoder holds: its tables, and the buffers it rented.</summary>
     internal long RetainedBytes => (long)_input.Length + _history.Length + _decoder.RetainedBytes;
@@ -85,12 +96,15 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
 
     private void ReturnBuffers()
     {
-        Return(_input);
-        Return(_history);
+        byte[] input = _input;
+        byte[] history = _history;
         _input = [];
         _history = [];
+        Return(input);
+        Return(history);
     }
 
+    /// <summary>An array back to the pool, once no field names it: it may be another's from here on.</summary>
     private static void Return(byte[] array)
     {
         if (array.Length != 0)
@@ -99,14 +113,19 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
         }
     }
 
-    /// <summary>Starts a new stream, the buffers kept.</summary>
+    /// <summary>
+    /// Starts a new stream, the buffers kept, and forgets why the last one was refused. The one way on, but
+    /// for <see cref="Dispose"/>, for a decoder a call threw from.
+    /// </summary>
     public void Reset()
     {
+        _decoder.Reset();
         _started = false;
         _inputLength = 0;
         _delivered = 0;
         _finished = false;
         _failed = false;
+        _broken = false;
     }
 
     /// <summary>
@@ -124,7 +143,35 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
     /// full: call again with more room, and the rest of the source; <see cref="OperationStatus.InvalidData"/>
     /// when the stream is invalid, which <see cref="LastError"/> says why.
     /// </returns>
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, an <see cref="OutOfMemoryException"/> for one, which left the stream cut short:
+    /// <see cref="Reset"/> begins another.
+    /// </exception>
     public OperationStatus Decompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
+    {
+        if (_broken)
+        {
+            throw new InvalidOperationException("A call threw while decompressing: the stream is cut short, and goes no further until a reset.");
+        }
+
+        OperationStatus status;
+        try
+        {
+            status = DecompressCore(source, destination, out bytesConsumed, out bytesWritten);
+        }
+        catch
+        {
+            _broken = true;
+            throw;
+        }
+
+        // The decoder's tables, read through pointers, are pinned arrays only this one holds: it stays
+        // alive until the call is done, whatever the code after the loop uses of it.
+        GC.KeepAlive(this);
+        return status;
+    }
+
+    private OperationStatus DecompressCore(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten)
     {
         bytesConsumed = 0;
         bytesWritten = 0;
@@ -240,10 +287,6 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
         }
 
         Compact();
-
-        // The decoder's tables, read through pointers, are pinned arrays only this one holds: it stays
-        // alive until the call is done, whatever the code after the loop uses of it.
-        GC.KeepAlive(this);
         return status;
     }
 
@@ -256,8 +299,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
             long size = Math.Max(needed, Math.Max(_input.Length * 2L, 4096));
             byte[] input = ArrayPool<byte>.Shared.Rent(checked((int)Math.Min(size, Array.MaxLength)));
             _input.AsSpan(0, (int)_inputLength).CopyTo(input);
-            Return(_input);
+            byte[] old = _input;
             _input = input;
+            Return(old);
         }
 
         source.CopyTo(_input.AsSpan((int)_inputLength));
@@ -299,8 +343,9 @@ public sealed unsafe class BrotliStreamDecoder : IDisposable, IPooledCodec
             long size = Math.Max((long)keep + need, _history.Length * 2L);
             byte[] history = ArrayPool<byte>.Shared.Rent(checked((int)Math.Min(size, Array.MaxLength)));
             _history.AsSpan(drop, keep).CopyTo(history);
-            Return(_history);
+            byte[] old = _history;
             _history = history;
+            Return(old);
         }
 
         _decoder.StreamDropHistory(drop);

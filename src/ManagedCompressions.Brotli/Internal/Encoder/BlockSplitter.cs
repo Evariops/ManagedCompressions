@@ -480,13 +480,13 @@ internal sealed unsafe class BlockSplitter
             if (allHistogramsCapacity < allHistogramsSize + numNewClusters)
             {
                 allHistogramsCapacity = Math.Max(allHistogramsSize + numNewClusters, allHistogramsCapacity * 2);
-                allHistograms = (THistogram*)Grow(_allHistograms, allHistogramsSize * (nuint)sizeof(THistogram), allHistogramsCapacity * (nuint)sizeof(THistogram));
+                allHistograms = (THistogram*)_allHistograms.Ensure(allHistogramsCapacity * (nuint)sizeof(THistogram), keep: allHistogramsSize * (nuint)sizeof(THistogram));
             }
 
             if (clusterSizeCapacity < clusterSizeSize + numNewClusters)
             {
                 clusterSizeCapacity = Math.Max(clusterSizeSize + numNewClusters, clusterSizeCapacity * 2);
-                clusterSize = (uint*)Grow(_clusterSize, clusterSizeSize * sizeof(uint), clusterSizeCapacity * sizeof(uint));
+                clusterSize = _clusterSize.Ensure(clusterSizeCapacity, keep: clusterSizeSize);
             }
 
             for (nuint j = 0; j < numNewClusters; ++j)
@@ -580,18 +580,6 @@ internal sealed unsafe class BlockSplitter
             split.NumBlocks = blockIdx;
             split.NumTypes = (nuint)maxType + 1;
         }
-    }
-
-    /// <summary>A buffer grown to <paramref name="bytes"/>, which keeps its first <paramref name="keep"/> bytes.</summary>
-    private static byte* Grow<T>(PinnedBuffer<T> buffer, nuint keep, nuint bytes)
-        where T : unmanaged
-    {
-        byte[] copy = new byte[(int)keep];
-        T* old = buffer.Ensure(0);
-        new ReadOnlySpan<byte>(old, (int)keep).CopyTo(copy);
-        byte* grown = (byte*)buffer.Ensure((bytes + (nuint)sizeof(T) - 1) / (nuint)sizeof(T));
-        copy.CopyTo(new Span<byte>(grown, (int)keep));
-        return grown;
     }
 
     /// <summary>brotli's <c>SplitByteVector</c>: the split of a category's symbols.</summary>

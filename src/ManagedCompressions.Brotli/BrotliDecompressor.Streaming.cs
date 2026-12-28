@@ -10,9 +10,9 @@ namespace ManagedCompressions.Brotli;
 /// where the last one stopped, so that a stream decodes once whatever pieces it comes in: a compressed
 /// meta-block's header part by part, a block's types, a context map's symbols, a prefix code at a time;
 /// its commands up to the last point the fast loop can stop at, 64 bytes before the end of the input,
-/// then command by command in the careful loop, which goes back to the last command it finished when
-/// the input ends inside the next; an uncompressed meta-block's bytes, and a metadata block's, as they
-/// arrive.
+/// then command by command in the careful loop, and a long command's literals a thousand or so at a time:
+/// when the input ends inside a command, it goes back to the last of these points; an uncompressed
+/// meta-block's bytes, and a metadata block's, as they arrive.
 /// </summary>
 public sealed unsafe partial class BrotliDecompressor
 {
@@ -82,7 +82,10 @@ public sealed unsafe partial class BrotliDecompressor
 
     private bool _lastMetaBlock;
 
-    /// <summary>Whether the decoder streams: its careful loop then stops after each command, for the stream to resume from there.</summary>
+    /// <summary>
+    /// Whether the decoder streams: its careful loop then stops after each command, and each
+    /// <see cref="LiteralsPerCheckpoint"/> literals of one, for the stream to resume from there.
+    /// </summary>
     private bool _streaming;
 
     /// <summary>The part of a compressed meta-block's header that comes next.</summary>
@@ -124,6 +127,9 @@ public sealed unsafe partial class BrotliDecompressor
 
     /// <summary>The content decoded so far, from the start of the history buffer.</summary>
     internal int StreamPosition => _pos;
+
+    /// <summary>For the tests: the bytes of content decoded, then dropped to be decoded again, as the input ended inside their command.</summary>
+    internal long StreamDroppedContent { get; private set; }
 
     /// <summary>The window: what the history buffer keeps before the position, at least.</summary>
     internal int StreamWindow => _phase == StreamPhase.WindowBits ? 0 : 1 << _windowBits;
@@ -634,7 +640,8 @@ public sealed unsafe partial class BrotliDecompressor
         if (result == SwitchToCareful)
         {
             // Stops the input can resume from: where the fast loop stopped, then after each command the careful
-            // loop finishes; the careful loop finishes the meta-block if the input holds it.
+            // loop finishes, or a part of its literals; the careful loop finishes the meta-block if the input
+            // holds it.
             do
             {
                 _bitPosition = ReaderPosition(input);
@@ -645,6 +652,7 @@ public sealed unsafe partial class BrotliDecompressor
 
             if (result == (int)BrotliError.Truncated || (result == 0 && _br.Overrun))
             {
+                StreamDroppedContent += _pos - _checkpoint.Pos;
                 RestoreCheckpoint();
                 return StreamResult.NeedInput;
             }

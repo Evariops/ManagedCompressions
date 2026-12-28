@@ -23,8 +23,11 @@ internal sealed unsafe partial class EncoderState
     private readonly GreedyMetaBlockBuilder _greedy = new();
     private readonly MetaBlockStorage _metaBlockStorage = new();
 
+    /// <summary>
+    /// The commands. brotli keeps their number beside them, <c>cmd_alloc_size_</c>, set before it allocates:
+    /// when it cannot, it refuses every call after. The array's own length is never more than there is.
+    /// </summary>
     private Command[] _commandsArray = [];
-    private nuint _cmdAllocSize;
 
     private int _quality;
     private int _lgwin;
@@ -269,10 +272,9 @@ internal sealed unsafe partial class EncoderState
         // Commands: one per two bytes at most.
         {
             nuint newSize = _numCommands + (bytes / 2) + 1;
-            if (newSize > _cmdAllocSize)
+            if (newSize > (nuint)_commandsArray.Length)
             {
                 newSize += (bytes / 4) + 16;
-                _cmdAllocSize = newSize;
                 Command[] commands = GC.AllocateUninitializedArray<Command>(checked((int)newSize), pinned: true);
                 _commandsArray.AsSpan(0, (int)_numCommands).CopyTo(commands);
                 _commandsArray = commands;

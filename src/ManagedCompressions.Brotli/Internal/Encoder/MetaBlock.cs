@@ -30,6 +30,19 @@ internal sealed unsafe class PinnedBuffer<T>
         return (T*)Unsafe.AsPointer(ref MemoryMarshal.GetArrayDataReference(_array));
     }
 
+    /// <summary>The buffer, of at least <paramref name="count"/> items, which keeps its first <paramref name="keep"/> when it grows.</summary>
+    public T* Ensure(nuint count, nuint keep)
+    {
+        T[] old = _array;
+        T* items = Ensure(count);
+        if (_array != old)
+        {
+            old.AsSpan(0, (int)keep).CopyTo(_array);
+        }
+
+        return items;
+    }
+
     /// <summary>The bytes the buffer holds.</summary>
     public long Bytes => (long)_array.Length * sizeof(T);
 

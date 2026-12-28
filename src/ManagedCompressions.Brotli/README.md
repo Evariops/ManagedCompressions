@@ -128,9 +128,11 @@ A stream takes its encoder or decoder from a pool the library keeps, and gives i
 disposed of: a stream per request or per file reuses the tables and buffers of the streams before it,
 some 10 MiB at the default quality, and allocates nothing but itself. Its buffer comes from the shared
 array pool. The pool keeps a few codecs per quality, window and mode, and no more of all of them together
-than of one, those returned longest ago let go of first. It keeps at most 48 MiB of an encoder, and one
-at the default quality holds 10 to 45 MiB: one that holds more, after some 4 MiB of content at quality 9
-for one, lets go of its tables, which its next stream builds again.
+than of one, those returned longest ago let go of first: 768 MiB with 16 processors or more. It keeps at
+most 48 MiB of an encoder, and one at the default quality holds 10 to 45 MiB: one that holds more, after
+some 4 MiB of content at quality 9 for one, lets go of its tables, which its next stream builds again. In a
+process with little memory, under 6 GiB with 16 processors and 1.5 GiB with 4, it keeps at most 24 MiB of
+one.
 
 Underneath, `BrotliStreamEncoder` and `BrotliStreamDecoder` work piece by piece, as `System.IO.Compression`'s
 `BrotliEncoder` and `BrotliDecoder` do:

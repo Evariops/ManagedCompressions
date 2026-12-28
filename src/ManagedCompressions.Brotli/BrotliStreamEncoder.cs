@@ -21,6 +21,11 @@ namespace ManagedCompressions.Brotli;
 /// a decoder given the stream so far decodes all of the content so far.
 /// </para>
 /// <para>
+/// A call that throws, for want of memory, leaves the stream cut short: the encoder refuses every call
+/// after it, with an <see cref="InvalidOperationException"/>, until <see cref="Reset"/>. brotli refuses them
+/// too.
+/// </para>
+/// <para>
 /// An encoder keeps its tables and buffers from one stream to the next, after <see cref="Reset"/>. It is
 /// not thread-safe: use one per thread.
 /// </para>
@@ -125,8 +130,21 @@ public sealed unsafe class BrotliStreamEncoder : IPooledCodec
         }
     }
 
-    /// <summary>Starts a new stream, with the same parameters, the tables and buffers kept.</summary>
-    public void Reset() => _initialized = false;
+    /// <summary>
+    /// Whether a call threw: what it took and what it wrote are lost to the caller, and the stream goes no
+    /// further.
+    /// </summary>
+    internal bool Failed { get; private set; }
+
+    /// <summary>
+    /// Starts a new stream, with the same parameters, the tables and buffers kept. The one way on for an
+    /// encoder a call threw from.
+    /// </summary>
+    public void Reset()
+    {
+        _initialized = false;
+        Failed = false;
+    }
 
     /// <summary>The bytes the encoder's tables and buffers hold.</summary>
     internal long RetainedBytes => _tinyArray.Length + (_state?.RetainedBytes ?? 0) + (_fast?.RetainedBytes ?? 0);
@@ -165,24 +183,47 @@ public sealed unsafe class BrotliStreamEncoder : IPooledCodec
     /// the rest of the source and more room; <see cref="OperationStatus.InvalidData"/> for input after the
     /// stream's end, or during a flush that has not written everything.
     /// </returns>
-    public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock)
-    {
-        OperationStatus status = CompressCore(source, destination, out bytesConsumed, out bytesWritten, isFinalBlock ? OperationFinish : OperationProcess);
-
-        // The tables and the output waiting, read through pointers, are pinned arrays only the encoder
-        // holds: it stays alive until the call is done, whatever the code after the loops uses of it.
-        GC.KeepAlive(this);
-        return status;
-    }
+    /// <exception cref="InvalidOperationException">
+    /// An earlier call threw, an <see cref="OutOfMemoryException"/> for one, which left the stream cut short:
+    /// <see cref="Reset"/> begins another.
+    /// </exception>
+    public OperationStatus Compress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, bool isFinalBlock) =>
+        Code(source, destination, out bytesConsumed, out bytesWritten, isFinalBlock ? OperationFinish : OperationProcess);
 
     /// <summary>
     /// Writes everything taken so far, ending on a byte boundary, as
     /// <see cref="System.IO.Compression.BrotliEncoder.Flush(Span{byte}, out int)"/> does.
     /// </summary>
     /// <returns><see cref="OperationStatus.Done"/>, or <see cref="OperationStatus.DestinationTooSmall"/> when the destination is full: call again.</returns>
-    public OperationStatus Flush(Span<byte> destination, out int bytesWritten)
+    /// <exception cref="InvalidOperationException">As for <see cref="Compress"/>.</exception>
+    public OperationStatus Flush(Span<byte> destination, out int bytesWritten) =>
+        Code(default, destination, out _, out bytesWritten, OperationFlush);
+
+    /// <summary>
+    /// <see cref="CompressCore"/>, unless an earlier call threw. An exception leaves the caller without what
+    /// the call took and wrote, and may leave a block's commands made and not written: to go on from there
+    /// would give a stream that is valid, and holds other content.
+    /// </summary>
+    private OperationStatus Code(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesConsumed, out int bytesWritten, int operation)
     {
-        OperationStatus status = CompressCore(default, destination, out _, out bytesWritten, OperationFlush);
+        if (Failed)
+        {
+            throw new InvalidOperationException("A call threw while compressing: the stream is cut short, and goes no further until a reset.");
+        }
+
+        OperationStatus status;
+        try
+        {
+            status = CompressCore(source, destination, out bytesConsumed, out bytesWritten, operation);
+        }
+        catch
+        {
+            Failed = true;
+            throw;
+        }
+
+        // The tables and the output waiting, read through pointers, are pinned arrays only the encoder
+        // holds: it stays alive until the call is done, whatever the code after the loops uses of it.
         GC.KeepAlive(this);
         return status;
     }

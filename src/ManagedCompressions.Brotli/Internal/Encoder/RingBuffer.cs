@@ -78,8 +78,8 @@ internal sealed unsafe class RingBuffer
         if (Pos == 0 && n < _tailSize)
         {
             // The first write, smaller than a block: a buffer of its size, without the tail.
+            InitBuffer((uint)n);
             Pos = (uint)n;
-            InitBuffer(Pos);
             System.Buffer.MemoryCopy(bytes, Buffer, n, n);
             return;
         }

@@ -899,9 +899,7 @@ internal sealed unsafe class Zopfli
                     newSize *= 2;
                 }
 
-                BackwardMatch[] kept = new ReadOnlySpan<BackwardMatch>(matches, (int)curMatchPos).ToArray();
-                matches = _matches.Ensure(newSize);
-                kept.CopyTo(new Span<BackwardMatch>(matches, (int)curMatchPos));
+                matches = _matches.Ensure(newSize, keep: curMatchPos);
                 matchesSize = newSize;
             }
 
