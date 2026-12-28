@@ -70,15 +70,23 @@ public sealed class BrotliCompressionStream : Stream
     private int _bufferCount;
     private bool _endOfInput;
 
-    /// <summary>
-    /// Decompressing, whether the underlying stream has given a byte yet; compressing, whether it threw
-    /// from a write (<see cref="OutputLost"/>).
-    /// </summary>
+    /// <summary>Decompressing, whether the underlying stream has given a byte yet: one that gives none reads as empty.</summary>
     private bool _inputSeen;
+
+    /// <summary>
+    /// Whether a call failed in its middle, for good. Compressing: the underlying stream threw from a write,
+    /// which took its bytes in part or not at all, or the encoder threw, from an allocation. Nothing more is
+    /// written then: the next writes and flushes throw, and the disposal leaves the output without its end,
+    /// which a reader refuses, rather than end one that lacks some of its bytes. Decompressing: the decoder
+    /// threw, and the next reads do, which would otherwise go on without what it had decoded. Set for the
+    /// time of each such call.
+    /// </summary>
+    private bool _broken;
+
     private bool _disposed;
 
-    /// <summary>1 while an operation runs, synchronous or asynchronous, disposal included; 0 otherwise.</summary>
-    private int _operation;
+    /// <summary>Whether an operation runs, synchronous or asynchronous, disposal included.</summary>
+    private bool _operation;
 
     /// <summary>A stream that compresses at .NET's default quality, 4, or decompresses.</summary>
     /// <param name="stream">The underlying stream.</param>
@@ -196,6 +204,7 @@ public sealed class BrotliCompressionStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             byte[] input = RentBuffer();
             while (true)
             {
@@ -225,6 +234,7 @@ public sealed class BrotliCompressionStream : Stream
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
         BrotliStreamDecoder decoder = DecoderOrThrow();
+        cancellationToken.ThrowIfCancellationRequested();
         if (buffer.IsEmpty)
         {
             return 0;
@@ -233,6 +243,7 @@ public sealed class BrotliCompressionStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             byte[] input = RentBuffer();
             while (true)
             {
@@ -258,7 +269,9 @@ public sealed class BrotliCompressionStream : Stream
     /// </summary>
     private bool TryDecode(BrotliStreamDecoder decoder, Span<byte> destination, out int written)
     {
+        _broken = true;
         OperationStatus status = decoder.Decompress(_buffer.AsSpan(_bufferOffset, _bufferCount), destination, out int consumed, out written);
+        _broken = false;
         _bufferOffset += consumed;
         _bufferCount -= consumed;
         switch (status)
@@ -320,8 +333,8 @@ public sealed class BrotliCompressionStream : Stream
         Begin();
         try
         {
-            byte[] output = RentBuffer();
-            FinishFlush(encoder, output);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            byte[] output = RentOutput();
             if (Gathers)
             {
                 if (buffer.Length < BufferSize - Gathered)
@@ -367,11 +380,12 @@ public sealed class BrotliCompressionStream : Stream
     public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
         BrotliStreamEncoder encoder = EncoderOrThrow();
+        cancellationToken.ThrowIfCancellationRequested();
         Begin();
         try
         {
-            byte[] output = RentBuffer();
-            await FinishFlushAsync(encoder, output, cancellationToken).ConfigureAwait(false);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            byte[] output = RentOutput();
             if (Gathers)
             {
                 if (buffer.Length < BufferSize - Gathered)
@@ -406,43 +420,6 @@ public sealed class BrotliCompressionStream : Stream
         }
     }
 
-    /// <summary>
-    /// The rest of a flush that the underlying stream interrupted, by an exception or a cancellation: the
-    /// encoder takes no input until it is written, so the next write writes it first, as the other
-    /// streams go on after such a flush. Nothing when no flush is in progress.
-    /// </summary>
-    private void FinishFlush(BrotliStreamEncoder encoder, byte[] output)
-    {
-        while (encoder.FlushInProgress)
-        {
-            ThrowIfInvalid(encoder.Flush(output.AsSpan(0, BufferSize), out int written));
-            if (written > 0)
-            {
-                bool lost = OutputLost;
-                OutputLost = true;
-                _stream.Write(output, 0, written);
-                OutputLost = lost;
-            }
-        }
-    }
-
-    /// <inheritdoc cref="FinishFlush"/>
-    private async ValueTask FinishFlushAsync(BrotliStreamEncoder encoder, byte[] output, CancellationToken cancellationToken)
-    {
-        while (encoder.FlushInProgress)
-        {
-            ThrowIfInvalid(encoder.Flush(output.AsSpan(0, BufferSize), out int written));
-            if (written > 0)
-            {
-                bool lost = OutputLost;
-                OutputLost = true;
-                await _stream.WriteAsync(output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                OutputLost = lost;
-                ObjectDisposedException.ThrowIf(_disposed, this);
-            }
-        }
-    }
-
     /// <summary>Writes everything written so far into the underlying stream, ending on a byte boundary, then flushes it.</summary>
     public override void Flush()
     {
@@ -453,20 +430,21 @@ public sealed class BrotliCompressionStream : Stream
         {
             if (_encoder is not null)
             {
-                byte[] output = RentBuffer();
-                FinishFlush(_encoder, output);
+                BrokenStream.ThrowIfOutputLost(_broken);
+                byte[] output = RentOutput();
                 CompressGathered(_encoder, output);
                 OperationStatus status;
                 do
                 {
+                    _broken = true;
                     status = _encoder.Flush(output.AsSpan(0, BufferSize), out int written);
+                    _broken = false;
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
-                        bool lost = OutputLost;
-                        OutputLost = true;
+                        _broken = true;
                         _stream.Write(output, 0, written);
-                        OutputLost = lost;
+                        _broken = false;
                     }
                 }
                 while (status == OperationStatus.DestinationTooSmall);
@@ -485,25 +463,27 @@ public sealed class BrotliCompressionStream : Stream
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         EnsureNoOperation();
+        cancellationToken.ThrowIfCancellationRequested();
         if (_encoder is not null)
         {
             Begin();
             try
             {
-                byte[] output = RentBuffer();
-                await FinishFlushAsync(_encoder, output, cancellationToken).ConfigureAwait(false);
+                BrokenStream.ThrowIfOutputLost(_broken);
+                byte[] output = RentOutput();
                 await CompressGatheredAsync(_encoder, output, cancellationToken).ConfigureAwait(false);
                 OperationStatus status;
                 do
                 {
+                    _broken = true;
                     status = _encoder.Flush(output.AsSpan(0, BufferSize), out int written);
+                    _broken = false;
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
-                        bool lost = OutputLost;
-                        OutputLost = true;
+                        _broken = true;
                         await _stream.WriteAsync(output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                        OutputLost = lost;
+                        _broken = false;
                         ObjectDisposedException.ThrowIf(_disposed, this);
                     }
                 }
@@ -538,15 +518,16 @@ public sealed class BrotliCompressionStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && !_disposed && holds && !OutputLost && _encoder is not null)
+            if (disposing && !_disposed && holds && !_broken && _encoder is not null)
             {
-                byte[] output = RentBuffer();
-                FinishFlush(_encoder, output);
+                byte[] output = RentOutput();
                 CompressGathered(_encoder, output);
                 OperationStatus status;
                 do
                 {
+                    _broken = true;
                     status = _encoder.Compress(default, output.AsSpan(0, BufferSize), out _, out int written, isFinalBlock: true);
+                    _broken = false;
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
@@ -556,7 +537,7 @@ public sealed class BrotliCompressionStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = !OutputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -590,15 +571,16 @@ public sealed class BrotliCompressionStream : Stream
         bool ended = false;
         try
         {
-            if (!_disposed && holds && !OutputLost && _encoder is not null)
+            if (!_disposed && holds && !_broken && _encoder is not null)
             {
-                byte[] output = RentBuffer();
-                await FinishFlushAsync(_encoder, output, default).ConfigureAwait(false);
+                byte[] output = RentOutput();
                 await CompressGatheredAsync(_encoder, output, default).ConfigureAwait(false);
                 OperationStatus status;
                 do
                 {
+                    _broken = true;
                     status = _encoder.Compress(default, output.AsSpan(0, BufferSize), out _, out int written, isFinalBlock: true);
+                    _broken = false;
                     ThrowIfInvalid(status);
                     if (written > 0)
                     {
@@ -608,7 +590,7 @@ public sealed class BrotliCompressionStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = !OutputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -649,6 +631,19 @@ public sealed class BrotliCompressionStream : Stream
     /// <summary>The buffer between the codec and the underlying stream, rented when an operation first needs it.</summary>
     private byte[] RentBuffer() => _buffer ??= ArrayPool<byte>.Shared.Rent(Gathers ? 2 * BufferSize : BufferSize);
 
+    /// <summary><see cref="RentBuffer"/>, for a write: a rental that fails loses that write's content.</summary>
+    private byte[] RentOutput()
+    {
+        if (_buffer is null)
+        {
+            _broken = true;
+            RentBuffer();
+            _broken = false;
+        }
+
+        return _buffer!;
+    }
+
     /// <summary>
     /// Whether the stream gathers what it is given before compressing it: at qualities 0 and 1, where
     /// brotli makes a meta-block of each call, the small writes of a stream would each take one, and the
@@ -664,34 +659,22 @@ public sealed class BrotliCompressionStream : Stream
     /// </summary>
     private ref int Gathered => ref _bufferCount;
 
-    /// <summary>
-    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
-    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
-    /// end one that lacks some of its bytes. Never of a decompressing stream: it is kept in
-    /// <see cref="_inputSeen"/>, which only that one uses otherwise, so that a stream allocates no more
-    /// for it.
-    /// </summary>
-    private bool OutputLost
-    {
-        get => _encoder is not null && _inputSeen;
-        set => _inputSeen = value;
-    }
-
     /// <summary><paramref name="source"/> through the encoder, its output into the underlying stream.</summary>
     private void Compress(BrotliStreamEncoder encoder, byte[] output, ReadOnlySpan<byte> source)
     {
         OperationStatus status;
         do
         {
+            _broken = true;
             status = encoder.Compress(source, output.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
+            _broken = false;
             ThrowIfInvalid(status);
             source = source[consumed..];
             if (written > 0)
             {
-                bool lost = OutputLost;
-                OutputLost = true;
+                _broken = true;
                 _stream.Write(output, 0, written);
-                OutputLost = lost;
+                _broken = false;
             }
         }
         while (status == OperationStatus.DestinationTooSmall || !source.IsEmpty);
@@ -703,15 +686,16 @@ public sealed class BrotliCompressionStream : Stream
         OperationStatus status;
         do
         {
+            _broken = true;
             status = encoder.Compress(source.Span, output.AsSpan(0, BufferSize), out int consumed, out int written, isFinalBlock: false);
+            _broken = false;
             ThrowIfInvalid(status);
             source = source[consumed..];
             if (written > 0)
             {
-                bool lost = OutputLost;
-                OutputLost = true;
+                _broken = true;
                 await _stream.WriteAsync(output.AsMemory(0, written), cancellationToken).ConfigureAwait(false);
-                OutputLost = lost;
+                _broken = false;
                 ObjectDisposedException.ThrowIf(_disposed, this);
             }
         }
@@ -801,7 +785,7 @@ public sealed class BrotliCompressionStream : Stream
     }
 
     /// <summary>Whether a read, write or flush is running, synchronous or asynchronous, or the disposal.</summary>
-    private bool OperationActive => Volatile.Read(ref _operation) != 0;
+    private bool OperationActive => Volatile.Read(ref _operation);
 
     /// <summary>
     /// An operation begins: none may run beside it, synchronous or asynchronous, the codec and the buffer
@@ -809,7 +793,7 @@ public sealed class BrotliCompressionStream : Stream
     /// </summary>
     private void Begin()
     {
-        if (Interlocked.Exchange(ref _operation, 1) != 0)
+        if (Interlocked.Exchange(ref _operation, true))
         {
             ThrowOperationActive();
         }
@@ -821,10 +805,10 @@ public sealed class BrotliCompressionStream : Stream
         }
     }
 
-    private void End() => Volatile.Write(ref _operation, 0);
+    private void End() => Volatile.Write(ref _operation, false);
 
     /// <summary>Starts the stream's disposal: whether it holds the codec, no operation running.</summary>
-    private bool TryBeginDisposal() => Interlocked.CompareExchange(ref _operation, 1, 0) == 0;
+    private bool TryBeginDisposal() => !Interlocked.CompareExchange(ref _operation, true, false);
 
     private void EnsureNoOperation()
     {

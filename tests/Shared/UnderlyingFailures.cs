@@ -7,14 +7,13 @@ namespace ManagedCompressions.Tests;
 
 /// <summary>
 /// A compressing stream whose underlying stream throws in the middle of a <see cref="Stream.Flush()"/>,
-/// once or for good: the exception comes through, and the stream goes on as the six streams do,
-/// whatever the format. The next write and flush finish the flush first: they succeed once the failure
-/// has passed, and throw it again while it lasts; the disposal writes nothing more and throws nothing,
-/// and a second one does nothing. A stream opened after, with a codec the pool took back, writes what it
-/// writes otherwise. <c>XzStream</c> threw <see cref="InvalidOperationException"/> from the next write and
-/// from its disposal, which hid the failure; <c>BrotliCompressionStream</c> from its next write.
-/// What the stream wrote before and after a lost write never reads back as whole
-/// (<see cref="CheckLostWritesAsync"/>). Linked into each library's tests.
+/// once or for good: the exception comes through, and the six streams go on alike, whatever the format.
+/// When a write threw, its bytes are lost: every write and flush throws an <see cref="IOException"/> from
+/// then on, the failure passed or not. When only the underlying stream's own flush threw, nothing is: the
+/// next ones succeed once the failure has passed, and throw it again while it lasts. The disposal writes
+/// nothing more after a lost write and throws nothing, and a second one does nothing. A stream opened
+/// after, with a codec the pool took back, writes what it writes otherwise. What the stream wrote before a
+/// lost write never reads back as whole (<see cref="CheckLostWritesAsync"/>). Linked into each library's tests.
 /// </summary>
 internal static class UnderlyingFailures
 {
@@ -34,38 +33,37 @@ internal static class UnderlyingFailures
         }
 
         byte[] reference = Write(openWriter, text);
-        foreach (bool lasting in new[] { false, true })
+        for (int variant = 0; variant < 8; variant++)
         {
-            foreach (bool async in new[] { false, true })
+            (bool lasting, bool async, bool writes) = ((variant & 1) != 0, (variant & 2) != 0, (variant & 4) == 0);
+            string where = $"{what}, {(async ? "FlushAsync" : "Flush")} failing at its first {(writes ? "write or flush" : "flush")} of the underlying stream, {(lasting ? "for good" : "once")}";
+            var underlying = new FailingStream { CountsWrites = writes };
+            Stream stream = openWriter(underlying);
+            stream.Write(content);
+            underlying.FailFrom(underlying.Calls + 1, lasting);
+            Exception? flush = async
+                ? await Record.ExceptionAsync(() => stream.FlushAsync(TestContext.Current.CancellationToken))
+                : Record.Exception(stream.Flush);
+            Assert.True(flush is IOException, $"{where}: the flush threw {flush?.GetType().Name ?? "nothing"}, not the underlying stream's IOException");
+
+            bool lost = underlying.WritesLost > 0;
+            Exception? write = Record.Exception(() => stream.Write(text, 0, 10));
+            Assert.True(lost ? write is IOException : write is null, $"{where}: the next write threw {write?.GetType().Name ?? "nothing"}: {write?.Message}");
+            Exception? flushAgain = Record.Exception(stream.Flush);
+            Exception? dispose = Record.Exception(stream.Dispose);
+            Assert.True(lost || lasting ? flushAgain is IOException : flushAgain is null, $"{where}: the next flush threw {flushAgain?.GetType().Name ?? "nothing"}");
+            Assert.True(dispose is null, $"{where}: the disposal threw {dispose?.GetType().Name}");
+            Assert.Null(Record.Exception(stream.Dispose));
+
+            // The pool's codecs, the failed stream's among them, write what they write otherwise.
+            for (int i = 0; i < 3; i++)
             {
-                string where = $"{what}, {(async ? "FlushAsync" : "Flush")} failing at its first write or flush of the underlying stream, {(lasting ? "for good" : "once")}";
-                var underlying = new FailingStream();
-                Stream stream = openWriter(underlying);
-                stream.Write(content);
-                underlying.FailFrom(underlying.Calls + 1, lasting);
-                Exception? flush = async
-                    ? await Record.ExceptionAsync(() => stream.FlushAsync(TestContext.Current.CancellationToken))
-                    : Record.Exception(stream.Flush);
-                Assert.True(flush is IOException, $"{where}: the flush threw {flush?.GetType().Name ?? "nothing"}, not the underlying stream's IOException");
-
-                Exception? write = Record.Exception(() => stream.Write(text, 0, 10));
-                Assert.True(write is null or IOException, $"{where}: the next write threw {write?.GetType().Name}: {write?.Message}");
-                Exception? flushAgain = Record.Exception(stream.Flush);
-                Exception? dispose = Record.Exception(stream.Dispose);
-                Assert.True(lasting ? flushAgain is IOException : flushAgain is null, $"{where}: the next flush threw {flushAgain?.GetType().Name ?? "nothing"}");
-                Assert.True(dispose is null, $"{where}: the disposal threw {dispose?.GetType().Name}");
-                Assert.Null(Record.Exception(stream.Dispose));
-
-                // The pool's codecs, the failed stream's among them, write what they write otherwise.
-                for (int i = 0; i < 3; i++)
-                {
-                    byte[] again = Write(openWriter, text);
-                    Assert.True(again.AsSpan().SequenceEqual(reference), $"{where}: a stream opened after writes other bytes");
-                    using Stream reader = openReader(new MemoryStream(again));
-                    var decoded = new MemoryStream();
-                    reader.CopyTo(decoded);
-                    Assert.True(decoded.ToArray().AsSpan().SequenceEqual(text), $"{where}: a stream opened after does not read back");
-                }
+                byte[] again = Write(openWriter, text);
+                Assert.True(again.AsSpan().SequenceEqual(reference), $"{where}: a stream opened after writes other bytes");
+                using Stream reader = openReader(new MemoryStream(again));
+                var decoded = new MemoryStream();
+                reader.CopyTo(decoded);
+                Assert.True(decoded.ToArray().AsSpan().SequenceEqual(text), $"{where}: a stream opened after does not read back");
             }
         }
     }
@@ -73,8 +71,9 @@ internal static class UnderlyingFailures
     /// <summary>
     /// A write of the underlying stream throws, having taken none of its bytes or half of them: the
     /// content is lost, and the output, which the disposal does not end, is refused by the reader, or
-    /// empty if nothing reached it. The writer goes on writing after the exception or disposes at once, as
-    /// <c>using</c> does; it flushes after each write or never. Up to 0.5.0, the disposal ended the output
+    /// empty if nothing reached it. The writer goes on writing after the exception, and each of its calls
+    /// throws and writes nothing, or disposes at once, as <c>using</c> does; it flushes after each write or
+    /// never. Up to 0.5.0, the disposal ended the output
     /// all the same, which could then read back without an error and without that content: from
     /// <c>Lz4Stream</c>, <c>ZstdStream</c>, <c>BrotliCompressionStream</c>, <c>LzmaStream</c>, and
     /// <c>ZlibCompressionStream</c> in raw DEFLATE.
@@ -107,6 +106,7 @@ internal static class UnderlyingFailures
                 underlying.FailFrom(failing, lasting: false);
                 Stream stream = openWriter(underlying);
                 Exception? thrown = null;
+                int reached = 0;
                 for (int pos = 0; pos < content.Length && (thrown is null || goOn); pos += length)
                 {
                     ReadOnlyMemory<byte> piece = content.AsMemory(pos, Math.Min(length, content.Length - pos));
@@ -128,8 +128,12 @@ internal static class UnderlyingFailures
                     }
                     catch (IOException e)
                     {
+                        reached = thrown is null ? underlying.Written.Length : reached;
                         thrown = e;
+                        continue;
                     }
+
+                    Assert.True(thrown is null, $"{where}: a write at {pos} after the failure threw nothing");
                 }
 
                 Exception? disposal = async ? await Record.ExceptionAsync(() => stream.DisposeAsync().AsTask()) : Record.Exception(stream.Dispose);
@@ -142,6 +146,7 @@ internal static class UnderlyingFailures
                 lost++;
                 Assert.True(thrown is null ? disposal is IOException : disposal is null, $"{where}: the disposal threw {disposal?.GetType().Name ?? "nothing"}");
                 byte[] output = underlying.Written;
+                Assert.True(thrown is null || output.Length == reached, $"{where}: {output.Length - reached} bytes written after the failure");
                 var back = new MemoryStream();
                 Exception? read = Record.Exception(() =>
                 {
@@ -168,6 +173,22 @@ internal static class UnderlyingFailures
     }
 
     /// <summary>
+    /// <see cref="Stream.CanRead"/> and <see cref="Stream.CanWrite"/> tell what the stream still can do: neither
+    /// once its underlying stream is closed, as .NET's streams answer.
+    /// </summary>
+    public static void CheckClosedUnderlying(Func<Stream, Stream> openWriter, Func<Stream, Stream> openReader)
+    {
+        foreach (bool writes in new[] { true, false })
+        {
+            var underlying = new MemoryStream();
+            Stream stream = (writes ? openWriter : openReader)(underlying);
+            Assert.Equal((!writes, writes, false), (stream.CanRead, stream.CanWrite, stream.CanSeek));
+            underlying.Dispose();
+            Assert.Equal((false, false, false), (stream.CanRead, stream.CanWrite, stream.CanSeek));
+        }
+    }
+
+    /// <summary>
     /// An underlying stream whose writes and flushes throw <see cref="IOException"/> from one on, once or
     /// for good.
     /// </summary>
@@ -179,6 +200,9 @@ internal static class UnderlyingFailures
 
         /// <summary>The writes and flushes so far.</summary>
         public int Calls { get; private set; }
+
+        /// <summary>The writes that threw.</summary>
+        public int WritesLost { get; private set; }
 
         public void FailFrom(int call, bool lasting)
         {
@@ -192,11 +216,15 @@ internal static class UnderlyingFailures
         {
             try
             {
-                Call();
+                if (CountsWrites)
+                {
+                    Call();
+                }
             }
-            catch (IOException) when (TakesHalf)
+            catch (IOException)
             {
-                _written.Write(buffer[..(buffer.Length / 2)]);
+                WritesLost++;
+                _written.Write(buffer[..(TakesHalf ? buffer.Length / 2 : 0)]);
                 throw;
             }
 
@@ -205,6 +233,9 @@ internal static class UnderlyingFailures
 
         /// <summary>Whether a write that throws has taken half of its bytes, rather than none.</summary>
         public bool TakesHalf { get; init; }
+
+        /// <summary>Whether <see cref="Calls"/> counts the writes, which then fail as the flushes do.</summary>
+        public bool CountsWrites { get; init; } = true;
 
         /// <summary>Whether <see cref="Calls"/> counts the flushes, which then fail as the writes do.</summary>
         public bool CountsFlushes { get; init; } = true;

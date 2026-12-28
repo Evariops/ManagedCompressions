@@ -89,8 +89,24 @@ internal static class CodecPool<TKey, TCodec>
         return null;
     }
 
-    /// <summary>A codec a stream is done with: reset, its grown buffers trimmed, and kept unless it holds too much or enough are kept.</summary>
+    /// <summary>
+    /// A codec a stream is done with: reset, its grown buffers trimmed, and kept unless it holds too much or
+    /// enough are kept. Nor is it when there is no memory for the pool's own entries: the caller, a
+    /// disposal, has its underlying stream to let go of still.
+    /// </summary>
     public static void Return(TKey key, TCodec codec)
+    {
+        try
+        {
+            Keep(key, codec);
+        }
+        catch (OutOfMemoryException)
+        {
+            // The codec goes to the collector.
+        }
+    }
+
+    private static void Keep(TKey key, TCodec codec)
     {
         codec.Trim(PoolLimits.GrownLimit);
         if (codec.RetainedBytes > MaxRetainedBytes)
@@ -119,8 +135,8 @@ internal static class CodecPool<TKey, TCodec>
 
             if (!s_trimming)
             {
-                s_trimming = true;
                 _ = new Gen2Callback();
+                s_trimming = true;
             }
         }
     }
@@ -152,7 +168,8 @@ internal static class CodecPool<TKey, TCodec>
 
     /// <summary>
     /// At a gen 2 collection: the codecs kept since before the last one, and not taken since, released.
-    /// They are at the bottom of their lists, which are taken from the top.
+    /// They are at the bottom of their lists, which are taken from the top. Allocates nothing: it runs in a
+    /// finalizer, often because memory is short, and an exception there would end the process.
     /// </summary>
     private static void Trim()
     {
@@ -161,15 +178,13 @@ internal static class CodecPool<TKey, TCodec>
             // Removing an entry does not invalidate the enumeration of a dictionary.
             foreach ((TKey key, List<Entry> kept) in Kept)
             {
-                foreach (Entry entry in kept)
+                int stale = 0;
+                while (stale < kept.Count && kept[stale].Epoch < s_epoch)
                 {
-                    if (entry.Epoch < s_epoch)
-                    {
-                        s_keptBytes -= entry.Bytes;
-                    }
+                    s_keptBytes -= kept[stale++].Bytes;
                 }
 
-                kept.RemoveAll(entry => entry.Epoch < s_epoch);
+                kept.RemoveRange(0, stale);
                 if (kept.Count == 0)
                 {
                     Kept.Remove(key);

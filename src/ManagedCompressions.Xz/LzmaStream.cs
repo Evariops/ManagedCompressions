@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.IO.Compression;
 using System.Threading;
@@ -81,11 +82,14 @@ public sealed class LzmaStream : Stream
     private int _operation;
 
     /// <summary>
-    /// Whether the underlying stream threw from a write: what it was given is lost, whole or in part, for
-    /// good. The disposal then leaves the output without its end, which a reader refuses, rather than
-    /// end one that lacks some of its bytes.
+    /// Whether a call failed in its middle, for good. Compressing: the underlying stream threw from a write,
+    /// which took its bytes in part or not at all, or the encoder threw, from an allocation. Nothing more is
+    /// written then: the next writes and flushes throw, and the disposal leaves the output without its end,
+    /// which a reader refuses, rather than end one that lacks some of its bytes. Decompressing: the decoder
+    /// threw, and the next reads do, which would otherwise go on without what it had decoded. Set for the
+    /// time of each such call.
     /// </summary>
-    private bool _outputLost;
+    private bool _broken;
 
     /// <summary>
     /// Compresses into <paramref name="stream"/> at preset 6, or decompresses from it; the
@@ -215,10 +219,10 @@ public sealed class LzmaStream : Stream
     public Stream BaseStream => _stream ?? throw new ObjectDisposedException(nameof(LzmaStream));
 
     /// <inheritdoc/>
-    public override bool CanRead => _stream is not null && _decoder is not null;
+    public override bool CanRead => _decoder is not null && _stream is { CanRead: true };
 
     /// <inheritdoc/>
-    public override bool CanWrite => _stream is not null && _encoder is not null;
+    public override bool CanWrite => _encoder is not null && _stream is { CanWrite: true };
 
     /// <inheritdoc/>
     public override bool CanSeek => false;
@@ -262,6 +266,7 @@ public sealed class LzmaStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             while (true)
             {
                 if (_inputStart == _inputEnd && !_ended)
@@ -296,9 +301,11 @@ public sealed class LzmaStream : Stream
     {
         Stream stream = EnsureOpen();
         LzmaDecoder decoder = _decoder ?? throw new InvalidOperationException("A compression stream cannot be read.");
+        cancellationToken.ThrowIfCancellationRequested();
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             if (buffer.IsEmpty)
             {
                 return 0;
@@ -345,6 +352,7 @@ public sealed class LzmaStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             byte[] content = ArrayPool<byte>.Shared.Rent(CopySize);
             try
             {
@@ -388,10 +396,12 @@ public sealed class LzmaStream : Stream
         byte[]? content = null;
         try
         {
+            BrokenStream.ThrowIfContentLost(_broken);
             // Rented once the operation has begun, inside the try that ends it.
             content = ArrayPool<byte>.Shared.Rent(CopySize);
             while (true)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (_inputStart == _inputEnd && !_ended)
                 {
                     _buffer ??= ArrayPool<byte>.Shared.Rent(InputSize);
@@ -439,16 +449,16 @@ public sealed class LzmaStream : Stream
         Begin();
         try
         {
-            _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            RentOutput();
             while (!buffer.IsEmpty)
             {
                 buffer = buffer[Encode(encoder, buffer, isFinalBlock: false, out _)..];
                 if (_outputLength == OutputSize)
                 {
-                    bool lost = _outputLost;
-                    _outputLost = true;
+                    _broken = true;
                     stream.Write(_buffer, 0, OutputSize);
-                    _outputLost = lost;
+                    _broken = false;
                     _outputLength = 0;
                 }
             }
@@ -468,7 +478,9 @@ public sealed class LzmaStream : Stream
     /// </summary>
     private int Encode(LzmaEncoder encoder, ReadOnlySpan<byte> source, bool isFinalBlock, out OperationStatus status)
     {
+        _broken = true;
         status = encoder.Compress(source, _buffer.AsSpan(_outputLength, OutputSize - _outputLength), out int consumed, out int written, isFinalBlock);
+        _broken = false;
         _outputLength += written;
         return consumed;
     }
@@ -486,19 +498,20 @@ public sealed class LzmaStream : Stream
     {
         Stream stream = EnsureOpen();
         LzmaEncoder encoder = _encoder ?? throw new InvalidOperationException("A decompression stream cannot be written.");
+        cancellationToken.ThrowIfCancellationRequested();
         Begin();
         try
         {
-            _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+            BrokenStream.ThrowIfOutputLost(_broken);
+            RentOutput();
             while (!buffer.IsEmpty)
             {
                 buffer = buffer[Encode(encoder, buffer.Span, isFinalBlock: false, out _)..];
                 if (_outputLength == OutputSize)
                 {
-                    bool lost = _outputLost;
-                    _outputLost = true;
+                    _broken = true;
                     await stream.WriteAsync(_buffer.AsMemory(0, OutputSize), cancellationToken).ConfigureAwait(false);
-                    _outputLost = lost;
+                    _broken = false;
                     ThrowIfDisposed();
                     _outputLength = 0;
                 }
@@ -524,12 +537,12 @@ public sealed class LzmaStream : Stream
             // Taken once, as a write takes them: a disposal meanwhile lets go of the fields, not of the call's.
             if (_encoder is not null && _stream is { } stream)
             {
+                BrokenStream.ThrowIfOutputLost(_broken);
                 if (_outputLength > 0)
                 {
-                    bool lost = _outputLost;
-                    _outputLost = true;
+                    _broken = true;
                     stream.Write(_buffer!, 0, _outputLength);
-                    _outputLost = lost;
+                    _broken = false;
                     _outputLength = 0;
                 }
 
@@ -546,6 +559,7 @@ public sealed class LzmaStream : Stream
     public override async Task FlushAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
+        cancellationToken.ThrowIfCancellationRequested();
         if (_encoder is null || _stream is not { } stream)
         {
             return;
@@ -554,12 +568,12 @@ public sealed class LzmaStream : Stream
         Begin();
         try
         {
+            BrokenStream.ThrowIfOutputLost(_broken);
             if (_outputLength > 0)
             {
-                bool lost = _outputLost;
-                _outputLost = true;
+                _broken = true;
                 await stream.WriteAsync(_buffer.AsMemory(0, _outputLength), cancellationToken).ConfigureAwait(false);
-                _outputLost = lost;
+                _broken = false;
                 ThrowIfDisposed();
                 _outputLength = 0;
             }
@@ -589,10 +603,10 @@ public sealed class LzmaStream : Stream
         bool ended = false;
         try
         {
-            if (disposing && holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (disposing && holds && !_broken && _stream is { } stream && _encoder is not null)
             {
                 // The file's end: the last symbols, the end of payload marker.
-                _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                RentOutput();
                 OperationStatus status;
                 do
                 {
@@ -606,7 +620,7 @@ public sealed class LzmaStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -636,9 +650,9 @@ public sealed class LzmaStream : Stream
         bool ended = false;
         try
         {
-            if (holds && !_outputLost && _stream is { } stream && _encoder is not null)
+            if (holds && !_broken && _stream is { } stream && _encoder is not null)
             {
-                _buffer ??= ArrayPool<byte>.Shared.Rent(OutputSize);
+                RentOutput();
                 OperationStatus status;
                 do
                 {
@@ -652,7 +666,7 @@ public sealed class LzmaStream : Stream
                 while (status == OperationStatus.DestinationTooSmall);
             }
 
-            ended = !_outputLost;
+            ended = !_broken;
         }
         finally
         {
@@ -676,6 +690,20 @@ public sealed class LzmaStream : Stream
 
             await base.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    /// <summary>The output buffer, rented when a write first needs it: a rental that fails loses that write's content.</summary>
+    [MemberNotNull(nameof(_buffer))]
+    private byte[] RentOutput()
+    {
+        if (_buffer is null)
+        {
+            _broken = true;
+            _buffer = ArrayPool<byte>.Shared.Rent(OutputSize);
+            _broken = false;
+        }
+
+        return _buffer;
     }
 
     /// <summary>
@@ -738,7 +766,9 @@ public sealed class LzmaStream : Stream
     /// <summary>Decodes what input there is into <paramref name="buffer"/>: whether the read is over, with what it wrote.</summary>
     private bool Decode(LzmaDecoder decoder, Span<byte> buffer, out int written)
     {
+        _broken = true;
         OperationStatus status = decoder.Decompress(_buffer.AsSpan(_inputStart, _inputEnd - _inputStart), buffer, out int consumed, out written);
+        _broken = false;
         _inputStart += consumed;
         if (status == OperationStatus.InvalidData)
         {
@@ -809,7 +839,7 @@ public sealed class LzmaStream : Stream
         }
     }
 
-    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    [DoesNotReturn]
     private static void ThrowOperationActive() =>
         throw new InvalidOperationException("Another operation is still running on this stream, on another thread or asynchronously: one at a time.");
 }

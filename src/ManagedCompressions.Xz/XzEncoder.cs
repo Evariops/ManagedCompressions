@@ -185,9 +185,6 @@ public sealed class XzEncoder : IPooledCodec
     /// <summary>Whether a call threw while compressing: the stream is cut short, and its end is not to be written.</summary>
     internal bool Failed => _stage == Stage.Failed;
 
-    /// <summary>Whether a flush or the end is in progress: it must be repeated until it is done, and refuses any other call.</summary>
-    internal bool ActionInProgress => _action != ActionRun;
-
     /// <summary>For the tests: the length of the buffer of headers, checks and index.</summary>
     internal int PendingLength => _pending.Length;
 

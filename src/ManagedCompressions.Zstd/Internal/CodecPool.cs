@@ -102,7 +102,10 @@ internal static class CodecPool
         return options is null ? new ZstdEncoder(key.Level) : new ZstdEncoder(options);
     }
 
-    /// <summary>An encoder a stream is done with, reset and kept unless it holds too much or enough are kept.</summary>
+    /// <summary>
+    /// An encoder a stream is done with, reset and kept unless it holds too much or enough are kept, or there is
+    /// no memory for the pool's own entries: the caller, a disposal, has its underlying stream to let go of still.
+    /// </summary>
     public static void Return(EncoderKey key, ZstdEncoder encoder)
     {
         if (encoder.RetainedBytes > MaxRetainedBytes)
@@ -110,16 +113,23 @@ internal static class CodecPool
             return;
         }
 
-        encoder.Reset();
-        long bytes = encoder.RetainedBytes;
-        lock (Gate)
+        try
         {
-            if (!Encoders.TryGetValue(key, out List<Entry<ZstdEncoder>>? kept))
+            encoder.Reset();
+            long bytes = encoder.RetainedBytes;
+            lock (Gate)
             {
-                Encoders[key] = kept = [];
-            }
+                if (!Encoders.TryGetValue(key, out List<Entry<ZstdEncoder>>? kept))
+                {
+                    Encoders[key] = kept = [];
+                }
 
-            Keep(kept, encoder, bytes);
+                Keep(kept, encoder, bytes);
+            }
+        }
+        catch (OutOfMemoryException)
+        {
+            // The encoder goes to the collector.
         }
     }
 
@@ -140,7 +150,10 @@ internal static class CodecPool
         return new ZstdDecoder(new ZstdDecompressionOptions { MaxWindowLog = key.MaxWindowLog, PreparedDictionary = key.Dictionary });
     }
 
-    /// <summary>A decoder a stream is done with, reset and kept unless it holds too much or enough are kept.</summary>
+    /// <summary>
+    /// A decoder a stream is done with, reset and kept unless it holds too much or enough are kept, or there is
+    /// no memory for the pool's own entries: the caller, a disposal, has its underlying stream to let go of still.
+    /// </summary>
     public static void Return(DecoderKey key, ZstdDecoder decoder)
     {
         if (decoder.RetainedBytes > MaxRetainedBytes)
@@ -148,16 +161,23 @@ internal static class CodecPool
             return;
         }
 
-        decoder.Reset();
-        long bytes = decoder.RetainedBytes;
-        lock (Gate)
+        try
         {
-            if (!Decoders.TryGetValue(key, out List<Entry<ZstdDecoder>>? kept))
+            decoder.Reset();
+            long bytes = decoder.RetainedBytes;
+            lock (Gate)
             {
-                Decoders[key] = kept = [];
-            }
+                if (!Decoders.TryGetValue(key, out List<Entry<ZstdDecoder>>? kept))
+                {
+                    Decoders[key] = kept = [];
+                }
 
-            Keep(kept, decoder, bytes);
+                Keep(kept, decoder, bytes);
+            }
+        }
+        catch (OutOfMemoryException)
+        {
+            // The decoder goes to the collector.
         }
     }
 
@@ -176,8 +196,8 @@ internal static class CodecPool
 
         if (!s_trimming)
         {
-            s_trimming = true;
             _ = new Gen2Callback();
+            s_trimming = true;
         }
     }
 
@@ -225,22 +245,21 @@ internal static class CodecPool
     /// <summary>Called under the lock: the entries kept since before <see cref="s_epoch"/>, let go of.</summary>
     private static void DropStale<T>(List<Entry<T>> kept)
     {
-        foreach (Entry<T> entry in kept)
+        int stale = 0;
+        while (stale < kept.Count && kept[stale].Epoch < s_epoch)
         {
-            if (entry.Epoch < s_epoch)
-            {
-                s_keptBytes -= entry.Bytes;
-            }
+            s_keptBytes -= kept[stale++].Bytes;
         }
 
-        kept.RemoveAll(entry => entry.Epoch < s_epoch);
+        kept.RemoveRange(0, stale);
     }
 
     /// <summary>
     /// At a gen 2 collection: the codecs kept since before the last one, and not taken since, released.
     /// They are at the bottom of their lists, which are taken from the top. A setting left without a
     /// codec goes too: its key holds its dictionary, which an application that prepares dictionaries as
-    /// it goes would otherwise find kept for good.
+    /// it goes would otherwise find kept for good. Allocates nothing: it runs in a finalizer, often because
+    /// memory is short, and an exception there would end the process.
     /// </summary>
     private static void Trim()
     {
