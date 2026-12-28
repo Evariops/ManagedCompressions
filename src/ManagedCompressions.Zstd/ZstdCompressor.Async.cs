@@ -36,7 +36,8 @@ public sealed partial class ZstdCompressor
     /// With <see cref="JobFrames"/> at <see cref="ZstdJobFrames.Independent"/>, each job is a frame of
     /// its own instead, the one <see cref="Compress"/> writes of the job's section: the result is those
     /// frames one after the other, which <see cref="ZstdDecompressor.DecompressAsync"/> decodes on
-    /// several threads, for 0.1% to 0.3% more bytes (silesia at levels 1 to 9).
+    /// several threads, for 0.1% to 0.3% more bytes (silesia at levels 1 to 9). A decoder of a single
+    /// frame reads the first section only (see <see cref="ZstdJobFrames.Independent"/>).
     /// </para>
     /// </remarks>
     /// <exception cref="ArgumentException">

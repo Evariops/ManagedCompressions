@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -107,6 +108,38 @@ public sealed class IndependentJobFramesTests
             await stream.CopyToAsync(streamed, TestContext.Current.CancellationToken);
             Assert.True(streamed.ToArray().AsSpan().SequenceEqual(content));
         }
+    }
+
+    /// <summary>
+    /// What reads a single frame stops after the first job's section, reported done: the content is read by
+    /// going on after the bytes consumed.
+    /// </summary>
+    [Fact]
+    public async Task Decompress_reads_a_section_a_call()
+    {
+        byte[] content = DataKinds.Generate("text", 1_500_000, seed: 6);
+        var compressor = new ZstdCompressor(3) { JobFrames = ZstdJobFrames.Independent, JobSizeOverride = 512 << 10 };
+        byte[] frames = new byte[ZstdCompressor.GetMaxCompressedLength(content.Length) + 4096];
+        int size = await compressor.CompressAsync(content, frames, 3, TestContext.Current.CancellationToken);
+
+        Assert.True(ZstdDecompressor.TryGetFrameContentSize(frames.AsSpan(0, size), out ulong declared));
+        Assert.Equal(512UL << 10, declared);
+        byte[] decoded = new byte[content.Length];
+        var decompressor = new ZstdDecompressor();
+        int calls = 0;
+        int read = 0;
+        int written = 0;
+        while (read < size)
+        {
+            Assert.Equal(OperationStatus.Done, decompressor.Decompress(frames.AsSpan(read, size - read), decoded.AsSpan(written), out int consumed, out int count));
+            Assert.Equal(Math.Min(512 << 10, content.Length - written), count);
+            read += consumed;
+            written += count;
+            calls++;
+        }
+
+        Assert.Equal(3, calls);
+        Assert.True(decoded.AsSpan().SequenceEqual(content));
     }
 
     /// <summary>One job at a time, a few, and the default degree (-1).</summary>

@@ -273,11 +273,14 @@ var decompressor = new ZstdDecompressor();
 int size = await decompressor.DecompressAsync(compressed.AsMemory(0, length), content, maxDegreeOfParallelism: 8);
 ```
 
-Each job is then the frame `Compress` writes of its section, with its content size: a standard
-Zstandard stream that any decoder reads, 0.1% to 0.3% larger on silesia at levels 1 to 9. When every
-frame of a source declares its size, as libzstd's one-shot frames do, `DecompressAsync` decodes them at
-once, each into its place. On a Ryzen 9 7950X, independent frames of silesia decode 7.5x faster on 8
-threads than on one at level 1, and 6.9x at level 3.
+Each job is then the frame `Compress` writes of its section, with its content size, 0.1% to 0.3% larger
+in all on silesia at levels 1 to 9. `DecompressAsync`, `ZstdStream`, the `zstd` tool and libzstd's
+`ZSTD_decompress` read the frames to the last; `Decompress` decodes one frame a call, so it returns `Done`
+after the first section, and `TryGetFrameContentSize` gives that section's size.
+
+When every frame of a source declares its size, as libzstd's one-shot frames do, `DecompressAsync`
+decodes them at once, each into its place. On a Ryzen 9 7950X, independent frames of silesia decode 7.5x
+faster on 8 threads than on one at level 1, and 6.9x at level 3.
 
 Errors are those of decoding the frames one after the other, on one thread.
 
