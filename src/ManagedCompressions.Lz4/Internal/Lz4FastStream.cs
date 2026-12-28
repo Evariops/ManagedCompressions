@@ -66,6 +66,9 @@ internal sealed unsafe class Lz4FastStream
     private readonly uint[] _tableArray = GC.AllocateArray<uint>(HashSizeU32, pinned: true);
     private readonly uint* _hashTable;
 
+    /// <summary>The bytes its table takes.</summary>
+    public long TableSize => TableBytes;
+
     /// <summary>The one-shot loop's cold state, for <see cref="CompressFastReset"/>'s large blocks.</summary>
     private readonly Lz4FastEncoder.Cold[] _cold = GC.AllocateArray<Lz4FastEncoder.Cold>(1, pinned: true);
 
