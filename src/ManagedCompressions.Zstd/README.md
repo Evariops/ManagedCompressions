@@ -138,6 +138,7 @@ var compressor = new ZstdCompressor(new ZstdCompressionOptions
 | `WriteContentSize` | `ZSTD_c_contentSizeFlag` | whether the header declares the content size; without it, it holds the window |
 | `WriteDictionaryId` | `ZSTD_c_dictIDFlag` | whether the header names a zstd-format dictionary |
 | `Dictionary` | `ZSTD_CCtx_refCDict` | as the dictionary constructor takes it, prepared at the level |
+| `PreparedDictionary` | `ZSTD_CCtx_refCDict` | a `ZstdDictionary`, shared with other codecs; the frames take its level rather than `Level`; not with `Dictionary` |
 | `Experimental` | | as the experimental constructor takes it; not with a dictionary |
 
 ### Streaming compression
@@ -253,7 +254,8 @@ int size = await decompressor.DecompressAsync(compressed, content, maxDegreeOfPa
 `DecompressAsync` decodes one large frame, whatever wrote it, on up to four threads: the calling thread
 executes its blocks in order, and the others read them ahead, literals and sequences. More threads add
 nothing. Nor do two, for a content of less than 512 KiB or one made of long matches, which decodes at
-several GB/s as it is. A checksum is verified on one more thread.
+several GB/s as it is. A checksum is verified on one more thread. Without a degree, the most is the
+machine's processor count; 1 keeps the call on its thread.
 
 The files of silesia in one frame, 212 MB, at levels 1, 3 and 9 (x64, a Xeon at 2.8 GHz with 4 cores,
 .NET 11.0.1), against one thread and against libzstd, which decodes a frame on one. Each figure is the
@@ -347,6 +349,9 @@ The limitations are these:
 | compression, silesia.tar | 0.96–1.07× | 0.97–1.01× |
 | compression, small records | 0.87–1.00× | 0.89–0.98× |
 | compression, small records with a dictionary | 0.87–1.26× | 0.95–1.00× |
+
+**These figures predate 0.6.0**, whose compressor and decoder are faster in most cases, and have yet to be
+measured again.
 
 The ranges span compression levels 1 to 19. The reference here is libzstd built from source with Apple
 clang 21 at `-O3`, which decompresses some 20 % faster than the libzstd NativeCompressions and .NET ship:

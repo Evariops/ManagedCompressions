@@ -216,7 +216,8 @@ On an AMD Ryzen 9 7950X (x64, .NET 11), against liblzma 5.8.5 built from xz-util
 buffer calls, the same bytes on both sides
 ([`bench/results/x64/linux/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/linux/levels.md)).
 liblzma is built with GCC under Linux, as distributions generally ship it. The arm64 machine has yet to
-measure them.
+measure them. **The speeds of this page predate 0.6.0**, whose decoder is faster, and have yet to be measured
+again.
 
 | | Preset 0 | 1 | 3 | 6 | 9 |
 |:--|--:|--:|--:|--:|--:|
@@ -228,6 +229,9 @@ measure them.
 **Decompression runs at two thirds of liblzma's speed** on x64, where GCC and Clang compile the decoder
 liblzma has in assembly. MSVC does not: against a liblzma it built, under Windows, the same decoder runs
 at 0.90 to 0.93× on silesia.tar.
+
+**Very repetitive content**, such as long runs of zeros, compresses some 3 to 4 times more slowly with 0.6.0
+than with 0.5.0 at presets 4 and 6.
 
 A compressor keeps its tables from one input to the next, where `lzma_stream_buffer_encode` makes and
 clears them at every call: on records of 800 bytes, compression runs 1.7× to 22× as fast. The decoder

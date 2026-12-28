@@ -84,7 +84,8 @@ codes.
 ## Performance
 
 Managed speed divided by native speed on silesia.tar (211 MB), one thread, .NET 11, across the levels
-measured. Above 1.00× the managed code is faster.
+measured. Above 1.00× the managed code is faster. **These figures predate 0.6.0**, which is faster in most
+cases, and have yet to be measured again.
 
 | Codec | Against | Decompression | Compression |
 |:--|:--|--:|--:|

@@ -227,7 +227,8 @@ whole destination, and ManagedCompressions.Brotli takes advantage of both:
 ## Performance
 
 AMD Ryzen 9 7950X (x64), .NET 11, one thread. Native is the brotli 1.1.1 .NET ships. Each × is the managed
-throughput divided by the native one, paired round by round: above 1.00 is faster.
+throughput divided by the native one, paired round by round: above 1.00 is faster. **These figures predate
+0.6.0**, which is faster in most cases, and have yet to be measured again.
 
 The ratios depend on the allocator. brotli allocates its tables at every call, which costs little when
 the C library hands back memory it already has, as glibc usually does, and most of the time when it does
