@@ -66,7 +66,7 @@ categories:
         types: [refactor, test, chore, bench]
   - title: 'Other changes'
 
-change-template: '- $TITLE (#$NUMBER)'
+change-template: '- $CHANGE_TITLE ($CHANGE_REFERENCE)'
 change-title-escapes: '\<*_&' # markdown metacharacters in pull request titles
 
 template: |
