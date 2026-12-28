@@ -1,83 +1,66 @@
 using System;
-using System.IO;
-using System.Runtime.InteropServices;
+using System.Buffers.Binary;
+using NativeCompressions.Interop;
 
 namespace ManagedCompressions.Zstd.Tests.Support;
 
 /// <summary>
-/// libzstd 1.6.0 (tools/native-ref/build.sh) called one-shot, the semantics ManagedCompressions.Zstd
+/// libzstd 1.6.0 as NativeCompressions ships it, called one-shot, the semantics ManagedCompressions.Zstd
 /// mirrors: the fuzzing oracle. NativeZstd decodes with libzstd's streaming decoder, whose path
 /// applies rules the one-shot path does not (a window cap, a per-block size check), so on corrupted
 /// frames it would disagree for reasons that are not bugs.
 /// </summary>
-internal sealed unsafe class LibzstdOracle
+internal static unsafe class LibzstdOracle
 {
-    private readonly delegate* unmanaged<nint, byte*, nuint, byte*, nuint, nint, nuint> _decompressUsingDDict;
-    private readonly delegate* unmanaged<byte*, nuint, nuint> _findFrameCompressedSize;
-    private readonly delegate* unmanaged<nuint, uint> _isError;
-    private readonly delegate* unmanaged<byte*, nuint, nint> _createDDict;
-    private readonly delegate* unmanaged<nint> _createDCtx;
-
     /// <summary>
     /// This thread's decompression context, never freed (tests are short-lived): a context decodes
     /// one frame at a time, and the tests that ask the oracle run side by side.
     /// </summary>
     [ThreadStatic]
-    private static nint t_context;
-
-    private LibzstdOracle(nint library)
-    {
-        _createDCtx = (delegate* unmanaged<nint>)NativeLibrary.GetExport(library, "ZSTD_createDCtx");
-        _decompressUsingDDict = (delegate* unmanaged<nint, byte*, nuint, byte*, nuint, nint, nuint>)NativeLibrary.GetExport(library, "ZSTD_decompress_usingDDict");
-        _findFrameCompressedSize = (delegate* unmanaged<byte*, nuint, nuint>)NativeLibrary.GetExport(library, "ZSTD_findFrameCompressedSize");
-        _isError = (delegate* unmanaged<nuint, uint>)NativeLibrary.GetExport(library, "ZSTD_isError");
-        _createDDict = (delegate* unmanaged<byte*, nuint, nint>)NativeLibrary.GetExport(library, "ZSTD_createDDict");
-    }
-
-    private static readonly Lazy<LibzstdOracle?> Shared = new(Load);
-
-    /// <summary>The oracle, or null when the native reference has not been built.</summary>
-    public static LibzstdOracle? Instance => Shared.Value;
-
-    private static LibzstdOracle? Load()
-    {
-        string path = Path.Combine(TestData.RepositoryRoot, "tools", "native-ref", "out", "libzstd_ref" + (OperatingSystem.IsWindows() ? ".dll" : OperatingSystem.IsMacOS() ? ".dylib" : ".so"));
-        return File.Exists(path) && NativeLibrary.TryLoad(path, out nint library) ? new LibzstdOracle(library) : null;
-    }
+    private static ZSTD_DCtx_s* t_context;
 
     /// <summary>A digested dictionary for <see cref="Decompress"/>; never freed (tests are short-lived).</summary>
-    public nint CreateDictionary(ReadOnlySpan<byte> dictionary)
+    public static nint CreateDictionary(ReadOnlySpan<byte> dictionary)
     {
         fixed (byte* d = dictionary)
         {
-            return _createDDict(d, (nuint)dictionary.Length);
+            return (nint)ZstandardNativeMethods.ZSTD_createDDict(d, (nuint)dictionary.Length);
         }
     }
 
     /// <summary>
     /// Decodes exactly one frame: the first frame of <paramref name="source"/> as libzstd delimits it.
     /// </summary>
-    /// <returns>The content size, or -1 when libzstd refuses the frame.</returns>
-    public int Decompress(ReadOnlySpan<byte> source, Span<byte> destination, nint dictionary, out int frameSize)
+    /// <returns>
+    /// The content size, or -1 when libzstd refuses the frame. It refuses the formats before v0.8 here:
+    /// NativeCompressions builds libzstd with their decoders, which RFC 8878 does not define.
+    /// </returns>
+    public static int Decompress(ReadOnlySpan<byte> source, Span<byte> destination, nint dictionary, out int frameSize)
     {
         frameSize = 0;
+        if (source.Length >= 4 && BinaryPrimitives.ReadUInt32LittleEndian(source) is 0xFD2FB51E or >= 0xFD2FB522 and <= 0xFD2FB527)
+        {
+            return -1;
+        }
+
         fixed (byte* src = source)
         fixed (byte* dst = destination)
         {
-            nuint size = _findFrameCompressedSize(src, (nuint)source.Length);
-            if (_isError(size) != 0)
+            nuint size = ZstandardNativeMethods.ZSTD_findFrameCompressedSize(src, (nuint)source.Length);
+            if (ZstandardNativeMethods.ZSTD_isError(size) != 0)
             {
                 return -1;
             }
 
             frameSize = (int)size;
-            if (t_context == 0)
+            if (t_context == null)
             {
-                t_context = _createDCtx();
+                t_context = ZstandardNativeMethods.ZSTD_createDCtx();
             }
 
-            nuint result = _decompressUsingDDict(t_context, dst, (nuint)destination.Length, src, size, dictionary);
-            return _isError(result) != 0 ? -1 : (int)result;
+            nuint result = ZstandardNativeMethods.ZSTD_decompress_usingDDict(
+                t_context, dst, (nuint)destination.Length, src, size, (ZSTD_DDict_s*)dictionary);
+            return ZstandardNativeMethods.ZSTD_isError(result) != 0 ? -1 : (int)result;
         }
     }
 }
