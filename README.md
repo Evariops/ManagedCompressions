@@ -10,9 +10,10 @@ the packages trim, compile with Native AOT, and run wherever .NET runs on x64 or
 - **Upstream's bytes.** The compressors write exactly what libzstd 1.6.0, lz4 1.12.0, brotli 1.1.1 and
   liblzma 5.8.5 write, at every level. The decoders accept and refuse the same inputs, with a few
   documented exceptions. Differential tests against the native libraries check both.
-- **Fast.** Zstandard decompresses 1.3–1.5× as fast as native libzstd on arm64 and at 0.9× on x64. Brotli
-  and zlib decompress large inputs faster than the libraries .NET ships, LZ4 decompresses within 5 % of
-  lz4's speed, and XZ at two thirds of liblzma's ([performance](#performance)).
+- **Fast.** Zstandard decompresses 1.2–1.5× as fast as native libzstd on arm64 and at 0.9× on x64. Brotli
+  and zlib decompress large inputs faster than the libraries .NET ships, LZ4 at lz4's speed or a little
+  faster on arm64 and within 5 % of it on x64, and XZ 1.15× as fast as liblzma on arm64, at two thirds of its
+  speed on x64 ([performance](#performance)).
 - **No allocation once warm.** A reused compressor or decompressor allocates nothing per call: its
   buffers grow to the largest input it has seen, then stay.
 - **Built for untrusted input.** Bounded memory, continuous fuzzing, and every buffer tested against
@@ -84,21 +85,24 @@ codes.
 ## Performance
 
 Managed speed divided by native speed on silesia.tar (211 MB), one thread, .NET 11, across the levels
-measured. Above 1.00× the managed code is faster. **These figures predate 0.6.0**, which is faster in most
-cases, and have yet to be measured again.
+measured. Above 1.00× the managed code is faster. The arm64 figures are those of the code after 0.6.0, faster
+there than 0.6.0. **The x64 ones predate 0.6.0**, which is faster in most cases, and have yet to be measured
+again.
 
-| Codec | Against | Decompression | Compression |
-|:--|:--|--:|--:|
-| Zstandard | libzstd 1.6.0 on x64, 1.5.7 on arm64 | 1.3–1.5× arm64, 0.89–0.91× x64 | 0.96–1.08× |
-| LZ4 | lz4 1.11.1 on x64, 1.10.0 on arm64 | 0.95–1.04× | 0.88–1.00× |
-| Brotli | the brotli .NET ships | 1.01–1.24× | 0.93–1.23× |
-| XZ | liblzma 5.8.5, built with GCC | 0.66–0.67× | 1.01–1.42× |
-| zlib | zlib-ng, the zlib .NET ships | 1.09–1.19× | 0.74–0.93× |
+| Codec | Against | Decompression, arm64 | x64 | Compression, arm64 | x64 |
+|:--|:--|--:|--:|--:|--:|
+| Zstandard | libzstd 1.6.0 | 1.17–1.34× | 0.89–0.91× | 0.97–1.07× | 0.98–1.05× |
+| LZ4 | lz4 1.11.1, NativeCompressions' build | 1.14–1.16× | 0.95–0.98× | 1.06–1.27× | 0.92–0.99× |
+| LZ4 | lz4 1.12.0, built from source | 1.06–1.07× | | 1.00–1.24× | |
+| Brotli | the brotli .NET ships | 1.14–1.37× | 1.01–1.24× | 1.00–1.29× | 0.93–1.23× |
+| XZ | liblzma 5.8.5, built from source | 1.14–1.18× | 0.66–0.67× | 1.13–1.41× | 1.01–1.42× |
+| zlib | zlib-ng, the zlib .NET ships | 1.49–1.55× | 1.09–1.19× | 1.04–1.74× | 0.74–0.93× |
 
-On small records, where each call's fixed cost dominates, the ratios spread: Zstandard compresses up to
-1.4× as fast, zlib 1.8×, XZ 22×, and Brotli from 0.8× to 38× by quality. Measured on an AMD Ryzen 9 7950X
-under Linux and an Apple M4 Pro (Brotli, XZ and zlib on the first only so far). Under Windows some ratios
-differ, because the native libraries are built otherwise. Every level, workload and caveat is in
+On small records, where each call's fixed cost dominates, the ratios spread. On arm64, Zstandard compresses
+up to 1.6× as fast, zlib 2.3×, XZ 8.6×, and Brotli from 1.2× to 1.9× by quality, but LZ4's levels 3 to 9 run
+at 0.95×; on x64, up to 1.3×, 1.8×, 22×, and from 0.8× to 38×. Measured on an Apple M4 Pro under macOS and an
+AMD Ryzen 9 7950X under Linux.
+Under Windows some ratios differ, because the native libraries are built otherwise. Every level, workload and caveat is in
 [docs/performance.md](https://github.com/Evariops/ManagedCompressions/blob/main/docs/performance.md).
 
 ## Requirements

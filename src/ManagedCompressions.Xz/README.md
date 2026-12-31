@@ -212,26 +212,32 @@ var decompressor = new XzDecompressor(new XzDecompressionOptions
 
 ## Performance
 
-On an AMD Ryzen 9 7950X (x64, .NET 11), against liblzma 5.8.5 built from xz-utils' sources through its
-buffer calls, the same bytes on both sides
-([`bench/results/x64/linux/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/linux/levels.md)).
-liblzma is built with GCC under Linux, as distributions generally ship it. The arm64 machine has yet to
-measure them. **The speeds of this page predate 0.6.0**, whose decoder is faster, and have yet to be measured
-again.
+On an Apple M4 Pro (arm64, macOS) and an AMD Ryzen 9 7950X (x64, Linux), .NET 11, against liblzma 5.8.5
+built from xz-utils' sources through its buffer calls, the same bytes on both sides
+([arm64](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/arm64/levels.md) and
+[x64](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/linux/levels.md) results).
+liblzma is built with Apple clang under macOS, and with GCC under Linux, as distributions generally ship it.
+The arm64 figures are 0.6.0's. **The x64 ones predate 0.6.0**, whose decoder is faster, and have yet to be
+measured again.
 
-| | Preset 0 | 1 | 3 | 6 | 9 |
-|:--|--:|--:|--:|--:|--:|
-| Compression, silesia.tar | **1.42×** | **1.25×** | 1.08× | 1.01× | 1.01× |
-| Compression, 64 KiB pages | **1.44×** | **1.19×** | **1.21×** | 1.03× | **1.35×** |
-| Decompression, silesia.tar | 0.67× | 0.66× | 0.66× | 0.66× | 0.67× |
-| Decompression, 64 KiB pages | 0.67× | 0.67× | 0.67× | 0.66× | 0.71× |
+| | | Preset 0 | 1 | 3 | 6 | 9 |
+|:--|:--|--:|--:|--:|--:|--:|
+| Compression, silesia.tar | arm64 | **1.21×** | **1.25×** | **1.41×** | **1.13×** | **1.18×** |
+|  | x64 | **1.42×** | **1.25×** | 1.08× | 1.01× | 1.01× |
+| Compression, 64 KiB pages | arm64 | **1.28×** | **1.23×** | **1.16×** | 0.96× | 0.96× |
+|  | x64 | **1.44×** | **1.19×** | **1.21×** | 1.03× | **1.35×** |
+| Decompression, silesia.tar | arm64 | **1.14×** | **1.17×** | **1.18×** | **1.17×** | **1.18×** |
+|  | x64 | 0.67× | 0.66× | 0.66× | 0.66× | 0.67× |
+| Decompression, 64 KiB pages | arm64 | **1.15×** | **1.15×** | **1.16×** | **1.14×** | **1.14×** |
+|  | x64 | 0.67× | 0.67× | 0.67× | 0.66× | 0.71× |
 
 **Decompression runs at two thirds of liblzma's speed** on x64, where GCC and Clang compile the decoder
 liblzma has in assembly. MSVC does not: against a liblzma it built, under Windows, the same decoder runs
 at 0.90 to 0.93× on silesia.tar.
 
 A compressor keeps its tables from one input to the next, where `lzma_stream_buffer_encode` makes and
-clears them at every call: on records of 800 bytes, compression runs 1.7× to 22× as fast. The decoder
+clears them at every call: on records of 800 bytes, compression runs 1.9× to 8.6× as fast on arm64, and 1.7×
+to 22× on x64. The decoder
 decodes the bits of a literal, a length or a distance without branches, one after the other rather than in
 a loop, the next symbol's kind being the only guess the processor makes, and the CRC-64 folds 64 bytes a
 step by carry-less multiplications (PCLMULQDQ, PMULL).
