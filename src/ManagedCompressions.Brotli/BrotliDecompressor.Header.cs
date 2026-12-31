@@ -77,7 +77,7 @@ public sealed unsafe partial class BrotliDecompressor
     internal const int WideRootContentPerCode = 1024;
 
     /// <summary>The width of the insert-and-copy codes' root tables.</summary>
-    internal const int CommandRootBits = 8;
+    internal const int CommandRootBits = StaticCommandCode.RootBits;
 
     /// <summary>The width of the distance codes' root tables.</summary>
     internal const int DistanceRootBits = 8;
@@ -303,6 +303,11 @@ public sealed unsafe partial class BrotliDecompressor
     {
         int maxTableSize = group.MaxTableSize(alphabetSizeLimit);
         group.ReserveTrees(count);
+        if (IsStaticCommandCode(group, count))
+        {
+            return BrotliError.None;
+        }
+
         int used = 0;
         for (int i = 0; i < count; i++)
         {
@@ -321,6 +326,21 @@ public sealed unsafe partial class BrotliDecompressor
         }
 
         return BrotliError.None;
+    }
+
+    /// <summary>
+    /// Whether the next code is brotli's static one, the only one of the command group: read, its root is then
+    /// <see cref="StaticCommandCode.Table"/>, outside the group's codes, which only a group of one never moves.
+    /// </summary>
+    private bool IsStaticCommandCode(TreeGroup group, int count)
+    {
+        if (count != 1 || group != _commandGroup || !StaticCommandCode.TryRead(ref _br))
+        {
+            return false;
+        }
+
+        group.Trees[0] = (nint)StaticCommandCode.Table;
+        return true;
     }
 
     /// <summary>

@@ -99,6 +99,22 @@ internal static unsafe class BitWriter
     /// </summary>
     public static void CombineLiteralCodes(byte* depth, ushort* bits, ulong* codes)
     {
+        // By halves where that is the width of a vector: .NET shuffles a wider one there a byte at a time.
+        if (!Vector256.IsHardwareAccelerated)
+        {
+            Vector128<byte> firstFour = Vector128.Create((byte)0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+            Vector128<byte> lastFour = Vector128.Create((byte)4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+            for (int i = 0; i < 256; i += 8)
+            {
+                Vector128<ushort> eight = Vector128.Load(bits + i);
+                Vector128<byte> depths = Vector128.CreateScalar(Unsafe.ReadUnaligned<ulong>(depth + i)).AsByte();
+                CombineFour(Vector128.WidenLower(eight), Vector128.Shuffle(depths, firstFour).AsUInt32(), codes + i);
+                CombineFour(Vector128.WidenUpper(eight), Vector128.Shuffle(depths, lastFour).AsUInt32(), codes + i + 4);
+            }
+
+            return;
+        }
+
         Vector256<byte> fourTimes = Vector256.Create((byte)0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 23, 23, 23, 23);
         for (int i = 0; i < 256; i += 8)
         {
@@ -107,6 +123,14 @@ internal static unsafe class BitWriter
             (Vector256.WidenLower(b) | (Vector256.WidenLower(d) << 32)).Store(codes + i);
             (Vector256.WidenUpper(b) | (Vector256.WidenUpper(d) << 32)).Store(codes + i + 4);
         }
+    }
+
+    /// <summary>Four of <see cref="CombineLiteralCodes"/>'s, from their bits and their depths.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CombineFour(Vector128<uint> bits, Vector128<uint> depths, ulong* codes)
+    {
+        (Vector128.WidenLower(bits) | (Vector128.WidenLower(depths) << 32)).Store(codes);
+        (Vector128.WidenUpper(bits) | (Vector128.WidenUpper(depths) << 32)).Store(codes + 2);
     }
 
     /// <summary>

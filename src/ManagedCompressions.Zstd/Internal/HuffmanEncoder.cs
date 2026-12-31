@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using ManagedCompressions.Internal;
 
 namespace ManagedCompressions.Zstd.Internal;
@@ -165,12 +166,51 @@ internal static unsafe class HuffmanEncoder
             return present;
         }
 
+        if (AdvSimd.Arm64.IsSupported && symbols >= 16)
+        {
+            if (symbols >= 64)
+            {
+                Vector128<byte> low = AdvSimd.Arm64.AddPairwise(Present16(count), Present16(count + 16));
+                Vector128<byte> high = AdvSimd.Arm64.AddPairwise(Present16(count + 32), Present16(count + 48));
+                low = AdvSimd.Arm64.AddPairwise(low, high);
+                return AdvSimd.Arm64.AddPairwise(low, low).AsUInt64().ToScalar();
+            }
+
+            // Sixteen at a time, the last ones over some of those before them.
+            for (uint i = 0; i < symbols; i += 16)
+            {
+                uint from = Math.Min(i, symbols - 16);
+                Vector128<byte> bits = Present16(count + from);
+                bits = AdvSimd.Arm64.AddPairwise(bits, bits);
+                bits = AdvSimd.Arm64.AddPairwise(bits, bits);
+                present |= (ulong)AdvSimd.Arm64.AddPairwise(bits, bits).AsUInt16().ToScalar() << (int)from;
+            }
+
+            return present;
+        }
+
         for (uint i = 0; i < Math.Min(symbols, 64); i++)
         {
             present |= (count[i] != 0 ? 1UL : 0UL) << (int)i;
         }
 
         return present;
+    }
+
+    /// <summary>
+    /// <see cref="Present"/>'s bits of sixteen symbols, in a byte each, for pairwise additions to gather: arm64 has
+    /// no instruction for the most significant bits.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> Present16(uint* count)
+    {
+        Vector128<uint> first = Vector128.Load(count);
+        Vector128<uint> second = Vector128.Load(count + 4);
+        Vector128<uint> third = Vector128.Load(count + 8);
+        Vector128<uint> fourth = Vector128.Load(count + 12);
+        Vector128<ushort> low = AdvSimd.Arm64.UnzipEven(AdvSimd.CompareTest(first, first).AsUInt16(), AdvSimd.CompareTest(second, second).AsUInt16());
+        Vector128<ushort> high = AdvSimd.Arm64.UnzipEven(AdvSimd.CompareTest(third, third).AsUInt16(), AdvSimd.CompareTest(fourth, fourth).AsUInt16());
+        return AdvSimd.Arm64.UnzipEven(low.AsByte(), high.AsByte()) & Vector128.Create(0x8040201008040201UL).AsByte();
     }
 
     /// <summary>
@@ -182,11 +222,10 @@ internal static unsafe class HuffmanEncoder
     /// (clang keeps libzstd's totals in a register; the JIT does not).
     /// </remarks>
     /// <returns>The number of symbols that have a count.</returns>
-    private static int Sort(Node* nodes, uint* count, uint maxSymbolValue, RankPosition* rankPosition)
+    private static int Sort(Node* nodes, uint* count, uint maxSymbolValue, RankPosition* rankPosition, ulong* present)
     {
         uint maxSymbolValue1 = maxSymbolValue + 1;
         Unsafe.InitBlockUnaligned(rankPosition, 0, (uint)(sizeof(RankPosition) * RankPositionTableSize));
-        ulong* present = stackalloc ulong[HuffmanTable.MaxSymbols / 64];
         for (uint first = 0; first < maxSymbolValue1; first += 64)
         {
             ulong symbols = Present(count + first, maxSymbolValue1 - first);
@@ -313,6 +352,19 @@ internal static unsafe class HuffmanEncoder
         }
 
         nodes0[0].Count = 1u << 31; // a barrier below the first symbol
+
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            // With a branch: arm64 guesses it well enough, and without one each choice waits for the one before.
+            while (nodeNb <= nodeRoot)
+            {
+                int first = nodes[lowS].Count < nodes[lowN].Count ? lowS-- : lowN++;
+                int second = nodes[lowS].Count < nodes[lowN].Count ? lowS-- : lowN++;
+                nodes[nodeNb].Count = nodes[first].Count + nodes[second].Count;
+                nodes[first].Parent = nodes[second].Parent = (ushort)nodeNb;
+                nodeNb++;
+            }
+        }
 
         while (nodeNb <= nodeRoot)
         {
@@ -482,7 +534,8 @@ internal static unsafe class HuffmanEncoder
         RankPosition* rankPosition = stackalloc RankPosition[RankPositionTableSize];
         Node* nodes = nodes0 + 1;
 
-        int nonNullRank = Sort(nodes, count, maxSymbolValue, rankPosition) - 1;
+        ulong* present = stackalloc ulong[HuffmanTable.MaxSymbols / 64];
+        int nonNullRank = Sort(nodes, count, maxSymbolValue, rankPosition, present) - 1;
         BuildTree(nodes, nonNullRank);
         maxNbBits = SetMaxHeight(nodes, (uint)nonNullRank, maxNbBits);
         if (maxNbBits > HuffmanTable.MaxTableLog)
@@ -514,6 +567,25 @@ internal static unsafe class HuffmanEncoder
         for (int n = 0; n <= nonNullRank; n++)
         {
             elements[nodes[n].Symbol] = nodes[n].NbBits;
+        }
+
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            // The symbols that have a code alone: the count of those that have none is read just after it is written.
+            for (int first = 0; first < alphabetSize; first += 64)
+            {
+                for (ulong symbols = present[first / 64]; symbols != 0; symbols &= symbols - 1)
+                {
+                    int n = first + BitOperations.TrailingZeroCount(symbols);
+                    int nbBits = HuffmanCTable.NbBits(elements[n]);
+                    ulong code = valuePerRank[nbBits]++;
+                    elements[n] |= code << (64 - nbBits);
+                }
+            }
+
+            table.TableLog = (int)maxNbBits;
+            table.MaxSymbolValue = (int)maxSymbolValue;
+            return maxNbBits;
         }
 
         // Without a branch on the symbols that have no code: shifted out in two steps, theirs is 0.

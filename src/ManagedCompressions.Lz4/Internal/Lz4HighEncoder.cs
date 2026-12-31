@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using ManagedCompressions.Internal;
 using static ManagedCompressions.Lz4.Internal.Lz4Common;
 
@@ -592,6 +593,23 @@ internal sealed unsafe partial class Lz4HighEncoder
         byte* bytes = _prefixStart - _prefixIndex;
         uint target = (uint)(ip - _prefixStart) + _prefixIndex;
         uint index = _nextToUpdate;
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            // Four positions whose links are in a row in the table, whose size is a multiple of four.
+            for (; index % 4 != 0 && index < target; index++)
+            {
+                Link(hashTable, chainTable, index, Read32(bytes + index));
+            }
+
+            Vector128<uint> indexes = Vector128.Create(index) + Vector128<uint>.Indices;
+            Vector128<uint> four = Vector128.Create(4u);
+            for (; index + 4 < target; index += 4)
+            {
+                LinkFour(hashTable, chainTable, index, indexes, Read64(bytes + index));
+                indexes += four;
+            }
+        }
+
         for (; index + 4 < target; index += 4)
         {
             // Four positions from one load, which reads the last byte of a fifth.
@@ -609,6 +627,35 @@ internal sealed unsafe partial class Lz4HighEncoder
 
         _nextToUpdate = target;
     }
+
+    /// <summary>
+    /// <see cref="Link"/> of four positions from <paramref name="index"/>, a multiple of four, the
+    /// <paramref name="indexes"/>, by the <paramref name="eight"/> bytes there: the table one after the other, as
+    /// two may have the same hash, then their distances at once, limited by a narrowing that saturates.
+    /// </summary>
+    /// <remarks>The table is read into integer registers: into the lanes of a vector, between the writes, it took longer than <see cref="Link"/>.</remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void LinkFour(uint* hashTable, ushort* chainTable, uint index, Vector128<uint> indexes, ulong eight)
+    {
+        nuint first = Replace(hashTable, (nuint)eight, index);
+        nuint second = Replace(hashTable, (nuint)(eight >> 8), index + 1);
+        nuint third = Replace(hashTable, (nuint)(eight >> 16), index + 2);
+        nuint fourth = Replace(hashTable, (nuint)(eight >> 24), index + 3);
+        Debug.Assert(MaxDistance == ushort.MaxValue, "the distance the narrowing limits to");
+        Vector128<uint> before = Vector128.Create((ulong)(first | (second << 32)), third | (fourth << 32)).AsUInt32();
+        AdvSimd.ExtractNarrowingSaturateLower(indexes - before).Store(chainTable + (index & ChainMask));
+    }
+
+    /// <summary>The last position with the hash of the first four of <paramref name="bytes"/>, now <paramref name="index"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static nuint Replace(uint* hashTable, nuint bytes, uint index)
+    {
+        nuint hash = Hash((uint)bytes);
+        nuint last = hashTable[hash];
+        hashTable[hash] = index;
+        return last;
+    }
+
     /// <summary>Links a position to the last one with the hash of its four <paramref name="bytes"/>.</summary>
     /// <remarks>
     /// The distance is limited to <see cref="MaxDistance"/>, all ones in 16 bits, without a branch: in a small

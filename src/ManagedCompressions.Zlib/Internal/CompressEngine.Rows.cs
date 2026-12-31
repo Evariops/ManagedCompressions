@@ -2,6 +2,7 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 using ManagedCompressions.Internal;
 
@@ -418,12 +419,35 @@ internal sealed unsafe partial class CompressEngine
                 PushEight(row + 24, out8);
             }
         }
+        else if (AdvSimd.IsSupported)
+        {
+            Vector128<uint> out4 = PushSixteen(row, Vector128.Create(entry));
+            if (twice)
+            {
+                PushSixteen(row + 16, out4);
+            }
+        }
         else
         {
             int others = (twice ? 2 * RowEntries : RowEntries) - 1;
             new ReadOnlySpan<uint>(row, others).CopyTo(new Span<uint>(row + 1, others));
             *row = entry;
         }
+    }
+
+    /// <summary>Sixteen entries moved by one place, the last of <paramref name="before"/> at theirs: the last four as they were.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<uint> PushSixteen(uint* entries, Vector128<uint> before)
+    {
+        Vector128<uint> first = Vector128.Load(entries);
+        Vector128<uint> second = Vector128.Load(entries + 4);
+        Vector128<uint> third = Vector128.Load(entries + 8);
+        Vector128<uint> fourth = Vector128.Load(entries + 12);
+        AdvSimd.ExtractVector128(before, first, 3).Store(entries);
+        AdvSimd.ExtractVector128(first, second, 3).Store(entries + 4);
+        AdvSimd.ExtractVector128(second, third, 3).Store(entries + 8);
+        AdvSimd.ExtractVector128(third, fourth, 3).Store(entries + 12);
+        return fourth;
     }
 
     /// <summary>Eight entries moved by one place, the first of <paramref name="before"/> at theirs: the eight as they were, the last one first.</summary>
