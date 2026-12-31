@@ -11,7 +11,8 @@ fully managed C#.
   logarithm otherwise on Windows than on Linux and macOS, which changes a few streams, and so does this one.
 - Its decompressor accepts and refuses the streams brotli 1.1.1 does, and reports why it refuses one
   with brotli's own error codes.
-- Both keep up with the brotli .NET ships (see [Performance](#performance)). On the Silesia corpus the
+- Both keep up with the brotli .NET ships (see [Performance](#performance)). On arm64, the decompressor is 1.1
+  to 1.4× as fast on the Silesia corpus, and the compressor 1.0 to 2.1×, but for quality 0, at 0.98×. On x64, on the same corpus, the
   decompressor is up to 1.25× as fast under Linux and 1.37× under Windows, and the compressor runs at 0.9
   to 1.2× of brotli's speed under Linux and at 1.0 to 1.3× under Windows. On JSON records of 800 bytes,
   both run at 0.8 to 1.1× under Linux, but for quality 9, 38× as fast, and faster than brotli at every
@@ -226,9 +227,30 @@ whole destination, and ManagedCompressions.Brotli takes advantage of both:
 
 ## Performance
 
-AMD Ryzen 9 7950X (x64), .NET 11, one thread. Native is the brotli 1.1.1 .NET ships. Each × is the managed
-throughput divided by the native one, paired round by round: above 1.00 is faster. **These figures predate
-0.6.0**, which is faster in most cases, and have yet to be measured again.
+Apple M4 Pro (arm64) and AMD Ryzen 9 7950X (x64), .NET 11, one thread. Native is the brotli 1.1.1 .NET ships.
+Each × is the managed throughput divided by the native one, paired round by round: above 1.00 is faster. The
+arm64 figures are those of the code after 0.6.0, faster there than 0.6.0. **The x64 ones predate 0.6.0**, which is faster in most cases, and have yet to be
+measured again.
+
+### On arm64, under macOS
+
+The Silesia sample is 1 MiB every 16 MiB of silesia.tar, 13.6 MB, in one stream; the records are 500 of 800
+bytes, each a stream, and their figures the medians of three processes. The intervals and the speeds in MB/s
+are in
+[`bench/results/arm64/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/arm64/levels.md).
+
+| Compression | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| Silesia sample | 0.98× | **1.30×** | 1.07× | 1.04× | 1.05× | **1.17×** | **1.37×** | **1.73×** | **1.64×** | **1.58×** | **1.59×** | **2.07×** |
+| JSON records | **1.20×** | **1.22×** | **1.44×** | **1.59×** | **1.55×** | **1.38×** | **1.36×** | **1.33×** | **1.35×** | **1.35×** | **1.46×** | **1.91×** |
+
+| Decompression | 1 | 4 | 5 | 9 | 11 |
+|:--|--:|--:|--:|--:|--:|
+| silesia.tar, one stream | **1.34×** | **1.37×** | **1.24×** | **1.26×** | **1.14×** |
+| silesia.tar, 64 KiB pages | **1.33×** | **1.27×** | **1.24×** | **1.24×** | **1.21×** |
+| JSON records | **1.22×** | **1.12×** | 1.09× | 1.09× | **1.10×** |
+
+### On x64
 
 The ratios depend on the allocator. brotli allocates its tables at every call, which costs little when
 the C library hands back memory it already has, as glibc usually does, and most of the time when it does

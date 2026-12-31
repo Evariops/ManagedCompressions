@@ -2,6 +2,7 @@ using System;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 
 namespace ManagedCompressions.Brotli.Internal;
 
@@ -67,9 +68,9 @@ internal readonly unsafe struct BucketTags : IBucketTags
             // The ring repeated over 64 bits, then rotated to put its newest entry first.
             found = ringMask switch
             {
-                15 => Vector256.Equals(Vector256.Load(tags) & Vector256.Create(mask), Vector256.Create(tag)).ExtractMostSignificantBits() * 0x0001000100010001UL,
+                15 => Find16(tags, tag, mask) * 0x0001000100010001UL,
                 31 => Find32(tags, tag, mask) * 0x0000000100000001UL,
-                _ => Find32(tags, tag, mask) | (Find32(tags + 32, tag, mask) << 32),
+                _ => Find64(tags, tag, mask),
             };
             found = BitOperations.RotateRight(found, (int)top);
         }
@@ -78,7 +79,7 @@ internal readonly unsafe struct BucketTags : IBucketTags
             // The newest entry's 64, less those above it.
             nuint newest = (top - 1) & ringMask;
             ushort* part = tags + (newest & ~(nuint)63);
-            found = (Find32(part, tag, mask) | (Find32(part + 32, tag, mask) << 32)) << (int)(63 - (newest & 63));
+            found = Find64(part, tag, mask) << (int)(63 - (newest & 63));
             taken = Math.Min(taken, (newest & 63) + 1);
         }
 
@@ -86,8 +87,33 @@ internal readonly unsafe struct BucketTags : IBucketTags
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Find16(ushort* tags, ushort tag, ushort mask)
+    {
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            // A bit of its own for each entry, and their sum.
+            Vector128<ushort> masks = Vector128.Create(mask);
+            Vector128<ushort> wanted = Vector128.Create(tag);
+            Vector128<ushort> low = Vector128.Equals(Vector128.Load(tags) & masks, wanted) & Vector128.Create((ushort)0x1, 0x2, 0x4, 0x8, 0x10, 0x20, 0x40, 0x80);
+            Vector128<ushort> high = Vector128.Equals(Vector128.Load(tags + 8) & masks, wanted) & Vector128.Create((ushort)0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000);
+            return AdvSimd.Arm64.AddAcross(low | high).ToScalar();
+        }
+
+        return Vector256.Equals(Vector256.Load(tags) & Vector256.Create(mask), Vector256.Create(tag)).ExtractMostSignificantBits();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Find32(ushort* tags, ushort tag, ushort mask)
     {
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            Vector128<ushort> masks128 = Vector128.Create(mask);
+            Vector128<ushort> wanted128 = Vector128.Create(tag);
+            Vector128<byte> bits = AdvSimd.Arm64.AddPairwise(Bits16(tags, wanted128, masks128), Bits16(tags + 16, wanted128, masks128));
+            bits = AdvSimd.Arm64.AddPairwise(bits, bits);
+            return AdvSimd.Arm64.AddPairwise(bits, bits).AsUInt32().ToScalar();
+        }
+
         if (Vector512.IsHardwareAccelerated)
         {
             return Vector512.Equals(Vector512.Load(tags) & Vector512.Create(mask), Vector512.Create(tag)).ExtractMostSignificantBits();
@@ -98,5 +124,34 @@ internal readonly unsafe struct BucketTags : IBucketTags
         Vector256<ushort> low = Vector256.Equals(Vector256.Load(tags) & masks, wanted);
         Vector256<ushort> high = Vector256.Equals(Vector256.Load(tags + 16) & masks, wanted);
         return Vector256.Narrow(low, high).ExtractMostSignificantBits();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Find64(ushort* tags, ushort tag, ushort mask)
+    {
+        if (AdvSimd.Arm64.IsSupported)
+        {
+            Vector128<ushort> masks = Vector128.Create(mask);
+            Vector128<ushort> wanted = Vector128.Create(tag);
+            Vector128<byte> low = AdvSimd.Arm64.AddPairwise(Bits16(tags, wanted, masks), Bits16(tags + 16, wanted, masks));
+            Vector128<byte> high = AdvSimd.Arm64.AddPairwise(Bits16(tags + 32, wanted, masks), Bits16(tags + 48, wanted, masks));
+            low = AdvSimd.Arm64.AddPairwise(low, high);
+            return AdvSimd.Arm64.AddPairwise(low, low).AsUInt64().ToScalar();
+        }
+
+        return Find32(tags, tag, mask) | (Find32(tags + 32, tag, mask) << 32);
+    }
+
+    /// <summary>
+    /// The bit of each of sixteen entries, in a byte each, for pairwise additions to gather. Arm64 has no
+    /// instruction for the most significant bits, and .NET narrows a <see cref="Vector256{T}"/> there one
+    /// element at a time.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> Bits16(ushort* tags, Vector128<ushort> wanted, Vector128<ushort> masks)
+    {
+        Vector128<ushort> low = Vector128.Equals(Vector128.Load(tags) & masks, wanted);
+        Vector128<ushort> high = Vector128.Equals(Vector128.Load(tags + 8) & masks, wanted);
+        return AdvSimd.Arm64.UnzipEven(low.AsByte(), high.AsByte()) & Vector128.Create(0x8040201008040201UL).AsByte();
     }
 }

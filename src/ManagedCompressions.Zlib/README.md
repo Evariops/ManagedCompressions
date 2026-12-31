@@ -10,8 +10,8 @@ and gzip ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for .NET, in fully
   denser by a sixth or more at level 1.
 - Its decompressor accepts and refuses the streams zlib-ng's `inflate` does, the zlib .NET 10 and .NET 11
   ship, and reports why it refuses one with zlib-ng's own reason.
-- It decodes 1.0 to 1.2 times as fast as zlib-ng on large streams, and 1.25 to 1.6 times on small ones
-  ([Speed](#speed)).
+- It decodes 1.5 times as fast as zlib-ng on large streams on arm64 and 1.0 to 1.2 times on x64, and 1.25 to
+  1.8 times on small ones ([Speed](#speed)).
 - `CompressAsync` compresses one content on several threads, into one ordinary stream: 2.5 to 4.1 times
   as fast as zlib-ng on four threads.
 - Its stream decoder takes a stream in pieces of any size, into destinations of any size, with the same
@@ -251,6 +251,24 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
 
 ## Speed
 
+### On arm64
+
+Apple M4 Pro, .NET 11.0.1, macOS; one thread; `bench/ManagedCompressions.Bench`, its results in
+[`bench/results/arm64/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/arm64/levels.md),
+with the code after 0.6.0, faster there than 0.6.0. A codec kept from record to record against zlib-ng, the zlib .NET ships, each stream set up and
+ended in its call. × is the managed speed over zlib-ng's.
+
+| | Content | Level 1 | Level 2 | Level 4 | Level 6 | Level 9 |
+|:--|:--|--:|--:|--:|--:|--:|
+| Compression | silesia.tar, one stream | 1.74× | 1.04× | 1.19× | 1.19× | 1.38× |
+|  | silesia.tar in streams of 64 KiB | 1.61× | 1.14× | 1.14× | 1.09× | 1.27× |
+|  | GitHub's JSON records | 1.89× | 2.34× | 2.24× | 1.99× | 1.88× |
+| Decompression | silesia.tar, one stream | 1.49× | 1.51× | 1.53× | 1.53× | 1.55× |
+|  | silesia.tar in streams of 64 KiB | 1.48× | 1.50× | 1.51× | 1.52× | 1.53× |
+|  | GitHub's JSON records | 1.66× | 1.78× | 1.80× | 1.79× | 1.78× |
+
+The sizes are those of the tables below: the compressor writes the same streams on every machine.
+
 ### Compression
 
 AMD Ryzen 9 7950X (x64), .NET 11.0.1, Linux; one thread; `bench/ManagedCompressions.Bench`, its
@@ -314,8 +332,8 @@ kept from call to call, both given pieces and rooms of the same size:
 | 4 KiB | 0.96× | 0.95× | 0.90× |
 
 In rooms of 4 KiB, the careful loop decodes the last bytes of each, less than 1 % of the content.
-`ZlibCompressionStream` gives the decoder rooms of 64 KiB and more, whatever the size of its reads.
-arm64 is not measured yet.
+`ZlibCompressionStream` gives the decoder rooms of 64 KiB and more, whatever the size of its reads. These
+streaming tables, and `CompressAsync`'s, have yet to be measured on arm64.
 
 ## Security
 

@@ -179,6 +179,39 @@ With a content checksum, the second thread takes the checksum, and the blocks ar
 Content of 1 MiB in blocks of 64 KiB gains less: 2.0 to 2.5× in compression, 1.9 to 2.1× in decompression,
 on 4 threads, without a checksum.
 
+## Performance
+
+### On arm64
+
+Apple M4 Pro, macOS, .NET 11, one thread. × is the managed speed over lz4's: above 1.00 is faster. The figures
+are those of the code after 0.6.0. The compressor and lz4's high-compression state are kept from block to block.
+The records are 500 of 800 bytes, each a block.
+
+Against lz4 1.11.1, as NativeCompressions 1.3.5 ships it:
+
+| | Level 1 | 2 | 3 | 6 | 9 | 12 |
+|:--|--:|--:|--:|--:|--:|--:|
+| Compression, silesia.tar, one block | 1.06× | **1.27×** | **1.13×** | **1.11×** | **1.11×** | 1.06× |
+| Compression, 64 KiB pages | 1.00× | **1.12×** | **1.10×** | 1.09× | **1.12×** | 1.08× |
+| Compression, JSON records | **1.35×** | 1.03× | 0.95× | 0.95× | 0.96× | **1.30×** |
+| Decompression, silesia.tar, one block | **1.14×** | **1.16×** | **1.16×** | **1.15×** | **1.16×** | **1.15×** |
+| Decompression, 64 KiB pages | **1.14×** | **1.13×** | **1.14×** | **1.13×** | **1.13×** | **1.13×** |
+| Decompression, JSON records | **1.39×** | **1.44×** | **1.50×** | **1.46×** | **1.47×** | **1.48×** |
+
+Against lz4 1.12.0 built from its sources with Apple clang 21, which decompresses faster than that build:
+
+| | Level 1 | 2 | 3 | 6 | 9 | 12 |
+|:--|--:|--:|--:|--:|--:|--:|
+| Compression, silesia.tar, one block | 1.07× | **1.24×** | 1.04× | 1.08× | 1.04× | 1.00× |
+| Compression, 64 KiB pages | 1.02× | 1.08× | 1.02× | 1.05× | 1.05× | 1.01× |
+| Compression, JSON records | **1.35×** | 1.03× | 0.82× | 0.83× | 0.83× | 1.09× |
+| Decompression, silesia.tar, one block | 1.06× | 1.07× | 1.07× | 1.06× | 1.06× | 1.06× |
+| Decompression, 64 KiB pages | 1.04× | 1.05× | 1.04× | 1.04× | 1.05× | 1.04× |
+| Decompression, JSON records | 1.06× | 1.03× | 1.03× | 1.03× | 1.04× | 1.03× |
+
+Levels 3 to 9 are slower than lz4 on small records. The x64 figures, and what lies behind these, are on the
+[performance page](https://github.com/Evariops/ManagedCompressions/blob/main/docs/performance.md#lz4).
+
 ## Where it differs from lz4
 
 The block decoder departs from lz4's `LZ4_decompress_safe` on two kinds of blocks, by design, and so does

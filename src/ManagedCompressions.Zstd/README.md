@@ -8,11 +8,10 @@ in fully managed C#.
 - It writes the same frames as libzstd. At every compression level, ManagedCompressions.Zstd writes
   exactly the bytes that libzstd 1.6.0 writes, with dictionaries, with long-distance matching and in
   multithreaded compression.
-- It is fast. On arm64, decompression is 1.3–1.5× as fast as the libzstd 1.5.7 that NativeCompressions
-  and .NET ship, and 1.11–1.21× as fast as libzstd 1.5.7 built from source at `-O3` on the Silesia
-  corpus. On x64, where libzstd has a hand-written assembly Huffman decoder, it runs at 0.9× the speed of
-  libzstd 1.6.0. Compression of large inputs runs at libzstd's speed, from 5 % slower to 9 % faster (see
-  [Performance](#performance)).
+- It is fast. On arm64, decompression is 1.2–1.3× as fast as libzstd 1.6.0 on the Silesia corpus, and
+  1.35–1.5× on small records. On x64, where libzstd has a hand-written assembly Huffman decoder, it runs at
+  0.9× the speed of libzstd 1.6.0. Compression of large inputs runs at about libzstd's speed, from 3 % slower
+  to 12 % faster (see [Performance](#performance)).
 - A warm compressor or decompressor allocates nothing.
 
 ManagedCompressions.Zstd is an independent implementation of the format. It is not affiliated with the
@@ -341,21 +340,18 @@ The limitations are these:
 
 ## Performance
 
-| speedup over libzstd 1.5.7 | ManagedCompressions.Zstd | .NET 11 `System.IO.Compression` |
+| speedup over libzstd 1.6.0, arm64 | ManagedCompressions.Zstd | .NET 11 `System.IO.Compression` |
 |:--|--:|--:|
-| decompression, silesia.tar | 1.11–1.21× | 0.83–0.86× |
-| decompression, small records | 1.17–1.37× | 0.91–0.94× |
-| decompression, small records with a dictionary | 1.36–1.52× | 0.74–0.79× |
-| compression, silesia.tar | 0.96–1.07× | 0.97–1.01× |
-| compression, small records | 0.87–1.00× | 0.89–0.98× |
-| compression, small records with a dictionary | 0.87–1.26× | 0.95–1.00× |
-
-**These figures predate 0.6.0**, whose compressor and decoder are faster in most cases, and have yet to be
-measured again.
+| decompression, silesia.tar | 1.18–1.33× | 0.90–0.91× |
+| decompression, small records | 1.35–1.40× | 0.92–0.95× |
+| decompression, small records with a dictionary | 1.35–1.51× | 0.78–0.83× |
+| compression, silesia.tar | 0.97–1.07× | 0.96–1.01× |
+| compression, small records | 1.06–1.53× | 0.87–0.98× |
+| compression, small records with a dictionary | 1.07–1.47× | 0.94–1.00× |
 
 The ranges span compression levels 1 to 19. The reference here is libzstd built from source with Apple
-clang 21 at `-O3`, which decompresses some 20 % faster than the libzstd NativeCompressions and .NET ship:
-against those, decompression is 1.3–1.5× as fast on arm64. On x64, against the libzstd 1.6.0
+clang 21 at `-O3`, which decompresses at the speed of the libzstd 1.6.0 NativeCompressions 1.3.5 ships, and
+some 10 % faster than the one .NET 11 ships. On x64, in figures that predate 0.6.0, against the libzstd 1.6.0
 NativeCompressions 1.3.4 ships, it runs at 0.9× on silesia.tar, at 0.8–0.9× on small records with a
 dictionary and at 1.1× on small records without one, as the repository's
 [performance page](https://github.com/Evariops/ManagedCompressions/blob/main/docs/performance.md#zstandard) shows.
@@ -371,15 +367,16 @@ The measurements use the data of zstd's own benchmarks, which `bench/zstd-corpus
 
 Three implementations are compared:
 
-- libzstd 1.5.7 compiled at `-O3` with Apple clang 21, the reference
+- libzstd 1.6.0 compiled at `-O3` with Apple clang 21, the reference
 - `ZstandardEncoder` and `ZstandardDecoder` from .NET 11, which wrap the libzstd the runtime ships
 - ManagedCompressions.Zstd, compiled with Native AOT
 
-The machine is an Apple M4 Pro (arm64) running macOS 26.7, on one thread. The three implementations run
+The machine is an Apple M4 Pro (arm64) running macOS 27.3.1, with .NET 11.0.1, on one thread. The three implementations run
 in one process and take turns, and each figure is the median of its rounds. MB/s means millions of bytes of
 uncompressed data per second. At every level the three write identical frames, which the benchmark
 checks, so one compression ratio holds for all of them. Decompression decodes libzstd's frames at each
-level.
+level. The compression of github was measured again after 0.6.0: the code is faster there by up to 22 %, at
+levels 1 to 13. The other figures are 0.6.0's.
 
 ### Compression ratio
 
@@ -393,57 +390,57 @@ level.
 
 | corpus | implementation | 1 | 3 | 5 | 7 | 9 | 13 | 16 | 19 |
 |:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| silesia.tar | libzstd 1.5.7 (native) | 786 | 460 | 239 | 153 | 118 | 23.6 | 10.6 | 5.12 |
-|  | .NET 11 (System.IO.Compression) | 774 | 460 | 241 | 154 | 117 | 23.3 | 10.5 | 4.97 |
-|  | ManagedCompressions.Zstd (Native AOT) | 773 | 467 | 237 | 149 | 113 | 25.2 | 10.9 | 5.09 |
-| github | libzstd 1.5.7 (native) | 323 | 306 | 212 | 203 | 155 | 39.9 | 15.4 | 12.6 |
-|  | .NET 11 (System.IO.Compression) | 308 | 291 | 204 | 196 | 147 | 39.2 | 14.1 | 11.2 |
-|  | ManagedCompressions.Zstd (Native AOT) | 300 | 268 | 185 | 178 | 144 | 39.9 | 14.3 | 11.4 |
-| github + dict | libzstd 1.5.7 (native) | 1188 | 1134 | 444 | 232 | 145 | 70.3 | 6.19 | 6.27 |
-|  | .NET 11 (System.IO.Compression) | 1149 | 1096 | 439 | 230 | 143 | 70.6 | 5.92 | 5.98 |
-|  | ManagedCompressions.Zstd (Native AOT) | 1133 | 1035 | 395 | 202 | 133 | 88.7 | 7.82 | 7.80 |
+| silesia.tar | libzstd 1.6.0 (native) | 771 | 456 | 242 | 153 | 118 | 24.8 | 11.2 | 5.40 |
+|  | .NET 11 (System.IO.Compression) | 762 | 450 | 242 | 153 | 117 | 24.6 | 11.1 | 5.17 |
+|  | ManagedCompressions.Zstd (Native AOT) | 781 | 467 | 238 | 150 | 114 | 26.4 | 12.0 | 5.79 |
+| github | libzstd 1.6.0 (native) | 309 | 295 | 207 | 198 | 152 | 38.8 | 15.3 | 12.5 |
+|  | .NET 11 (System.IO.Compression) | 295 | 281 | 199 | 191 | 142 | 38.0 | 13.6 | 10.9 |
+|  | ManagedCompressions.Zstd (Native AOT) | 471 | 394 | 232 | 221 | 173 | 49.5 | 16.8 | 13.2 |
+| github + dict | libzstd 1.6.0 (native) | 1191 | 1133 | 442 | 234 | 146 | 70.7 | 6.21 | 6.32 |
+|  | .NET 11 (System.IO.Compression) | 1151 | 1102 | 442 | 234 | 145 | 70.6 | 5.98 | 5.95 |
+|  | ManagedCompressions.Zstd (Native AOT) | 1507 | 1388 | 472 | 265 | 190 | 97.1 | 9.11 | 9.06 |
 
-### Compression, speedup over libzstd 1.5.7 (native)
+### Compression, speedup over libzstd 1.6.0 (native)
 
 | corpus | implementation | 1 | 3 | 5 | 7 | 9 | 13 | 16 | 19 |
 |:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| silesia.tar | .NET 11 (System.IO.Compression) | 0.99× | 1.00× | 1.01× | 1.01× | 1.00× | 0.99× | 0.99× | 0.97× |
-|  | ManagedCompressions.Zstd (Native AOT) | 0.98× | 1.01× | 0.99× | 0.98× | 0.96× | 1.07× | 1.03× | 0.99× |
-| github | .NET 11 (System.IO.Compression) | 0.95× | 0.95× | 0.96× | 0.96× | 0.95× | 0.98× | 0.92× | 0.89× |
-|  | ManagedCompressions.Zstd (Native AOT) | 0.93× | 0.88× | 0.87× | 0.88× | 0.93× | 1.00× | 0.93× | 0.90× |
-| github + dict | .NET 11 (System.IO.Compression) | 0.97× | 0.97× | 0.99× | 0.99× | 0.99× | 1.00× | 0.96× | 0.95× |
-|  | ManagedCompressions.Zstd (Native AOT) | 0.95× | 0.91× | 0.89× | 0.87× | 0.92× | 1.26× | 1.26× | 1.25× |
+| silesia.tar | .NET 11 (System.IO.Compression) | 0.99× | 0.98× | 1.00× | 1.01× | 1.00× | 0.99× | 0.99× | 0.96× |
+|  | ManagedCompressions.Zstd (Native AOT) | 1.01× | 1.02× | 0.98× | 0.98× | 0.97× | 1.07× | 1.07× | 1.07× |
+| github | .NET 11 (System.IO.Compression) | 0.96× | 0.95× | 0.96× | 0.96× | 0.94× | 0.98× | 0.89× | 0.87× |
+|  | ManagedCompressions.Zstd (Native AOT) | 1.53× | 1.33× | 1.12× | 1.12× | 1.14× | 1.28× | 1.09× | 1.06× |
+| github + dict | .NET 11 (System.IO.Compression) | 0.97× | 0.97× | 1.00× | 1.00× | 0.99× | 1.00× | 0.96× | 0.94× |
+|  | ManagedCompressions.Zstd (Native AOT) | 1.27× | 1.22× | 1.07× | 1.13× | 1.31× | 1.37× | 1.47× | 1.43× |
 
 ### Decompression, MB/s
 
 | corpus | implementation | 1 | 3 | 5 | 7 | 9 | 13 | 16 | 19 |
 |:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| silesia.tar | libzstd 1.5.7 (native) | 2166 | 2022 | 2027 | 2190 | 2250 | 2332 | 2243 | 2100 |
-|  | .NET 11 (System.IO.Compression) | 1873 | 1680 | 1675 | 1824 | 1874 | 1956 | 1871 | 1751 |
-|  | ManagedCompressions.Zstd (Native AOT) | 2415 | 2423 | 2446 | 2637 | 2668 | 2745 | 2584 | 2538 |
-| github | libzstd 1.5.7 (native) | 774 | 537 | 542 | 542 | 541 | 539 | 547 | 549 |
-|  | .NET 11 (System.IO.Compression) | 706 | 503 | 510 | 510 | 507 | 506 | 511 | 514 |
-|  | ManagedCompressions.Zstd (Native AOT) | 1060 | 628 | 637 | 636 | 634 | 635 | 641 | 645 |
-| github + dict | libzstd 1.5.7 (native) | 3613 | 3743 | 3984 | 3207 | 3067 | 3258 | 3919 | 3908 |
-|  | .NET 11 (System.IO.Compression) | 2781 | 2849 | 2961 | 2520 | 2431 | 2556 | 2946 | 2982 |
-|  | ManagedCompressions.Zstd (Native AOT) | 4993 | 5361 | 5820 | 4439 | 4210 | 4425 | 5913 | 5930 |
+| silesia.tar | libzstd 1.6.0 (native) | 2024 | 1847 | 1842 | 2011 | 2079 | 2172 | 2070 | 1935 |
+|  | .NET 11 (System.IO.Compression) | 1833 | 1670 | 1668 | 1817 | 1881 | 1961 | 1883 | 1757 |
+|  | ManagedCompressions.Zstd (Native AOT) | 2387 | 2427 | 2456 | 2631 | 2691 | 2764 | 2614 | 2549 |
+| github | libzstd 1.6.0 (native) | 772 | 529 | 535 | 538 | 537 | 542 | 544 | 544 |
+|  | .NET 11 (System.IO.Compression) | 707 | 500 | 507 | 508 | 507 | 513 | 512 | 512 |
+|  | ManagedCompressions.Zstd (Native AOT) | 1080 | 726 | 731 | 735 | 734 | 740 | 735 | 740 |
+| github + dict | libzstd 1.6.0 (native) | 3437 | 3523 | 3746 | 3086 | 2956 | 3141 | 3736 | 3726 |
+|  | .NET 11 (System.IO.Compression) | 2810 | 2827 | 3002 | 2543 | 2456 | 2590 | 2897 | 2973 |
+|  | ManagedCompressions.Zstd (Native AOT) | 4647 | 5012 | 5520 | 4294 | 4125 | 4294 | 5612 | 5612 |
 
-### Decompression, speedup over libzstd 1.5.7 (native)
+### Decompression, speedup over libzstd 1.6.0 (native)
 
 | corpus | implementation | 1 | 3 | 5 | 7 | 9 | 13 | 16 | 19 |
 |:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| silesia.tar | .NET 11 (System.IO.Compression) | 0.86× | 0.83× | 0.83× | 0.83× | 0.83× | 0.84× | 0.83× | 0.83× |
-|  | ManagedCompressions.Zstd (Native AOT) | 1.11× | 1.20× | 1.21× | 1.20× | 1.19× | 1.18× | 1.15× | 1.21× |
-| github | .NET 11 (System.IO.Compression) | 0.91× | 0.94× | 0.94× | 0.94× | 0.94× | 0.94× | 0.93× | 0.94× |
-|  | ManagedCompressions.Zstd (Native AOT) | 1.37× | 1.17× | 1.17× | 1.17× | 1.17× | 1.18× | 1.17× | 1.17× |
-| github + dict | .NET 11 (System.IO.Compression) | 0.77× | 0.76× | 0.74× | 0.79× | 0.79× | 0.78× | 0.75× | 0.76× |
-|  | ManagedCompressions.Zstd (Native AOT) | 1.38× | 1.43× | 1.46× | 1.38× | 1.37× | 1.36× | 1.51× | 1.52× |
+| silesia.tar | .NET 11 (System.IO.Compression) | 0.91× | 0.90× | 0.91× | 0.90× | 0.91× | 0.90× | 0.91× | 0.91× |
+|  | ManagedCompressions.Zstd (Native AOT) | 1.18× | 1.31× | 1.33× | 1.31× | 1.29× | 1.27× | 1.26× | 1.32× |
+| github | .NET 11 (System.IO.Compression) | 0.92× | 0.95× | 0.95× | 0.94× | 0.94× | 0.95× | 0.94× | 0.94× |
+|  | ManagedCompressions.Zstd (Native AOT) | 1.40× | 1.37× | 1.36× | 1.37× | 1.37× | 1.37× | 1.35× | 1.36× |
+| github + dict | .NET 11 (System.IO.Compression) | 0.82× | 0.80× | 0.80× | 0.82× | 0.83× | 0.82× | 0.78× | 0.80× |
+|  | ManagedCompressions.Zstd (Native AOT) | 1.35× | 1.42× | 1.47× | 1.39× | 1.40× | 1.37× | 1.50× | 1.51× |
 
 To reproduce the measurements (macOS, .NET 11 SDK):
 
 ```sh
 tools/native-ref/build.sh && bench/zstd-corpus.sh
-dotnet publish bench/ManagedCompressions.Zstd.Perf -c Release -o artifacts/perf
+dotnet publish bench/ManagedCompressions.Zstd.Perf -c Release -f net11.0 -o artifacts/perf
 artifacts/perf/ManagedCompressions.Zstd.Perf --corpus silesia,github,github-dict --results corpus.tsv --markdown corpus.md
 ```
 
@@ -454,7 +451,7 @@ Huffman decoder nor its BMI2 dispatch, which libzstd has wherever a GNU-compatib
 
 ```sh
 CC=<llvm-mingw>/bin/clang tools/native-ref/build.sh && bench/zstd-corpus.sh
-dotnet publish bench/ManagedCompressions.Zstd.Perf -c Release -o artifacts/perf
+dotnet publish bench/ManagedCompressions.Zstd.Perf -c Release -f net11.0 -o artifacts/perf
 artifacts/perf/ManagedCompressions.Zstd.Perf --core 2 --corpus silesia,github,github-dict --results corpus.tsv --markdown corpus.md
 ```
 

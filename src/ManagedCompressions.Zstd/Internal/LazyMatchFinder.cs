@@ -1615,7 +1615,11 @@ internal readonly unsafe struct RowSearch<THash, TRow, TDictionary> : ILazySearc
         uint head = tagRow[0] & (uint)rowMask;
         uint lowLimit = state.LowestMatchIndex(current);
         uint attempts = state.RowAttempts;
-
+        if (ComparesAtOnce && state.Parameters.WindowLog <= NearWindowLog)
+        {
+            state.Touched += read;
+            return CompareAtOnce(ref state, ip, end, ref offBase, tag, lowLimit, attempts, tagRow, row);
+        }
 
         // The candidates, newest first, up to the attempts allowed or the first below the window,
         // gathered before they are compared, as libzstd does, so that their misses overlap. Into
@@ -1703,6 +1707,79 @@ internal readonly unsafe struct RowSearch<THash, TRow, TDictionary> : ILazySearc
             bestLength = SearchDictionary(ref state, ip, end, ref offBase, bestLength, attempts, dictionaryHash);
         }
 
+        return bestLength;
+    }
+
+    /// <summary>
+    /// The largest window whose candidates are compared as soon as they are found, where
+    /// <see cref="ComparesAtOnce"/>: 256 KiB. On the whole of silesia.tar, at level 5, it was slower.
+    /// </summary>
+    private const int NearWindowLog = 18;
+
+    /// <summary>
+    /// Whether each candidate of a small window is compared as soon as it is found, rather than once all are: on
+    /// arm64, where .NET has no prefetch and the window is in cache, gathering them first gains nothing, and how
+    /// many there are, which nothing foretells, is mispredicted twice.
+    /// </summary>
+    private static bool ComparesAtOnce
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => !Sse.IsSupported && TDictionary.Mode == NoDictionary.Value;
+    }
+
+    /// <summary>
+    /// The end of <see cref="FindBestMatch"/> without a dictionary: the same candidates in the same order, each
+    /// compared in turn, then <paramref name="ip"/> in its row, where it takes the place of the oldest.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static nuint CompareAtOnce(
+        ref MatchState state, byte* ip, byte* end, ref nuint offBase, byte tag, uint lowLimit, uint attempts, byte* tagRow, uint* row)
+    {
+        nuint rowMask = ((nuint)1 << TRow.Log) - 1;
+        byte* @base = state.Base;
+        uint head = tagRow[0] & (uint)rowMask;
+        nuint headGrouped = (nuint)head << MaskGroupShift;
+        nuint bestLength = 4 - 1;
+        for (ulong matches = MatchMask(tagRow, tag, head); matches != 0; matches &= matches - 1)
+        {
+            nuint matchPosition = ((headGrouped + (nuint)(uint)BitOperations.TrailingZeroCount(matches)) >> MaskGroupShift) & rowMask;
+            if (matchPosition == 0)
+            {
+                continue;
+            }
+
+            uint matchIndex = row[matchPosition];
+            if (matchIndex < lowLimit)
+            {
+                break;
+            }
+
+            // The four bytes that end one past the best length: a longer match has them.
+            byte* match = @base + matchIndex;
+            if (Read32(match + bestLength - 3) == Read32(ip + bestLength - 3))
+            {
+                nuint length = Count(ip, match, end);
+                if (length > bestLength)
+                {
+                    bestLength = length;
+                    offBase = OffsetToOffBase((uint)(ip - @base) - matchIndex);
+                    if (ip + length == end)
+                    {
+                        // The longest possible, and reading further would pass the end.
+                        break;
+                    }
+                }
+            }
+
+            if (--attempts == 0)
+            {
+                break;
+            }
+        }
+
+        nuint position = NextIndex(tagRow);
+        tagRow[position] = tag;
+        row[position] = state.NextToUpdate++;
         return bestLength;
     }
 

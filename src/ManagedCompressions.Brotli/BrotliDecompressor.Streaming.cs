@@ -531,6 +531,17 @@ public sealed unsafe partial class BrotliDecompressor
         group.ReserveTrees(count);
         while (_headerCodes < count)
         {
+            if (IsStaticCommandCode(group, count))
+            {
+                if (!Commit(input, BrotliError.None, out stop))
+                {
+                    return false;
+                }
+
+                _headerCodes++;
+                break;
+            }
+
             group.Ensure(_headerCodesUsed, maxTableSize, _headerCodes);
             uint* table = group.Codes + _headerCodesUsed;
             BrotliError error = ReadHuffmanCode(alphabetSizeMax, alphabetSizeLimit, table, out int tableSize, group.RootBits);

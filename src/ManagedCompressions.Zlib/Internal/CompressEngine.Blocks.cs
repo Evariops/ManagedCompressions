@@ -127,6 +127,45 @@ internal sealed unsafe partial class CompressEngine
         return true;
     }
 
+    /// <summary>The 256 literals' codes, each with its length in each byte from bit 32.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CombineLiterals(ReadOnlySpan<byte> lengths, ReadOnlySpan<ushort> codes, ulong* literal)
+    {
+        // By halves where that is the width of a vector: .NET shuffles a wider one there a byte at a time.
+        if (!Vector256.IsHardwareAccelerated)
+        {
+            Vector128<byte> firstFour = Vector128.Create((byte)0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+            Vector128<byte> lastFour = Vector128.Create((byte)4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7);
+            for (int v = 0; v < 256; v += 8)
+            {
+                Vector128<ushort> eightCodes = Vector128.Create(codes.Slice(v, 8));
+                Vector128<byte> eightLengths = Vector128.CreateScalar(BinaryPrimitives.ReadUInt64LittleEndian(lengths.Slice(v, 8))).AsByte();
+                CombineFour(Vector128.WidenLower(eightCodes), Vector128.Shuffle(eightLengths, firstFour).AsUInt32(), literal + v);
+                CombineFour(Vector128.WidenUpper(eightCodes), Vector128.Shuffle(eightLengths, lastFour).AsUInt32(), literal + v + 4);
+            }
+
+            return;
+        }
+
+        Vector256<byte> fourTimes = Vector256.Create((byte)0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 23, 23, 23, 23);
+        for (int v = 0; v < 256; v += 8)
+        {
+            Vector256<uint> wideCodes = Vector256.WidenLower(Vector128.Create(codes.Slice(v, 8)).ToVector256Unsafe());
+            Vector256<byte> eight = Vector256.Create(BinaryPrimitives.ReadUInt64LittleEndian(lengths.Slice(v, 8))).AsByte();
+            Vector256<uint> wideLengths = Vector256.Shuffle(eight, fourTimes).AsUInt32();
+            (Vector256.WidenLower(wideCodes) | (Vector256.WidenLower(wideLengths) << 32)).Store(literal + v);
+            (Vector256.WidenUpper(wideCodes) | (Vector256.WidenUpper(wideLengths) << 32)).Store(literal + v + 4);
+        }
+    }
+
+    /// <summary>Four of <see cref="CombineLiterals"/>'s.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void CombineFour(Vector128<uint> codes, Vector128<uint> lengths, ulong* literal)
+    {
+        (Vector128.WidenLower(codes) | (Vector128.WidenLower(lengths) << 32)).Store(literal);
+        (Vector128.WidenUpper(codes) | (Vector128.WidenUpper(lengths) << 32)).Store(literal + 2);
+    }
+
     /// <summary>
     /// The block's symbols, then its end, with the codes given: a literal's code, or a length's code and
     /// extra bits then its distance's, each written at once below the bits already there.
@@ -157,15 +196,7 @@ internal sealed unsafe partial class CompressEngine
         // Each literal's code, and its length in each byte from bit 32 (Three): eight at a time, as a small
         // block takes most of its time to set up.
         ulong* literal = stackalloc ulong[256];
-        Vector256<byte> fourTimes = Vector256.Create((byte)0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 20, 20, 20, 20, 21, 21, 21, 21, 22, 22, 22, 22, 23, 23, 23, 23);
-        for (int v = 0; v < 256; v += 8)
-        {
-            Vector256<uint> codes = Vector256.WidenLower(Vector128.Create(literalCodes.Slice(v, 8)).ToVector256Unsafe());
-            Vector256<byte> eight = Vector256.Create(BinaryPrimitives.ReadUInt64LittleEndian(literalLengths.Slice(v, 8))).AsByte();
-            Vector256<uint> lengths = Vector256.Shuffle(eight, fourTimes).AsUInt32();
-            (Vector256.WidenLower(codes) | (Vector256.WidenLower(lengths) << 32)).Store(literal + v);
-            (Vector256.WidenUpper(codes) | (Vector256.WidenUpper(lengths) << 32)).Store(literal + v + 4);
-        }
+        CombineLiterals(literalLengths, literalCodes, literal);
 
         uint* distance = stackalloc uint[30];
         for (int s = 0; s < 30; s++)
