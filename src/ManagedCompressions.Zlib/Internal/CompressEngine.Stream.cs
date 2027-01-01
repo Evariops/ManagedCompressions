@@ -107,7 +107,7 @@ internal sealed unsafe partial class CompressEngine
         set
         {
             _base = value;
-            ClearQuick(int.MaxValue);
+            _quickBits = 0;
         }
     }
 
@@ -150,7 +150,7 @@ internal sealed unsafe partial class CompressEngine
             _base = FirstBase;
         }
 
-        ClearQuick(int.MaxValue);
+        _quickBits = 0;
         _filled = 0;
         _position = 0;
         _blockStart = 0;
@@ -243,6 +243,7 @@ internal sealed unsafe partial class CompressEngine
             {
                 fixed (byte* input = _input)
                 {
+                    FitQuick(input, _position, _filled);
                     _position = Gather(input, _position, stop, _filled, Config.Deep);
                 }
 

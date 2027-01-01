@@ -86,8 +86,8 @@ codes.
 
 Managed speed divided by native speed on silesia.tar (211 MB), one thread, .NET 11, across the levels
 measured. Above 1.00× the managed code is faster. The arm64 figures are those of the code after 0.6.0, faster
-there than 0.6.0. **The x64 ones predate 0.6.0**, which is faster in most cases, and have yet to be measured
-again.
+there than 0.6.0. **The x64 ones, but for zlib's level 1, predate 0.6.0**, which is faster in most cases, and
+have yet to be measured again.
 
 | Codec | Against | Decompression, arm64 | x64 | Compression, arm64 | x64 |
 |:--|:--|--:|--:|--:|--:|
@@ -96,7 +96,7 @@ again.
 | LZ4 | lz4 1.12.0, built from source | 1.06–1.07× | | 1.00–1.24× | |
 | Brotli | the brotli .NET ships | 1.14–1.37× | 1.01–1.24× | 1.00–1.29× | 0.93–1.23× |
 | XZ | liblzma 5.8.5, built from source | 1.14–1.18× | 0.66–0.67× | 1.13–1.41× | 1.01–1.42× |
-| zlib | zlib-ng, the zlib .NET ships | 1.49–1.55× | 1.09–1.19× | 1.04–1.74× | 0.74–0.93× |
+| zlib | zlib-ng, the zlib .NET ships | 1.49–1.55× | 1.09–1.19× | 1.04–1.74× | 0.87–1.41× |
 
 On small records, where each call's fixed cost dominates, the ratios spread. On arm64, Zstandard compresses
 up to 1.6× as fast, zlib 2.3×, XZ 8.6×, and Brotli from 1.2× to 1.9× by quality, but LZ4's levels 3 to 9 run

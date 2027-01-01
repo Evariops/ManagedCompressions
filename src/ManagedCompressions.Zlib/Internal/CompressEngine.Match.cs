@@ -240,16 +240,15 @@ internal sealed unsafe partial class CompressEngine
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LengthSymbolOf(int lengthMinus3) => LengthSymbols[lengthMinus3];
 
-    /// <summary>The distance symbol of a distance minus 1: from the position of its highest bit and the bit below.</summary>
+    /// <summary>
+    /// The distance symbol of a distance minus 1, two for each position of its highest bit, by the bit below; and
+    /// the <paramref name="extraBits"/> under these two. 0 is taken for a number of two bits as 1 is, which
+    /// makes the symbols of both, 0 and 1, and spares a branch.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int DistanceSymbolOf(int distanceMinus1)
+    internal static int DistanceSymbolOf(uint distanceMinus1, out int extraBits)
     {
-        if (distanceMinus1 < 4)
-        {
-            return distanceMinus1;
-        }
-
-        int top = BitOperations.Log2((uint)distanceMinus1);
-        return (top << 1) + ((distanceMinus1 >> (top - 1)) & 1);
+        extraBits = BitOperations.Log2(distanceMinus1 | 2) - 1;
+        return (extraBits << 1) + (int)(distanceMinus1 >> extraBits);
     }
 }
