@@ -129,7 +129,6 @@ internal sealed unsafe partial class CompressEngine
         _maxDistance = (1 << WindowLog) - 1;
         PositionLimit = int.MaxValue - (2 << WindowLog);
         _base = FirstBase;
-        ClearQuick(int.MaxValue);
     }
 
     public ZlibFormat Format { get; }

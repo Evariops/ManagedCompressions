@@ -305,17 +305,20 @@ preset 1.
 ## zlib
 
 The zlib package writes streams of its own rather than zlib's bytes, so its compression
-ratios differ too: from level 2 on they are within 0.7 % of zlib-ng's, and level 1 is a sixth or more
+ratios differ too: from level 2 on they are within 0.7 % of zlib-ng's, and level 1 is about a sixth
 smaller, because it searches where zlib-ng's level 1 only writes fixed codes.
 
 | Workload | | Decompression | Compression |
 |:--|:--|--:|--:|
 | silesia.tar, one stream | arm64 | 1.49 to 1.55× | 1.74× at level 1, 1.04 to 1.38× from level 2 |
-|  | x64 | 1.09 to 1.19× | 0.74× at level 1, 0.87 to 0.93× from level 2 |
+|  | x64 | 1.09 to 1.19× | 1.41× at level 1, 0.87 to 0.93× from level 2 |
 | silesia.tar, 64 KiB pages | arm64 | 1.48 to 1.53× | 1.61× at level 1, 1.09 to 1.27× from level 2 |
-|  | x64 | 1.16 to 1.17× | 0.72× at level 1, 0.85 to 0.91× from level 2 |
+|  | x64 | 1.16 to 1.17× | 1.36× at level 1, 0.85 to 0.91× from level 2 |
 | JSON records | arm64 | 1.66 to 1.80× | 1.89× at level 1, 1.88 to 2.34× from level 2 |
-|  | x64 | 1.35 to 1.44× | 0.83× at level 1, 1.46 to 1.79× from level 2 |
+|  | x64 | 1.35 to 1.44× | 1.36× at level 1, 1.46 to 1.79× from level 2 |
+
+On x64, level 1 was measured again after 0.6.0, unlike the rest of that machine's figures. Its compressor has
+changed since it was measured on arm64.
 
 More tables, with the streaming decoder and records of several sizes, are in
 [the zlib package's README](../src/ManagedCompressions.Zlib/README.md#speed).

@@ -17,7 +17,8 @@ namespace ManagedCompressions.Zlib.Internal;
 /// hashed while the current one's candidate comes from the cache.
 /// </para>
 /// <para>
-/// The table holds the low 16 bits of the positions: 32 KiB at most, which leaves room in the L1 cache.
+/// The table holds the low 16 bits of the positions: 16 KiB at most for a short input and 32 for others, which
+/// leaves room in the L1 cache.
 /// A distance is a difference of two of them, cut to the window by a mask. The entries are thus candidates
 /// without a check: whatever a position past the window has become, or the start of the stream that an empty
 /// entry stands for, lies in the window, where its bytes are compared.
@@ -35,6 +36,13 @@ internal sealed unsafe partial class CompressEngine
     private const int QuickMaxBits = 14;
     private const int QuickMinBits = 8;
 
+    /// <summary>
+    /// The longest input that is short, and the most bits of its hashes: a table that fills the L1 cache costs it
+    /// more time than the matches it finds save bytes.
+    /// </summary>
+    private const int QuickShort = 1 << 14;
+    private const int QuickShortBits = 13;
+
     /// <summary>The bytes without a match, as a power of two, that add one to the step from a position to the next.</summary>
     private const int QuickStepLog = 6;
 
@@ -44,17 +52,24 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>Level 1's table: the low 16 bits of the last position of each hash; empty at the other levels.</summary>
     private readonly ushort[] _quick;
 
+    /// <summary>The bits of the hashes that index <see cref="_quick"/>; none before the first search of a stream that arrives in pieces.</summary>
+    private int _quickBits;
+
     /// <summary>What shifts a hash's product down to an index of <see cref="_quick"/>.</summary>
-    private int _quickShift;
+    private int QuickShift => 64 - _quickBits;
+
+    /// <summary>The bits of the hashes for <paramref name="length"/> bytes of input: a small one does not pay for a table it would not fill, two to four entries a byte.</summary>
+    private int QuickBitsFor(int length)
+    {
+        int most = Math.Min(length <= QuickShort ? QuickShortBits : QuickMaxBits, BitOperations.Log2((uint)_quick.Length));
+        return Math.Min(Math.Max(BitOperations.Log2((uint)length | 1) + 2, QuickMinBits), most);
+    }
 
     /// <summary>
-    /// Empties level 1's table, of a size for <paramref name="length"/> bytes of input at most: every entry is
-    /// the stream's first position, at <see cref="_base"/>.
+    /// Empties level 1's table, in the size for <paramref name="length"/> bytes of input: every entry is the
+    /// stream's first position, at <see cref="_base"/>, so that the stream does not depend on those the engine
+    /// wrote before.
     /// </summary>
-    /// <remarks>
-    /// A stream does not depend on those the engine wrote before, and a small one does not pay for a table it
-    /// would not fill: two entries a byte at most.
-    /// </remarks>
     private void ClearQuick(int length)
     {
         if (_quick.Length == 0)
@@ -62,9 +77,22 @@ internal sealed unsafe partial class CompressEngine
             return;
         }
 
-        int bits = Math.Min(Math.Max(BitOperations.Log2((uint)length | 1) + 2, QuickMinBits), BitOperations.Log2((uint)_quick.Length));
-        _quickShift = 64 - bits;
-        _quick.AsSpan(0, 1 << bits).Fill((ushort)_base);
+        _quickBits = QuickBitsFor(length);
+        _quick.AsSpan(0, 1 << _quickBits).Fill((ushort)_base);
+    }
+
+    /// <summary>
+    /// Before a search of a stream that arrives in pieces: a table for the input there is, the
+    /// <paramref name="end"/> bytes from <paramref name="src"/>. A flushed stream that goes on may need a larger
+    /// one than it began with: the positions before <paramref name="position"/>, searched already, go into it.
+    /// </summary>
+    private void FitQuick(byte* src, int position, int end)
+    {
+        if (_quick.Length != 0 && QuickBitsFor(end) > _quickBits)
+        {
+            ClearQuick(end);
+            RecordQuick(src, Math.Min(position, end - SearchMargin));
+        }
     }
 
     /// <summary>
@@ -80,7 +108,7 @@ internal sealed unsafe partial class CompressEngine
             // The position p of the table is at start + p.
             byte* start = src - _base;
             uint window = (uint)_maxDistance;
-            int shift = _quickShift;
+            int shift = QuickShift;
             byte* limit = src + Math.Max(position, Math.Min(stop, end - QuickMargin));
             byte* ip = src + position;
             byte* anchor = ip;
@@ -154,9 +182,7 @@ internal sealed unsafe partial class CompressEngine
                     break;
                 }
 
-                // The last positions the match covers, which the next matches are the likeliest to be found from.
-                table[QuickHash(Unsafe.ReadUnaligned<ulong>(ip - 4), shift)] = (ushort)(ip - 4 - start);
-                table[QuickHash(Unsafe.ReadUnaligned<ulong>(ip - 3), shift)] = (ushort)(ip - 3 - start);
+                // The last two positions the match covers, which the next matches are the likeliest to be found from.
                 table[QuickHash(Unsafe.ReadUnaligned<ulong>(ip - 2), shift)] = (ushort)(ip - 2 - start);
                 table[QuickHash(Unsafe.ReadUnaligned<ulong>(ip - 1), shift)] = (ushort)(ip - 1 - start);
             }
@@ -172,11 +198,13 @@ internal sealed unsafe partial class CompressEngine
     /// <summary>Records the positions of <paramref name="src"/> up to <paramref name="limit"/> in level 1's table.</summary>
     private void RecordQuick(byte* src, int limit)
     {
+        int shift = QuickShift;
+        int first = _base;
         fixed (ushort* table = _quick)
         {
             for (int p = 0; p < limit; p++)
             {
-                table[QuickHash(Unsafe.ReadUnaligned<ulong>(src + p), _quickShift)] = (ushort)(p + _base);
+                table[QuickHash(Unsafe.ReadUnaligned<ulong>(src + p), shift)] = (ushort)(p + first);
             }
         }
     }

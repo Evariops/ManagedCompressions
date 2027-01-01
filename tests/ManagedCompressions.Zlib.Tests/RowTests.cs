@@ -130,21 +130,24 @@ public sealed class RowTests
     }
 
     /// <summary>
-    /// The streams of levels 1 to 9, by their fingerprint: the buckets and the rows are searched and pushed by
-    /// 512, 256 or 128 bits or an entry at a time, and the stream does not say which. The fingerprint changes
-    /// with the compressor; the runs without AVX-512, without AVX2 and without intrinsics must agree on it.
+    /// The streams of level 1, then of levels 2 to 9, by their fingerprint: the buckets and the rows are searched
+    /// and pushed by 512, 256 or 128 bits or an entry at a time, level 1's code lengths come from products and
+    /// sums of numbers, and the stream does not say which. The fingerprint changes with the compressor; the runs
+    /// without AVX-512, without AVX2 and without intrinsics must agree on it.
     /// </summary>
-    [Fact]
-    public void The_streams_are_the_same_whatever_the_processors_vectors()
+    [Theory]
+    [InlineData(1, 1, "F5E37D353085A40D87A6DD46C8C20959DF30D815995A185A903C7BFFF438F6E7")]
+    [InlineData(2, 9, "240D80329AE8C7024E905A85FFBDD4ED10ECD4BA31C041FF614ACFC320A6C2C3")]
+    public void The_streams_are_the_same_whatever_the_processors_vectors(int first, int last, string expected)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] compressed = new byte[1 << 20];
-        for (int level = 1; level <= 9; level++)
+        for (int level = first; level <= last; level++)
         {
             var compressor = new ZlibCompressor(level, ZlibFormat.Zlib);
             for (int kind = 0; kind < DataKinds.All.Length; kind++)
             {
-                foreach (int length in new[] { 1000, 150_000 })
+                foreach (int length in new[] { 1000, 10_000, 150_000 })
                 {
                     Assert.True(compressor.TryCompress(DataKinds.Generate(DataKinds.All[kind], length, kind), compressed, out int written));
                     hash.AppendData(compressed.AsSpan(0, written));
@@ -153,7 +156,7 @@ public sealed class RowTests
         }
 
         string fingerprint = Convert.ToHexString(hash.GetHashAndReset());
-        Assert.True(fingerprint == "713AFB3724CCA051F63B590BA6A7862F67D070745E95EE8398615CBD0F313DD4", $"Fingerprint {fingerprint}.");
+        Assert.True(fingerprint == expected, $"Fingerprint {fingerprint}.");
     }
 
     /// <summary>

@@ -7,7 +7,7 @@ and gzip ([RFC 1952](https://www.rfc-editor.org/rfc/rfc1952)) for .NET, in fully
   little-endian processor in a 64-bit process, and it is compatible with trimming and Native AOT.
 - Its compressor writes streams of its own, which zlib, zlib-ng and .NET read back, at every level from 0
   to 9, every strategy, window and memory level: from level 2 on as dense as zlib-ng's within 0.7 %, and
-  denser by a sixth or more at level 1.
+  denser by about a sixth at level 1.
 - Its decompressor accepts and refuses the streams zlib-ng's `inflate` does, the zlib .NET 10 and .NET 11
   ship, and reports why it refuses one with zlib-ng's own reason.
 - It decodes 1.5 times as fast as zlib-ng on large streams on arm64 and 1.0 to 1.2 times on x64, and 1.25 to
@@ -224,9 +224,13 @@ reader.CopyTo(destination);   // InvalidDataException for an invalid or truncate
 - **Level 1** has a loop of its own: one position for each hash of six bytes, the next position read and
   hashed before the current one's bytes are compared, as whether they match is a branch no processor
   predicts. Its table holds 16 bits a position, so that it stays in the L1 cache, and is cleared for each
-  stream, in a size for its content.
+  stream, in a size for its content: 1 KiB for a message of 200 bytes, 16 KiB at most up to 16 KiB of
+  content, 32 KiB past it. A stream that begins with a short flush takes a larger one if it goes on.
 - **A block's codes.** The code lengths of a block come from Moffat and Katajainen's in-place calculation of a
-  minimum-redundancy code (1995), limited to 15 bits as the JPEG standard's annex K.3 limits its codes. The
+  minimum-redundancy code (1995), limited to 15 bits as the JPEG standard's annex K.3 limits its codes. Level 1
+  neither sorts the symbols nor builds a tree: a symbol's length comes from its share of the block, each
+  multiplied by what makes the code complete, found in a few passes over the frequencies, eight at a
+  time. Its streams are about a thousandth longer for it, and up to a hundredth on a few hundred bytes. The
   literals before a match, whose number no processor predicts either, are written without a branch on it up
   to three.
 - **Tables.** A prefix code decodes through a table indexed by the next 10 bits of the stream (8 for
@@ -275,19 +279,19 @@ AMD Ryzen 9 7950X (x64), .NET 11.0.1, Linux; one thread; `bench/ManagedCompressi
 results in [`bench/results/x64/linux/levels.md`](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/linux/levels.md).
 A `ZlibCompressor` kept from record to record against zlib-ng, the zlib .NET ships, each stream set up
 and ended in its call as .NET 11's `TryCompress` does. × is the managed speed over zlib-ng's; the sizes
-are the ratios, zlib-ng's first. **The speeds of this section predate 0.6.0**, which compresses this content
-faster at every level, and have yet to be measured again; the ratios are 0.6.0's.
+are the ratios, zlib-ng's first. **The speeds of this section but level 1's predate 0.6.0**, which compresses
+this content faster at every level, and have yet to be measured again; the ratios are up to date.
 
 | Content | Level 1 | Level 2 | Level 4 | Level 6 | Level 9 |
 |:--|--:|--:|--:|--:|--:|
-| silesia.tar, one stream | 0.74× (2.252 → 2.733) | 0.87× (2.815 → 2.862) | 0.89× (3.014 → 3.018) | 0.93× (3.075 → 3.079) | 0.91× (3.136 → 3.133) |
-| silesia.tar in streams of 64 KiB | 0.72× (2.202 → 2.660) | 0.90× (2.740 → 2.773) | 0.85× (2.902 → 2.910) | 0.89× (2.953 → 2.969) | 0.91× (3.008 → 3.014) |
-| GitHub's JSON records | 0.83× (2.488 → 2.992) | 1.79× (3.097 → 3.126) | 1.79× (3.131 → 3.135) | 1.46× (3.154 → 3.154) | 1.70× (3.179 → 3.189) |
+| silesia.tar, one stream | 1.41× (2.252 → 2.712) | 0.87× (2.815 → 2.862) | 0.89× (3.014 → 3.018) | 0.93× (3.075 → 3.079) | 0.91× (3.136 → 3.133) |
+| silesia.tar in streams of 64 KiB | 1.36× (2.202 → 2.642) | 0.90× (2.740 → 2.773) | 0.85× (2.902 → 2.910) | 0.89× (2.953 → 2.969) | 0.91× (3.008 → 3.014) |
+| GitHub's JSON records | 1.36× (2.488 → 2.988) | 1.79× (3.097 → 3.126) | 1.79× (3.131 → 3.135) | 1.46× (3.154 → 3.154) | 1.70× (3.179 → 3.189) |
 
 From level 2 on, the streams are as small as zlib-ng's within 0.7 % (levels 7 and 8), at 0.85 to 0.93 times its speed on
 large content, and 1.5 to 1.8 times on small records, which zlib-ng sets up its tables for each time.
-Level 1 searches more than zlib-ng's, which writes the fixed codes only: 17 to 18 % smaller, 17 to 28 %
-slower. The same machine under Windows gave 0.94 to 1.08 times zlib-ng's speed on large content from
+Level 1 searches more than zlib-ng's, which writes the fixed codes only: 17 % smaller, and 1.36 to 1.41 times as
+fast. The same machine under Windows gave 0.94 to 1.08 times zlib-ng's speed on large content from
 level 2 on ([results](https://github.com/Evariops/ManagedCompressions/blob/main/bench/results/x64/zlib-levels.md)).
 
 On several threads, `CompressAsync` against zlib-ng, which compresses a stream on one: the files of
